@@ -506,3 +506,10 @@ decapsulate
 eos
 TOS
 multihop
+CLI
+GETRESPONSE
+saiconfig
+HGETALL
+HMGET
+bvid
+LPUSH
