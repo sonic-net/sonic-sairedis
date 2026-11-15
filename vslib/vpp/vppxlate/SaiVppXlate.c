@@ -77,6 +77,9 @@
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_types.h>
 
+#include <vpp_plugins/sonic_ext/sonic_ext_isolation.api_enum.h>
+#include <vpp_plugins/sonic_ext/sonic_ext_isolation.api_types.h>
+
 #include <vlibmemory/vlib.api_types.h>
 #include <vlibmemory/memclnt.api_enum.h>
 
@@ -262,6 +265,24 @@
 
 #define vl_api_version(n, v) static u32 sonic_ext_tunnel_api_version = v;
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api.h>
+#undef vl_api_version
+
+/* sonic_ext isolation API inclusion */
+
+#define vl_typedefs
+#include <vpp_plugins/sonic_ext/sonic_ext_isolation.api.h>
+#undef vl_typedefs
+
+#define vl_endianfun
+#include <vpp_plugins/sonic_ext/sonic_ext_isolation.api.h>
+#undef vl_endianfun
+
+#define vl_calcsizefun
+#include <vpp_plugins/sonic_ext/sonic_ext_isolation.api.h>
+#undef vl_calcsizefun
+
+#define vl_api_version(n, v) static u32 sonic_ext_isolation_api_version = v;
+#include <vpp_plugins/sonic_ext/sonic_ext_isolation.api.h>
 #undef vl_api_version
 
 /* interface API inclusion */
@@ -1875,6 +1896,27 @@ vl_api_sonic_ext_tunnel_encap_ttl_set_reply_t_handler(vl_api_sonic_ext_tunnel_en
 }
 
 static void
+vl_api_sonic_ext_isolation_group_add_del_reply_t_handler(vl_api_sonic_ext_isolation_group_add_del_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
+vl_api_sonic_ext_isolation_group_member_add_del_reply_t_handler(vl_api_sonic_ext_isolation_group_member_add_del_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
+vl_api_sonic_ext_isolation_group_bind_reply_t_handler(vl_api_sonic_ext_isolation_group_bind_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
 vl_api_sonic_ext_feature_get_reply_t_handler(vl_api_sonic_ext_feature_get_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
@@ -2419,6 +2461,7 @@ static u16 l2_msg_id_base, vxlan_msg_id_base, ipip_msg_id_base;
 static u16 tunterm_msg_id_base;
 static u16 sonic_ext_trim_msg_id_base;
 static u16 sonic_ext_tunnel_msg_id_base;
+static u16 sonic_ext_isolation_msg_id_base;
 static u16 bfd_msg_id_base;
 static u16 sr_msg_id_base;
 static u16 mpls_msg_id_base;
@@ -2791,6 +2834,9 @@ vl_api_sonic_ext_pbh_interface_attach_detach_reply_t_handler (vl_api_sonic_ext_p
 #define SONIC_EXT_TUNNEL_MSG_ID(id) \
     (VL_API_##id + sonic_ext_tunnel_msg_id_base)
 
+#define SONIC_EXT_ISOLATION_MSG_ID(id) \
+    (VL_API_##id + sonic_ext_isolation_msg_id_base)
+
 #define VXLAN_MSG_ID(id) \
     (VL_API_##id + vxlan_msg_id_base)
 
@@ -2845,6 +2891,9 @@ vl_api_sonic_ext_pbh_interface_attach_detach_reply_t_handler (vl_api_sonic_ext_p
     _(SONIC_EXT_MSG_ID(SONIC_EXT_IP2ME_ENABLE_DISABLE_REPLY), sonic_ext_ip2me_enable_disable_reply) \
     _(SONIC_EXT_MSG_ID(SONIC_EXT_IFACE_LOOPBACK_SET_ACTION_REPLY), sonic_ext_iface_loopback_set_action_reply) \
     _(SONIC_EXT_TUNNEL_MSG_ID(SONIC_EXT_TUNNEL_ENCAP_TTL_SET_REPLY), sonic_ext_tunnel_encap_ttl_set_reply) \
+    _(SONIC_EXT_ISOLATION_MSG_ID(SONIC_EXT_ISOLATION_GROUP_ADD_DEL_REPLY), sonic_ext_isolation_group_add_del_reply) \
+    _(SONIC_EXT_ISOLATION_MSG_ID(SONIC_EXT_ISOLATION_GROUP_MEMBER_ADD_DEL_REPLY), sonic_ext_isolation_group_member_add_del_reply) \
+    _(SONIC_EXT_ISOLATION_MSG_ID(SONIC_EXT_ISOLATION_GROUP_BIND_REPLY), sonic_ext_isolation_group_bind_reply) \
     _(SONIC_EXT_MSG_ID(SONIC_EXT_FEATURE_GET_REPLY), sonic_ext_feature_get_reply) \
     _(SONIC_EXT_MSG_ID(SONIC_EXT_PBH_PROFILE_ADD_DEL_REPLY), sonic_ext_pbh_profile_add_del_reply) \
     _(SONIC_EXT_MSG_ID(SONIC_EXT_PBH_TABLE_ADD_REPLACE_REPLY), sonic_ext_pbh_table_add_replace_reply) \
@@ -2984,6 +3033,10 @@ static void get_base_msg_id()
     msg_base_lookup_name = format (0, "sonic_ext_tunnel_%08x%c", sonic_ext_tunnel_api_version, 0);
     sonic_ext_tunnel_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     assert(sonic_ext_tunnel_msg_id_base != (u16) ~0);
+
+    msg_base_lookup_name = format (0, "sonic_ext_isolation_%08x%c", sonic_ext_isolation_api_version, 0);
+    sonic_ext_isolation_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
+    assert(sonic_ext_isolation_msg_id_base != (u16) ~0);
 
     msg_base_lookup_name = format (0, "classify_%08x%c", classify_api_version, 0);
     classify_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
@@ -5775,6 +5828,127 @@ int vpp_iface_loopback_set_action(const char *hwif_name, int action)
 
     VPP_UNLOCK();
     return ret;
+}
+
+int vpp_isolation_group_add_del(uint32_t group_id, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_isolation_group_add_del_t *mp;
+    int ret;
+
+    VPP_LOCK();
+
+    __plugin_msg_base = sonic_ext_isolation_msg_id_base;
+    M(SONIC_EXT_ISOLATION_GROUP_ADD_DEL, mp);
+    mp->group_id = htonl(group_id);
+    mp->is_add = is_add;
+
+    S(mp);
+    WR(ret);
+
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) group %u is_add %d", __func__, ret, group_id, is_add);
+    } else {
+        SAIVPP_INFO("%s group %u is_add %d", __func__, group_id, is_add);
+    }
+
+    VPP_UNLOCK();
+    return ret;
+}
+
+int vpp_isolation_group_member_add_del_by_index(uint32_t group_id, uint32_t sw_if_index, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_isolation_group_member_add_del_t *mp;
+    int ret;
+
+    VPP_LOCK();
+
+    __plugin_msg_base = sonic_ext_isolation_msg_id_base;
+    M(SONIC_EXT_ISOLATION_GROUP_MEMBER_ADD_DEL, mp);
+    mp->group_id = htonl(group_id);
+    mp->sw_if_index = htonl(sw_if_index);
+    mp->is_add = is_add;
+
+    S(mp);
+    WR(ret);
+
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) group %u sw_if %u is_add %d", __func__, ret, group_id, sw_if_index, is_add);
+    } else {
+        SAIVPP_INFO("%s group %u sw_if %u is_add %d", __func__, group_id, sw_if_index, is_add);
+    }
+
+    VPP_UNLOCK();
+    return ret;
+}
+
+int vpp_isolation_group_member_add_del(uint32_t group_id, const char *hwif_name, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    u32 idx;
+
+    if (!hwif_name) {
+        return -EINVAL;
+    }
+
+    VPP_LOCK();
+    idx = get_swif_idx(vam, hwif_name);
+    VPP_UNLOCK();
+
+    if (idx == (u32) -1) {
+        SAIVPP_ERROR("Unable to get the sw_index for %s\n", hwif_name);
+        return -EINVAL;
+    }
+
+    return vpp_isolation_group_member_add_del_by_index(group_id, idx, is_add);
+}
+
+int vpp_isolation_group_bind_by_index(uint32_t sw_if_index, uint32_t group_id)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_isolation_group_bind_t *mp;
+    int ret;
+
+    VPP_LOCK();
+
+    __plugin_msg_base = sonic_ext_isolation_msg_id_base;
+    M(SONIC_EXT_ISOLATION_GROUP_BIND, mp);
+    mp->sw_if_index = htonl(sw_if_index);
+    mp->group_id = htonl(group_id);
+
+    S(mp);
+    WR(ret);
+
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) sw_if %u group %u", __func__, ret, sw_if_index, group_id);
+    } else {
+        SAIVPP_INFO("%s sw_if %u group %u", __func__, sw_if_index, group_id);
+    }
+
+    VPP_UNLOCK();
+    return ret;
+}
+
+int vpp_isolation_group_bind(const char *hwif_name, uint32_t group_id)
+{
+    vat_main_t *vam = &vat_main;
+    u32 idx;
+
+    if (!hwif_name) {
+        return -EINVAL;
+    }
+
+    VPP_LOCK();
+    idx = get_swif_idx(vam, hwif_name);
+    VPP_UNLOCK();
+
+    if (idx == (u32) -1) {
+        SAIVPP_ERROR("Unable to get the sw_index for %s\n", hwif_name);
+        return -EINVAL;
+    }
+
+    return vpp_isolation_group_bind_by_index(idx, group_id);
 }
 
 int vpp_sonic_ext_feature_get(const char *feature, bool *enabled)

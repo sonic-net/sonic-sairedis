@@ -1814,6 +1814,8 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
         return SAI_STATUS_FAILURE;
     }
 
+    CHECK_STATUS(vpp_isolation_vlan_member_added(br_port_id, hw_ifname));
+
     /* The bridge domain can have any MAC age when the first member joins:
      * VPP keeps the one of a VLAN with a router interface, with its MAC age,
      * when the last member leaves, and creates one in the slot of a deleted
@@ -1955,8 +1957,10 @@ sai_status_t SwitchVpp::vpp_remove_vlan_member(
         l2_punt_classify_remove(hw_ifname);
 
         /* Untagged member: parent itself is the BD member. No VTR was
-         * installed on add, so just remove the parent from the BD.
+         * installed on add, so clear isolation refs on the surviving parent
+         * interface and remove the parent from the BD.
          */
+        vpp_isolation_vlan_member_removed(br_port_oid, hw_ifname);
         set_sw_interface_l2_bridge(hw_ifname, bridge_id, false, VPP_API_PORT_TYPE_NORMAL);
         swif_bdid_untrack(hw_ifname);
     }
@@ -2396,6 +2400,11 @@ sai_status_t SwitchVpp::setBridgePort(
     SWSS_LOG_ENTER();
 
     auto sid = sai_serialize_object_id(br_port_id);
+
+    if (attr->id == SAI_BRIDGE_PORT_ATTR_ISOLATION_GROUP)
+    {
+        return setIsolationGroupBinding(SAI_OBJECT_TYPE_BRIDGE_PORT, br_port_id, attr);
+    }
 
     if (attr->id != SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE)
     {

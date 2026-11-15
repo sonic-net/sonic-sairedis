@@ -112,7 +112,9 @@ the Make source lists still match the 373 target/source pairs audited at
 VPP test linker wrapper, `sw_interface_feature_enable_disable`, under the same
 `if USE_VPP`. The in-place route update adds two more, `vpp_route_stats_query`
 and `vpp_route_stats_dump_all`. The bridge port FDB learning mode change adds
-one more VPP test linker wrapper, `set_l2_interface_flags`.
+one more VPP test linker wrapper, `set_l2_interface_flags`. SAI isolation group
+support adds `vpp/SwitchVppIsolation.cpp` and its VPP test linker wrappers
+under `if USE_VPP`.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.
