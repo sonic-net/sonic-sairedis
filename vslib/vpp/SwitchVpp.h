@@ -725,6 +725,33 @@ namespace saivs
                     _Out_ std::string &hwif_name,
                     _Out_ bool &is_tagged);
 
+            // Whether VPP learns MAC addresses on a bridge port, from its
+            // SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE (HW when unset).
+            bool bridge_port_learning_enabled(
+                    _In_ sai_object_id_t br_port_id);
+
+            // The VPP interface of every VLAN membership of a bridge port:
+            // the parent for an untagged one, <parent>.<vid> for a tagged one.
+            void bridge_port_vlan_hwifs(
+                    _In_ sai_object_id_t br_port_id,
+                    _Out_ std::vector<std::string> &hwifs);
+
+            // Turns MAC learning on or off on the VPP interface of every
+            // VLAN membership of a bridge port.
+            sai_status_t vpp_set_bridge_port_learning(
+                    _In_ sai_object_id_t br_port_id,
+                    _In_ bool enable);
+
+            sai_status_t setBridgePort(
+                    _In_ sai_object_id_t br_port_id,
+                    _In_ const sai_attribute_t *attr);
+
+            sai_status_t createBridgePort(
+                    _In_ sai_object_id_t br_port_id,
+                    _In_ sai_object_id_t switch_id,
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
             sai_status_t vpp_create_bvi_interface(
                     _In_ uint32_t attr_count,
                     _In_ const sai_attribute_t *attr_list,

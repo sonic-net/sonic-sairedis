@@ -1410,15 +1410,21 @@ sai_status_t SwitchVpp::createVlanMember(
 
     auto sid = sai_serialize_object_id(object_id);
 
+    TxnScope scope;
+
     CHECK_STATUS(create_internal(SAI_OBJECT_TYPE_VLAN_MEMBER, sid, switch_id, attr_count, attr_list));
 
-    sai_status_t status = vpp_create_vlan_member(attr_count, attr_list);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        remove_internal(SAI_OBJECT_TYPE_VLAN_MEMBER, sid);
-    }
-    return status;
+    scope.txn().onRollback("SAI object " + sid,
+            [this, sid]()
+            {
+                return remove_internal(SAI_OBJECT_TYPE_VLAN_MEMBER, sid);
+            });
 
+    CHECK_STATUS(vpp_create_vlan_member(attr_count, attr_list));
+
+    scope.commit();
+
+    return SAI_STATUS_SUCCESS;
 }
 
 /*
@@ -1586,6 +1592,79 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
 
     tagging_mode = attr_tag_mode->value.u32;
 
+    auto& txn = VppTransaction::current();
+    const std::string parent_hwif = hwifname;
+    const bool learning_off = !bridge_port_learning_enabled(br_port_id);
+
+    /* Leaves the bridge domain, then undoes what VPP did when the member left
+     * it, as vpp_remove_vlan_member() does. */
+    auto leave_bridge_domain = [this, bridge_id, port_id, parent_hwif, bd_has_member](const std::string &member)
+    {
+        return [this, bridge_id, port_id, parent_hwif, bd_has_member, member]()
+        {
+            int ret = set_sw_interface_l2_bridge(member.c_str(), bridge_id, false, VPP_API_PORT_TYPE_NORMAL);
+
+            if (objectTypeQuery(port_id) == SAI_OBJECT_TYPE_PORT)
+            {
+                interface_set_promiscuous(parent_hwif.c_str(), true);
+            }
+
+            uint32_t member_count = 0;
+
+            if (!bd_has_member &&
+                bridge_domain_get_member_count(bridge_id, &member_count) == 0 && member_count == 0)
+            {
+                vpp_bridge_domain_add_del(bridge_id, false);
+            }
+
+            return ret;
+        };
+    };
+
+    /* VPP turns learning on for an interface that joins a bridge domain;
+     * turning it off before the member comes up keeps it from learning MAC
+     * addresses that turning it off later would keep. Leaving the bridge
+     * domain resets it, so it needs no undo. */
+    auto turn_learning_off = [&](const char *member)
+    {
+        if (learning_off && set_l2_interface_flags(member, VPP_BD_FLAG_LEARN, false) != 0)
+        {
+            SWSS_LOG_ERROR("Failed to turn MAC learning off on %s (vlan %u)", member, vlan_id);
+            return false;
+        }
+        return true;
+    };
+
+    auto track_bridge_domain = [&](const std::string &member)
+    {
+        swif_bdid_track(member.c_str(), bridge_id);
+        txn.onRollback("bridge domain of " + member,
+                [this, member]()
+                {
+                    swif_bdid_untrack(member.c_str());
+                    return 0;
+                });
+    };
+
+    /* Best-effort: on failure the member still comes up, but control-plane
+     * punt on this member is not enabled. */
+    auto apply_punt = [&](const std::string &member, bool tagged)
+    {
+        if (l2_punt_classify_apply(member.c_str(), tagged, punt_arp, punt_ip6mc,
+                                   !m_dhcp_trap_copy,
+                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0)
+        {
+            SWSS_LOG_WARN("l2_punt_classify_apply failed for %s member %s (vlan %u)",
+                          tagged ? "tagged" : "untagged", member.c_str(), vlan_id);
+            return;
+        }
+        txn.onRollback("L2 punt classify of " + member,
+                [this, member]()
+                {
+                    return l2_punt_classify_remove(member.c_str());
+                });
+    };
+
     if (tagging_mode == SAI_VLAN_TAGGING_MODE_TAGGED)
     {
         /*
@@ -1593,100 +1672,131 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
         */
         snprintf(host_subifname, sizeof(host_subifname), "%s.%u", hwifname, vlan_id);
 
+        const std::string subif = host_subifname;
+
         /* lcp-auto-subint creates the host tap automatically */
-        if (create_vlan_sub_interface(hwifname, vlan_id, vlan_id) != 0)
+        if (txn.run("sub-interface " + subif,
+                    [&]()
+                    {
+                        return create_vlan_sub_interface(hwifname, vlan_id, vlan_id);
+                    },
+                    [this, parent_hwif, subif, vlan_id]()
+                    {
+                        int ret = delete_sub_interface(parent_hwif.c_str(), vlan_id);
+                        if (ret == 0)
+                        {
+                            aclForgetInterfacePolicy(subif.c_str());
+                            m_ifaceRegistry.remove(subif);
+                            m_sub_if_admin_up_pending.erase(subif);
+                        }
+                        return ret;
+                    }) != 0)
         {
             return SAI_STATUS_FAILURE;
         }
 
-        {
-            auto parent_rec = m_ifaceRegistry.findByHwif(hwifname);
+        auto parent_rec = m_ifaceRegistry.findByHwif(hwifname);
 
-            if (!parent_rec || !m_ifaceRegistry.addSubInterface(parent_rec, vlan_id,
-                    static_cast<uint16_t>(vlan_id)))
-            {
-                delete_sub_interface(hwifname, vlan_id);
-                return SAI_STATUS_FAILURE;
-            }
+        if (!parent_rec || !m_ifaceRegistry.addSubInterface(parent_rec, vlan_id,
+                static_cast<uint16_t>(vlan_id)))
+        {
+            return SAI_STATUS_FAILURE;
         }
 
         hw_ifname = host_subifname;
 
         // Keep the member down until its forwarding and inherited ACL policy
         // are ready. A failed bind must not expose an unfiltered VLAN member.
-        auto rollback_member = [&]() {
-            m_sub_if_admin_up_pending.erase(hw_ifname);
-            interface_set_state(hw_ifname, false);
-            aclRemoveInterfacePolicy(hw_ifname);
-            aclRemoveInterfacePbh(hw_ifname);
-            set_sw_interface_l2_bridge(hw_ifname, bridge_id, false, VPP_API_PORT_TYPE_NORMAL);
-            swif_bdid_untrack(hw_ifname);
-            if (delete_sub_interface(hwifname, vlan_id) == 0)
-            {
-                aclForgetInterfacePolicy(hw_ifname);
-                m_ifaceRegistry.remove(hw_ifname);
-                m_sub_if_admin_up_pending.erase(hw_ifname);
-            }
-        };
-
-        if (set_sw_interface_l2_bridge(hw_ifname, bridge_id, true, VPP_API_PORT_TYPE_NORMAL) != 0)
+        if (txn.run("bridge domain membership of " + subif,
+                    [&]()
+                    {
+                        return set_sw_interface_l2_bridge(hw_ifname, bridge_id, true, VPP_API_PORT_TYPE_NORMAL);
+                    },
+                    leave_bridge_domain(subif)) != 0)
         {
-            rollback_member();
             return SAI_STATUS_FAILURE;
         }
 
-        swif_bdid_track(hw_ifname, bridge_id);
+        track_bridge_domain(subif);
 
         /* Strip the outer 802.1Q tag on ingress to the BD; VPP pushes
          * it back on egress symmetrically. Required so the BD/BVI
          * sees untagged frames and ip4-dvr-reinject does not deliver
          * tagged frames to the LCP host tap.
          */
+        if (txn.run("VLAN tag rewrite of " + subif,
+                    [&]()
+                    {
+                        return set_l2_interface_vlan_tag_rewrite(hw_ifname, vlan_id, ~0u, VLAN_DOT1Q, L2_VTR_POP_1);
+                    },
+                    [subif, vlan_id]()
+                    {
+                        return set_l2_interface_vlan_tag_rewrite(subif.c_str(), vlan_id, ~0u, VLAN_DOT1Q, L2_VTR_DISABLED);
+                    }) != 0)
         {
-            vpp_l2_vtr_op_t vtr_op = L2_VTR_POP_1;
-            vpp_vlan_type_t push_dot1q = VLAN_DOT1Q;
-            uint32_t tag1 = (uint32_t)vlan_id;
-            uint32_t tag2 = ~0;
-            if (set_l2_interface_vlan_tag_rewrite(hw_ifname, tag1, tag2, push_dot1q, vtr_op) != 0)
-            {
-                rollback_member();
-                return SAI_STATUS_FAILURE;
-            }
+            return SAI_STATUS_FAILURE;
         }
+
+        if (!turn_learning_off(hw_ifname))
+        {
+            return SAI_STATUS_FAILURE;
+        }
+
+        // the inherit can fail with part of the policy bound
+        txn.onRollback("ACL policy of " + subif,
+                [this, subif]()
+                {
+                    aclRemoveInterfacePolicy(subif.c_str());
+                    aclRemoveInterfacePbh(subif.c_str());
+                    return 0;
+                });
 
         if (aclInheritInterfacePolicy(hwifname, hw_ifname) != SAI_STATUS_SUCCESS)
         {
-            rollback_member();
             return SAI_STATUS_FAILURE;
         }
 
         // Set interface state up, or once the parent is up if it isn't yet.
         // The inherited policy is ready before either activation path.
         vpp_set_sub_interface_state(hw_ifname, true);
+        txn.onRollback("admin state of " + subif,
+                [this, subif]()
+                {
+                    m_sub_if_admin_up_pending.erase(subif);
+                    return interface_set_state(subif.c_str(), false);
+                });
 
         /* Enable L2 classify-based punt on the sub-interface so control
          * protocols (LLDP, LACP, ARP, DHCP) are punted/copied to the
          * LCP host tap.  Tagged frames still carry the 802.1Q header
          * when l2-input-classify runs (VTR has not yet stripped it).
-         *
-         * Treated as best-effort: on failure the member still comes
-         * up, but control-plane punt on this member is not enabled.
          */
-        if (l2_punt_classify_apply(hw_ifname, true /*tagged*/, punt_arp, punt_ip6mc,
-                                   !m_dhcp_trap_copy,
-                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0) {
-            SWSS_LOG_WARN("l2_punt_classify_apply failed for tagged member %s (vlan %u)",
-                          hw_ifname, vlan_id);
-        }
+        apply_punt(subif, true);
     }
     else if (tagging_mode == SAI_VLAN_TAGGING_MODE_UNTAGGED)
     {
         hw_ifname = hwifname;
 
         //Create bridge and set the l2 port
-        set_sw_interface_l2_bridge(hw_ifname,bridge_id, true, VPP_API_PORT_TYPE_NORMAL);
+        if (txn.run("bridge domain membership of " + parent_hwif,
+                    [&]()
+                    {
+                        return set_sw_interface_l2_bridge(hw_ifname, bridge_id, true, VPP_API_PORT_TYPE_NORMAL);
+                    },
+                    leave_bridge_domain(parent_hwif)) != 0)
+        {
+            SWSS_LOG_ERROR("Failed to add %s to bridge domain %u", hw_ifname, bridge_id);
+            return SAI_STATUS_FAILURE;
+        }
 
-        swif_bdid_track(hw_ifname, bridge_id);
+        track_bridge_domain(parent_hwif);
+
+        /* The parent is live as soon as it joins: turn learning off before
+         * anything else. */
+        if (!turn_learning_off(hw_ifname))
+        {
+            return SAI_STATUS_FAILURE;
+        }
 
         // Untagged BD member: do NOT install an input tag-rewrite on
         // the phy. The wire frame is untagged and must remain untagged
@@ -1696,15 +1806,8 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
         /* Enable L2 classify-based punt on the parent so control
          * protocols (LLDP, LACP, ARP, DHCP) arriving on the parent
          * are punted/copied to the LCP host tap.
-         *
-         * Treated as best-effort; see the tagged branch above.
          */
-        if (l2_punt_classify_apply(hw_ifname, false /*untagged*/, punt_arp, punt_ip6mc,
-                                   !m_dhcp_trap_copy,
-                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0) {
-            SWSS_LOG_WARN("l2_punt_classify_apply failed for untagged member %s (vlan %u)",
-                          hw_ifname, vlan_id);
-        }
+        apply_punt(parent_hwif, false);
     }
     else {
         SWSS_LOG_ERROR("Tagging Mode %d not implemented", tagging_mode);
@@ -2136,6 +2239,192 @@ bool SwitchVpp::vlan_member_hwif(
     }
 
     return true;
+}
+
+/*
+ * SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE.
+ *
+ * VPP has a per-interface learn flag (the l2_flags API), and the bridge domain
+ * member of a bridge port is a different VPP interface per VLAN: the parent
+ * for an untagged membership, <parent>.<vid> for a tagged one. So the mode is
+ * applied to every VLAN membership the bridge port has when it is set, and
+ * again whenever the bridge port joins a VLAN, since VPP turns learning back
+ * on for an interface that joins a bridge domain.
+ *
+ * DISABLE turns learning off. HW, the default, and the modes that learn and
+ * report the MACs (CPU_TRAP, CPU_LOG, FDB_NOTIFICATION) keep it on, which is
+ * what saivpp does already: VPP learns, and saivpp reports each MAC as a SAI
+ * FDB event. DROP also drops frames from unknown source MACs, which VPP cannot
+ * do per interface, so it is rejected rather than half-honoured.
+ *
+ * MC-LAG is the user: iccpd disables learning on the peer link while the ICCP
+ * session is up, since the MACs behind the peer come from ICCP instead.
+ * Tunnel bridge ports are left to TunnelManager, which never learns on them.
+ */
+static bool learning_mode_learns(
+        _In_ int32_t mode)
+{
+    SWSS_LOG_ENTER();
+
+    return mode != SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE;
+}
+
+bool SwitchVpp::bridge_port_learning_enabled(
+        _In_ sai_object_id_t br_port_id)
+{
+    SWSS_LOG_ENTER();
+
+    auto attr = stored_attr(SAI_OBJECT_TYPE_BRIDGE_PORT,
+            sai_serialize_object_id(br_port_id),
+            SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE);
+
+    return attr == nullptr || learning_mode_learns(attr->value.s32);
+}
+
+void SwitchVpp::bridge_port_vlan_hwifs(
+        _In_ sai_object_id_t br_port_id,
+        _Out_ std::vector<std::string> &hwifs)
+{
+    SWSS_LOG_ENTER();
+
+    hwifs.clear();
+
+    auto br_port = get_sai_object(SAI_OBJECT_TYPE_BRIDGE_PORT, sai_serialize_object_id(br_port_id));
+
+    if (!br_port)
+    {
+        return;
+    }
+
+    auto members = br_port->get_child_objs(SAI_OBJECT_TYPE_VLAN_MEMBER);
+
+    if (!members)
+    {
+        return;
+    }
+
+    for (auto &kv: *members)
+    {
+        const auto &member = kv.second;
+
+        auto vlan = member->get_linked_object(SAI_OBJECT_TYPE_VLAN, SAI_VLAN_MEMBER_ATTR_VLAN_ID);
+
+        sai_attribute_t vid_attr;
+
+        vid_attr.id = SAI_VLAN_ATTR_VLAN_ID;
+
+        if (!vlan || vlan->get_attr(vid_attr) != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_WARN("Cannot resolve the VLAN of vlan member %s", kv.first.c_str());
+            continue;
+        }
+
+        std::string hwif;
+        bool tagged;
+
+        if (vlan_member_hwif(*member, vid_attr.value.u16, hwif, tagged))
+        {
+            hwifs.push_back(hwif);
+        }
+    }
+}
+
+sai_status_t SwitchVpp::vpp_set_bridge_port_learning(
+        _In_ sai_object_id_t br_port_id,
+        _In_ bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<std::string> hwifs;
+
+    bridge_port_vlan_hwifs(br_port_id, hwifs);
+
+    auto& txn = VppTransaction::current();
+
+    for (const auto &hwif: hwifs)
+    {
+        if (txn.run(std::string("MAC learning ") + (enable ? "on" : "off") + " on " + hwif,
+                    [&]()
+                    {
+                        return set_l2_interface_flags(hwif.c_str(), VPP_BD_FLAG_LEARN, enable);
+                    },
+                    [hwif, enable]()
+                    {
+                        return set_l2_interface_flags(hwif.c_str(), VPP_BD_FLAG_LEARN, !enable);
+                    }) != 0)
+        {
+            SWSS_LOG_ERROR("Failed to turn MAC learning %s on %s",
+                    enable ? "on" : "off", hwif.c_str());
+            return SAI_STATUS_FAILURE;
+        }
+
+        SWSS_LOG_NOTICE("MAC learning %s on %s (bridge port %s)",
+                enable ? "on" : "off", hwif.c_str(),
+                sai_serialize_object_id(br_port_id).c_str());
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::createBridgePort(
+        _In_ sai_object_id_t br_port_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+{
+    SWSS_LOG_ENTER();
+
+    auto mode = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE, attr_count, attr_list);
+
+    if (mode && mode->value.s32 == SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DROP)
+    {
+        SWSS_LOG_ERROR("Bridge port %s: FDB learning mode DROP is not supported",
+                sai_serialize_object_id(br_port_id).c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+
+    /* A new bridge port is in no VLAN yet; its learning mode is applied as
+     * it joins each one, in vpp_create_vlan_member(). */
+    return create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT,
+            sai_serialize_object_id(br_port_id), switch_id, attr_count, attr_list);
+}
+
+sai_status_t SwitchVpp::setBridgePort(
+        _In_ sai_object_id_t br_port_id,
+        _In_ const sai_attribute_t *attr)
+{
+    SWSS_LOG_ENTER();
+
+    auto sid = sai_serialize_object_id(br_port_id);
+
+    if (attr->id != SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE)
+    {
+        return set_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid, attr);
+    }
+
+    if (attr->value.s32 == SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DROP)
+    {
+        SWSS_LOG_ERROR("Bridge port %s: FDB learning mode DROP is not supported", sid.c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+
+    TxnScope scope;
+
+    if (!is_tunnel_bridge_port(br_port_id))
+    {
+        bool enable = learning_mode_learns(attr->value.s32);
+
+        if (enable != bridge_port_learning_enabled(br_port_id))
+        {
+            CHECK_STATUS(vpp_set_bridge_port_learning(br_port_id, enable));
+        }
+    }
+
+    CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid, attr));
+
+    scope.commit();
+
+    return SAI_STATUS_SUCCESS;
 }
 
 /*

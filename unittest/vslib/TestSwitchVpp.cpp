@@ -250,6 +250,8 @@ int __wrap_vpp_classify_set_interface_l2_tables(const char *hwif_name, uint32_t 
     SWSS_LOG_ENTER();
 
     g_l2Tables[hwif_name] = {ip4_table_index, ip6_table_index, other_table_index};
+    vppMock().calls.push_back({"vpp_classify_set_interface_l2_tables", hwif_name ? hwif_name : "",
+            ip4_table_index, ip6_table_index, is_input});
     return 0;
 }
 

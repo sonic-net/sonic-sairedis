@@ -711,6 +711,10 @@ extern "C" int __wrap_configure_lcp_interface(const char *name, const char *host
 extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_id, bool add, uint32_t port_type)
 {
     SWSS_LOG_ENTER();
+    if (add && name && vppMock().l2BridgeAddFailures.count(name))
+    {
+        return -1;
+    }
     if (add)
     {
         vppMock().bridgePorts.insert(name);
@@ -723,6 +727,13 @@ extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_i
     }
     vppMock().calls.push_back({"set_sw_interface_l2_bridge", name ? name : "", bd_id, port_type, add});
     return 0;
+}
+
+extern "C" int __wrap_set_l2_interface_flags(const char *name, vpp_bd_flags_t flags, bool enable)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"set_l2_interface_flags", name, (uint32_t)flags, 0, enable});
+    return vppMock().l2FlagsResult;
 }
 
 extern "C" int __wrap_refresh_interfaces_list() {
