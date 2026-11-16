@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <map>
 #include <set>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -293,6 +294,14 @@ struct VppMock
     std::map<std::string, std::pair<uint32_t, uint8_t>> subnetDecaps;
     // Entries, by the same key, VPP fails to add
     std::set<std::string> subnetDecapFailures;
+    // When true, vpp_vxlan_tunnel_add_del rejects duplicate (source, destination, ports, VNI) adds
+    bool rejectDuplicateVxlanTunnels = false;
+    std::set<std::string> activeVxlanTunnels;
+    int vxlanTunnelDelResult = 0;
+    int nbrAddDelResult = 0;
+    // IPv4 neighbor adds (true) or deletes (false) VPP fails, by address in
+    // network order and sw_if_index
+    std::set<std::tuple<uint32_t, uint32_t, bool>> ip4NbrFailures;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;

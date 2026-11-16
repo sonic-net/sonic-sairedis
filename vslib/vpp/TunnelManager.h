@@ -147,7 +147,8 @@ namespace saivs
             _In_  sai_object_id_t nexthop_oid,
             _In_  sai_object_id_t vrf_oid,
             _Out_ u_int32_t &sw_if_index,
-            _In_  bool allow_create = false);
+            _In_  bool allow_create = false,
+            _Inout_ sai_ip_address_t *nh_addr = nullptr);
         /**
          * @brief Set VxLAN router default MAC address.
          */
@@ -349,9 +350,27 @@ namespace saivs
         void remove_decap_host_path(
             _Inout_ TunnelVPPData& tunnel_data,
             _In_ const char* hw_bvi_ifname);
+        struct SharedEncapKey {
+            L2TunnelKey endpoint;
+            uint16_t src_port = 0;
+            uint16_t dst_port = 0;
+
+            bool operator<(const SharedEncapKey& other) const
+            {
+                return std::tie(endpoint, src_port, dst_port) <
+                       std::tie(other.endpoint, other.src_port, other.dst_port);
+            }
+
+            bool operator==(const SharedEncapKey& other) const
+            {
+                return !(*this < other) && !(other < *this);
+            }
+        };
         struct VxlanEncapEntry {
+            SharedEncapKey key;
             vpp_vxlan_tunnel_t req;
             TunnelVPPData tunnel_data;
+            sai_ip_address_t nbr_ip{};
             std::array<uint8_t, 6> dst_mac;
             bool has_decap = false;
             // The next hop names its VNI, so a route in any VRF uses this
@@ -366,6 +385,29 @@ namespace saivs
             _In_ uint32_t from_sw_if_index,
             _In_ uint32_t to_sw_if_index,
             _In_ bool decap_any);
+        /*
+         * Shared VPP VXLAN encap tunnels keyed by (local VTEP, remote VTEP,
+         * src/dst UDP port, VNI). Multiple SAI TUNNEL_ENCAP nexthops (e.g.
+         * make-before-break inner router MAC updates, peer ToR router MACs
+         * behind an EVPN anycast VTEP, or a mapper-derived and explicit-VNI
+         * next hop for the same VNI) can target the same outer VTEP, port,
+         * and VNI; VPP identifies a VXLAN tunnel by that 5-tuple and rejects
+         * duplicate creates with TUNNEL_EXIST. Each owning SAI next hop gets
+         * its own no-fib-entry neighbor IP on the shared tunnel so distinct
+         * MAC rewrites never collide and ECMP members keep distinct VPP path
+         * identities.
+         */
+        struct SharedEncapOwner {
+            sai_ip_address_t nbr_ip{};
+            std::array<uint8_t, 6> dst_mac{};
+        };
+        struct SharedVxlanEncapTunnel {
+            vpp_vxlan_tunnel_t req{};
+            TunnelVPPData tunnel_data;
+            std::map<sai_object_id_t, SharedEncapOwner> owner_neighbors;
+            std::set<sai_object_id_t> decap_owners;
+        };
+        std::map<SharedEncapKey, SharedVxlanEncapTunnel> m_shared_encap_tunnels;
         // One next hop can select a different mapped VNI for each route VRF.
         std::unordered_map<sai_object_id_t, std::vector<VxlanEncapEntry>> m_tunnel_encap_nexthop_map;
         /*
@@ -449,7 +491,7 @@ namespace saivs
                         _In_ uint32_t vni,
                         _In_ sai_object_id_t exclude_entry_oid = SAI_NULL_OBJECT_ID);
 
-        void install_nexthop_vxlan_decap_for_vni(
+        sai_status_t install_nexthop_vxlan_decap_for_vni(
                         _In_ sai_object_id_t tunnel_map_oid,
                         _In_ uint32_t vni,
                         _In_ sai_object_id_t vr_oid);
@@ -457,7 +499,32 @@ namespace saivs
         void remove_nexthop_vxlan_decap_for_map_entry(
                         _In_ const std::string& serializedObjectId);
 
+        sai_status_t acquire_shared_vxlan_encap(
+                        _In_ sai_object_id_t nexthop_oid,
+                        _In_ const sai_ip_address_t& src_ip,
+                        _In_ const sai_ip_address_t& dst_ip,
+                        _In_ vpp_vxlan_tunnel_t& req,
+                        _In_ const std::shared_ptr<IpVrfInfo>& vrf,
+                        _In_ const std::array<uint8_t, 6>& dst_mac,
+                        _Out_ VxlanEncapEntry& out_entry);
+
+        sai_status_t release_shared_vxlan_encap(
+                        _In_ sai_object_id_t nexthop_oid,
+                        _In_ VxlanEncapEntry& entry);
+
+        static bool allocate_shared_encap_nbr_ip(
+                        _In_ const SharedVxlanEncapTunnel& shared,
+                        _In_ const sai_ip_address_t& default_dst_ip,
+                        _Out_ sai_ip_address_t& out_ip);
+
+        sai_status_t set_vpp_vxlan_encap_neighbor(
+                        _In_ const vpp_ip_addr_t& nbr_addr,
+                        _In_ uint32_t sw_if_index,
+                        _In_ const std::array<uint8_t, 6>& dst_mac,
+                        _In_ bool is_add);
+
         sai_status_t remove_vxlan_encap_entries(
+                        _In_ sai_object_id_t nexthop_oid,
                         _Inout_ std::vector<VxlanEncapEntry>& entries);
 
         /**
@@ -474,7 +541,8 @@ namespace saivs
                         _In_  vpp_vxlan_tunnel_t& req,
                         _Out_ TunnelVPPData& tunnel_data,
                         _In_  bool skip_neighbor = false,
-                        _In_  const uint8_t* inner_dst_mac = nullptr);
+                        _In_  const uint8_t* inner_dst_mac = nullptr,
+                        _In_  const vpp_ip_addr_t* neighbor_addr = nullptr);
 
         /**
          * @brief Remove VPP VXLAN tunnel encapsulation.
@@ -489,7 +557,8 @@ namespace saivs
                         _In_  vpp_vxlan_tunnel_t& req,
                         _In_ TunnelVPPData& tunnel_data,
                         _In_  bool skip_neighbor = false,
-                        _In_  const uint8_t* inner_dst_mac = nullptr);
+                        _In_  const uint8_t* inner_dst_mac = nullptr,
+                        _In_  const vpp_ip_addr_t* neighbor_addr = nullptr);
 
         sai_status_t create_vpp_vxlan_decap(
                         _Out_ TunnelVPPData& tunnel_data);
