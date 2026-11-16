@@ -114,7 +114,9 @@ VPP test linker wrapper, `sw_interface_feature_enable_disable`, under the same
 and `vpp_route_stats_dump_all`. Subnet decap adds two more,
 `vpp_sonic_ext_subnet_decap_supported` and `vpp_sonic_ext_subnet_decap_add_del`.
 The Barefoot init path removal drops the unused `SONIC_ASIC_PLATFORM_BAREFOOT`
-conditional from `configure.ac`.
+conditional from `configure.ac`. Shared VXLAN encap tunnel support adds the
+VPP test linker wrappers `ip6_nbr_add_del`, `sw_interface_set_mac_by_index`,
+and `interface_ip_address_add_del` under `if USE_VPP`.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.

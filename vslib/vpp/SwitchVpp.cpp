@@ -1953,21 +1953,8 @@ sai_status_t SwitchVpp::create_dispatch(
                 {
                     return remove_internal(object_type, sid);
                 });
-        bool is_l2_vni_to_vlan = false;
-        for (uint32_t i = 0; i < attr_count; ++i) {
-            if (attr_list[i].id == SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE &&
-                attr_list[i].value.s32 == SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID) {
-                is_l2_vni_to_vlan = true;
-                break;
-            }
-        }
-
-        sai_status_t status = m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry(
+        return m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry(
             serializedObjectId, attr_count, attr_list);
-        if (!is_l2_vni_to_vlan) {
-            return SAI_STATUS_SUCCESS;
-        }
-        return status;
     }
 
     if (object_type == SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY)

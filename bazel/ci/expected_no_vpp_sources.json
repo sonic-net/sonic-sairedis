@@ -891,7 +891,7 @@
       "unittest/saidump/Makefile.am": "4ac16bfd156c8129bafbcdc7f08f88b66bcb3aac190269efe5c1e98ba65a29fb",
       "unittest/saisdkdump/Makefile.am": "cd389c61c35b266ee8b2fc9d5e026c895585ce738103ef904b8d2fa85d04ce3a",
       "unittest/syncd/Makefile.am": "a0eff6ccef5df9b8a855ce1a128b85479a308b6f74b60366332e26326b867dd6",
-      "unittest/vslib/Makefile.am": "32e9a320a17c4f66fec79ea7601443b9697a023913ffb8f5a00601169ba30a90",
+      "unittest/vslib/Makefile.am": "d2912ca1d3797cf9a14d7eb9e00d1e6f00eb12773ad15eee6c43ce692ae8ce5d",
       "vslib/Makefile.am": "45802dc1ca6c8283c8358b4056ac250c81096ad6bb95fbadaeb4193becf3d3a8"
     }
   },

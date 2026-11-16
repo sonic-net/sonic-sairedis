@@ -414,6 +414,15 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
 {
     SWSS_LOG_ENTER();
 
+    char src[INET6_ADDRSTRLEN];
+    char dst[INET6_ADDRSTRLEN];
+    vpp_ip_addr_t_to_string(&tunnel->src_address, src, sizeof(src));
+    vpp_ip_addr_t_to_string(&tunnel->dst_address, dst, sizeof(dst));
+    std::string key = std::string(src) + "|" + dst + "|" +
+        std::to_string(tunnel->src_port) + "|" +
+        std::to_string(tunnel->dst_port) + "|" +
+        std::to_string(tunnel->vni);
+
     if (is_add)
     {
         if (!g_vxlanTunnelAddResults.empty())
@@ -426,13 +435,22 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             }
         }
 
+        if (vppMock().rejectDuplicateVxlanTunnels && vppMock().activeVxlanTunnels.count(key))
+        {
+            return -13;
+        }
         *sw_if_index = g_nextSwIfIndex++;
-
-        char dst[INET6_ADDRSTRLEN];
-
-        vpp_ip_addr_t_to_string(&tunnel->dst_address, dst, sizeof(dst));
         g_vxlanTunnelDst[*sw_if_index] = dst;
         g_vxlanTunnelDecapAny[*sw_if_index] = tunnel->decap_any;
+        vppMock().activeVxlanTunnels.insert(key);
+    }
+    else
+    {
+        if (vppMock().vxlanTunnelDelResult != 0)
+        {
+            return vppMock().vxlanTunnelDelResult;
+        }
+        vppMock().activeVxlanTunnels.erase(key);
     }
 
     vppMock().calls.push_back({"vpp_vxlan_tunnel_add_del", "", tunnel->vni, is_add ? *sw_if_index : 0, is_add});
@@ -471,12 +489,6 @@ int __wrap_l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint
     vppMock().calls.push_back({"l2fib_add_del_by_index", std::to_string(sw_if_index) + " " + macStr(mac), bd_id, is_static_mac, is_add});
     return is_add ? 0 : g_l2fibByIndexDelResult;
 }
-
-int __wrap_sw_interface_set_mac_by_index(uint32_t sw_if_index, uint8_t *mac_address) { return 0; }
-int __wrap_interface_ip_address_add_del(const char *hw_ifname, vpp_ip_route_t *prefix, bool is_add) { return 0; }
-
-int __wrap_ip6_nbr_add_del(const char *hwif_name, uint32_t sw_if_index, struct sockaddr_in6 *addr,
-        bool is_static, bool no_fib_entry, uint8_t *mac, bool is_add) { return 0; }
 
 }
 
@@ -4529,7 +4541,8 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
 
         sai_object_id_t createEncapMapEntry(
                 sai_object_id_t vr,
-                uint32_t vni)
+                uint32_t vni,
+                sai_status_t expected = SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ENTER();
 
@@ -4546,7 +4559,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             eattrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE;
             eattrs[3].value.u32 = vni;
 
-            EXPECT_EQ(SAI_STATUS_SUCCESS,
+            EXPECT_EQ(expected,
                     m_sw->create(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry), m_switchId, 4, eattrs));
 
             return entry;
@@ -4884,8 +4897,9 @@ TEST_F(SwitchVppTunnelNexthop, DecapTermWithoutLocalReceiveLeavesNothingBehind)
 }
 
 /*
- * A late decap that fails after its tunnel was recreated with decap_any gets
- * the tunnel recreated as it was, and the next hop's routes rebound to it.
+ * A late decap that fails after its tunnel was recreated with decap_any fails
+ * the map entry, gets the tunnel recreated as it was, and the next hop's
+ * routes rebound to it.
  */
 TEST_F(SwitchVppTunnelNexthop, FailedLateDecapRestoresTheTunnel)
 {
@@ -4899,8 +4913,10 @@ TEST_F(SwitchVppTunnelNexthop, FailedLateDecapRestoresTheTunnel)
     vppMock().calls.clear();
     vppMock().setVrfResult = -1;
 
-    createEncapMapEntry(m_vrB, 4000);
+    auto mapEntry = createEncapMapEntry(m_vrB, 4000, SAI_STATUS_FAILURE);
     vppMock().setVrfResult = 0;
+
+    EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(mapEntry)));
 
     auto tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
 
@@ -5652,6 +5668,60 @@ TEST_F(SwitchVppDecapHostPath, LateRouterInterfaceInstallsPendingHostPathsWithou
     ASSERT_EQ(2u, m_redirects.size());
     EXPECT_EQ("tap_" + nhBvi + " Vrft", m_redirects[0]);
     EXPECT_EQ("tap_" + termBvi + " Vrft", m_redirects[1]);
+}
+
+TEST_F(SwitchVppDecapHostPath, TwoSharedNextHopsWithLateRouterInterfaceInstallOneHostPath)
+{
+    sai_object_id_t port0 = registerPhysicalPort("TenGigabitEthernet0/0/0", "Ethernet0");
+    const uint8_t peerMac[6] = { 0x02, 0x00, 0xaa, 0xbb, 0xcc, 0x22 };
+
+    vppMock().calls.clear();
+    m_redirects.clear();
+    m_deletedRedirects.clear();
+
+    sai_object_id_t firstNh = SAI_NULL_OBJECT_ID;
+    sai_object_id_t secondNh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, firstNh, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, secondNh, peerMac));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(1u, bvis.size());
+    std::string sharedBvi = "bvi" + std::to_string(bvis[0].id);
+
+    EXPECT_TRUE(vppCallsTo("configure_lcp_interface").empty());
+    EXPECT_TRUE(m_redirects.empty());
+
+    // A late router interface in the VRF must pair the shared decap BVI once.
+    m_kernelMasters["Ethernet0.100"] = "Vrft";
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubPortRif(m_vrB, port0, 100));
+
+    size_t bviPairs = 0;
+    for (const auto& c : vppCallsTo("configure_lcp_interface"))
+    {
+        if (c.name == sharedBvi + " tap_" + sharedBvi && c.flag)
+        {
+            bviPairs++;
+        }
+    }
+    EXPECT_EQ(1u, bviPairs);
+    EXPECT_EQ((std::vector<std::string>{"tap_" + sharedBvi + " Vrft"}), m_redirects);
+
+    // Removing the first sharer leaves the shared decap BVI and host path live.
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(firstNh)));
+    EXPECT_TRUE(vppCallsTo("configure_lcp_interface").empty());
+    EXPECT_TRUE(m_deletedRedirects.empty());
+
+    // Removing the last sharer tears down the host path and decap BVI cleanly.
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(secondNh)));
+    auto unpairs = vppCallsTo("configure_lcp_interface");
+    ASSERT_EQ(1u, unpairs.size());
+    EXPECT_FALSE(unpairs[0].flag);
+    EXPECT_EQ(sharedBvi + " tap_" + sharedBvi, unpairs[0].name);
+    EXPECT_EQ((std::vector<std::string>{"tap_" + sharedBvi}), m_deletedRedirects);
 }
 
 TEST_F(SwitchVppDecapHostPath, DecapTermBviGetsAndTearsDownHostPath)
