@@ -3873,6 +3873,7 @@ namespace
         PartialFailure,
         PartialFailureWithUntouchedObject,
         FailureThenSuccessWithUntouchedStatuses,
+        SuccessThenFailureWithUntouchedOutputs,
     };
 
     void testBulkResultContract(FlexCounterBulkResult result)
@@ -3911,6 +3912,16 @@ namespace
             EXPECT_EQ(statCount, 1u);
             EXPECT_EQ(mode, SAI_STATS_MODE_BULK_READ_AND_CLEAR);
             gate.read(keys[0].key.object_id, count, false);
+            if (result == FlexCounterBulkResult::SuccessThenFailureWithUntouchedOutputs && call == 2)
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const auto index = std::find(objects.begin(), objects.end(), keys[i].key.object_id) - objects.begin();
+                    EXPECT_EQ(values[i], 111u * (index + 1))
+                        << "An untouched SDK output must retain the previous payload";
+                }
+                return SAI_STATUS_FAILURE;
+            }
             for (uint32_t i = 0; i < count; ++i)
             {
                 const auto index = std::find(objects.begin(), objects.end(), keys[i].key.object_id) - objects.begin();
@@ -3935,6 +3946,7 @@ namespace
             }
             return result == FlexCounterBulkResult::SuccessWithoutObjectStatuses ||
                 result == FlexCounterBulkResult::SuccessWithObjectFailure ||
+                result == FlexCounterBulkResult::SuccessThenFailureWithUntouchedOutputs ||
                 (result == FlexCounterBulkResult::FailureThenSuccessWithUntouchedStatuses && call == 2) ?
                 SAI_STATUS_SUCCESS : SAI_STATUS_FAILURE;
         };
@@ -3955,11 +3967,12 @@ namespace
             table.del(toOid(objects[i]));
             table.set(toOid(objects[i]), {{name, std::to_string(1001 + i)}});
         }
-        const bool repeat = result == FlexCounterBulkResult::FailureThenSuccessWithUntouchedStatuses;
+        const bool repeat = result == FlexCounterBulkResult::FailureThenSuccessWithUntouchedStatuses ||
+            result == FlexCounterBulkResult::SuccessThenFailureWithUntouchedOutputs;
         if (repeat)
         {
             // Drive two complete collection passes while the worker is disabled
-            // so status carry-forward is independent of timer scheduling.
+            // so result carry-forward is independent of timer scheduling.
             std::unique_lock<std::mutex> lock(fc.m_syncState.mutex);
             fc.collectCounters(table, lock);
             fc.collectCounters(table, lock);
@@ -3983,10 +3996,12 @@ namespace
         for (size_t i = 0; i < objects.size(); ++i)
         {
             const bool published = result == FlexCounterBulkResult::SuccessWithoutObjectStatuses ||
-                result == FlexCounterBulkResult::FailureWithoutObjectStatuses || i != 1;
+                result == FlexCounterBulkResult::FailureWithoutObjectStatuses ||
+                result == FlexCounterBulkResult::SuccessThenFailureWithUntouchedOutputs || i != 1;
             std::string value;
             EXPECT_TRUE(table.hget(toOid(objects[i]), name, value));
-            EXPECT_EQ(value, std::to_string(published ? 111 * (i + 1) * (repeat ? 2 : 1) : 1001 + i));
+            const auto multiplier = result == FlexCounterBulkResult::FailureThenSuccessWithUntouchedStatuses ? 2 : 1;
+            EXPECT_EQ(value, std::to_string(published ? 111 * (i + 1) * multiplier : 1001 + i));
             fc.removeCounter(objects[i]);
             table.del(toOid(objects[i]));
         }
@@ -4426,7 +4441,7 @@ namespace
             auto remainingVids = allVids;
             remainingVids.erase(objects.back());
             // Either lock acquisition order is valid; both requests must drain
-            // before the poller continues with the updated plugin membership.
+            // before the polling thread continues with the updated plugin membership.
             EXPECT_TRUE(enumeratedVids == allVids || enumeratedVids == remainingVids);
         }
         EXPECT_TRUE(updateFinished) << "The updater waited for the rest of the polling sweep";
@@ -6520,6 +6535,134 @@ TEST(FlexCounter, bulkOverallSuccessHonorsObjectStatuses)
 TEST(FlexCounter, bulkObjectFailureStatusSurvivesUntouchedSuccessfulPass)
 {
     testBulkResultContract(FlexCounterBulkResult::FailureThenSuccessWithUntouchedStatuses);
+}
+
+TEST(FlexCounter, bulkFailureRetainsUntouchedPreviousPayload)
+{
+    testBulkResultContract(FlexCounterBulkResult::SuccessThenFailureWithUntouchedOutputs);
+}
+
+TEST(FlexCounter, pendingRemovalBeforeBulkSnapshotPreservesSurvivorCache)
+{
+    auto vendor = std::make_shared<MockableSaiInterface>();
+    FlexCounterSdkGate gate;
+    const auto port = generateOids(1, SAI_OBJECT_TYPE_PORT).front();
+    const auto queues = generateOids(2, SAI_OBJECT_TYPE_QUEUE);
+    const std::string portStat = "SAI_PORT_STAT_IF_IN_OCTETS";
+    const std::string queueStat = "SAI_QUEUE_STAT_PACKETS";
+    bool leaveOutputsUntouched = false;
+    uint32_t bulkCalls = 0;
+    vendor->mock_queryStatsCapability = [](sai_object_id_t, sai_object_type_t type,
+            sai_stat_capability_list_t* capability) -> sai_status_t
+    {
+        if (capability->count < 1)
+        {
+            capability->count = 1;
+            return SAI_STATUS_BUFFER_OVERFLOW;
+        }
+
+        capability->list[0].stat_enum = type == SAI_OBJECT_TYPE_PORT ?
+            static_cast<sai_stat_id_t>(SAI_PORT_STAT_IF_IN_OCTETS) :
+            static_cast<sai_stat_id_t>(SAI_QUEUE_STAT_PACKETS);
+        capability->list[0].stat_modes = SAI_STATS_MODE_READ | SAI_STATS_MODE_BULK_READ;
+        return SAI_STATUS_SUCCESS;
+    };
+    vendor->mock_getStats = [](sai_object_type_t, sai_object_id_t,
+            uint32_t count, const sai_stat_id_t*, uint64_t* values)
+    {
+        std::fill(values, values + count, 1);
+        return SAI_STATUS_SUCCESS;
+    };
+    vendor->mock_bulkGetStats = [&](sai_object_id_t, sai_object_type_t type,
+            uint32_t count, const sai_object_key_t* keys, uint32_t statCount,
+            const sai_stat_id_t*, sai_stats_mode_t, sai_status_t* statuses,
+            uint64_t* values)
+    {
+        if (type == SAI_OBJECT_TYPE_PORT)
+        {
+            gate.read(keys[0].key.object_id, count, false);
+            std::fill(statuses, statuses + count, SAI_STATUS_SUCCESS);
+            std::fill(values, values + count * statCount, 1);
+            return SAI_STATUS_SUCCESS;
+        }
+
+        ++bulkCalls;
+        EXPECT_EQ(type, SAI_OBJECT_TYPE_QUEUE);
+        EXPECT_EQ(statCount, 1u);
+        if (leaveOutputsUntouched)
+        {
+            EXPECT_EQ(count, 1u);
+            EXPECT_EQ(keys[0].key.object_id, queues[1]);
+            EXPECT_EQ(values[0], 22u);
+            EXPECT_EQ(statuses[0], SAI_STATUS_SUCCESS);
+            return SAI_STATUS_FAILURE;
+        }
+
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            values[i] = keys[i].key.object_id == queues[0] ? 11 : 22;
+            statuses[i] = keys[i].key.object_id == queues[0] ? SAI_STATUS_FAILURE : SAI_STATUS_SUCCESS;
+        }
+
+        return SAI_STATUS_FAILURE;
+    };
+    FlexCounter fc("pending_bulk_snapshot", vendor, "COUNTERS_DB", true);
+    fc.addCounterPlugin({{FLEX_COUNTER_STATUS_FIELD, "disable"},
+            {POLL_INTERVAL_FIELD, "60000"}, {STATS_MODE_FIELD, STATS_MODE_READ}});
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_PORT);
+    fc.addCounter(port, port, {{PORT_COUNTER_ID_LIST, portStat}});
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_QUEUE);
+    for (const auto queue : queues)
+    {
+        fc.addCounter(queue, queue, {{QUEUE_COUNTER_ID_LIST, queueStat}});
+    }
+
+    swss::DBConnector db("COUNTERS_DB", 0);
+    swss::Table table(&db, COUNTERS_TABLE);
+    auto poll = [&]
+    {
+        std::unique_lock<std::mutex> lock(fc.m_syncState.mutex);
+        fc.collectCounters(table, lock);
+    };
+    bulkCalls = 0;
+    poll();
+    EXPECT_EQ(bulkCalls, 1u);
+    // Prime distinct caches, then require a fresh publication after removal.
+    table.del(toOid(queues[1]));
+    leaveOutputsUntouched = true;
+    gate.arm();
+    auto polling = std::async(std::launch::async, poll);
+    EXPECT_TRUE(gate.waitForFirst());
+    auto removal = std::async(std::launch::async, [&] { fc.removeCounter(queues[0]); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (fc.m_syncState.pendingUpdates.load() == 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_EQ(fc.m_syncState.pendingUpdates.load(), 1u);
+    EXPECT_EQ(removal.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    gate.releaseFirst();
+    EXPECT_EQ(removal.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    gate.releaseAll();
+    removal.get();
+    polling.get();
+    EXPECT_EQ(bulkCalls, 2u);
+    std::string value;
+    EXPECT_TRUE(table.hget(toOid(queues[1]), queueStat, value));
+    EXPECT_EQ(value, "22");
+    fc.endFlexCounterThread();
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_PORT);
+    fc.removeCounter(port);
+    table.del(toOid(port));
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_QUEUE);
+    for (const auto queue : queues)
+    {
+        fc.removeCounter(queue);
+        table.del(toOid(queue));
+    }
+
+    table.del("TIME_STAMP");
 }
 
 TEST(FlexCounter, pendingRemovalPreservesBulkReadAndClearSample)

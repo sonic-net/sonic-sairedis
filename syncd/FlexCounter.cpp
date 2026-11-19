@@ -707,6 +707,8 @@ public:
 
         std::vector<sai_status_t> object_statuses;
 
+        std::vector<uint64_t> counters;
+
         std::vector<StatType> counter_ids;
 
         std::shared_ptr<BulkContextType> result_context;
@@ -1748,8 +1750,8 @@ public:
 
         // Snapshot scalar and every bulk prefix before yielding. Prefix updates
         // may rebuild the live bulk contexts, so finish the old admitted plan
-        // before using the new configuration next sweep. Never copy unused bulk
-        // result buffers.
+        // before using the new configuration next sweep. Copy cached bulk result
+        // rows only for the admitted objects.
         std::vector<std::pair<sai_object_id_t, CounterIdsType>> scalarPlan;
         scalarPlan.reserve(m_objectIdsMap.size());
 
@@ -1782,6 +1784,7 @@ public:
             plan.object_vids.reserve(ctx.object_vids.size());
             plan.object_keys.reserve(ctx.object_keys.size());
             plan.object_statuses.reserve(ctx.object_statuses.size());
+            plan.counters.reserve(ctx.counters.size());
 
             for (size_t i = 0; i < ctx.object_vids.size(); ++i)
             {
@@ -1790,6 +1793,10 @@ public:
                     plan.object_vids.push_back(ctx.object_vids[i]);
                     plan.object_keys.push_back(ctx.object_keys[i]);
                     plan.object_statuses.push_back(ctx.object_statuses[i]);
+                    const auto offset = i * ctx.counter_ids.size();
+                    plan.counters.insert(plan.counters.end(),
+                            ctx.counters.begin() + offset,
+                            ctx.counters.begin() + offset + ctx.counter_ids.size());
                 }
             }
 
@@ -1849,7 +1856,7 @@ public:
             markSampled(vid);
         }
 
-        for (const auto& plan : bulkPlans)
+        for (auto& plan : bulkPlans)
         {
             if (!checkpoint(countersTable))
             {
@@ -2068,12 +2075,12 @@ private:
 
     void bulkCollectData(
         _In_ swss::Table &countersTable,
-        _In_ const BulkPollPlan &ctx,
+        _Inout_ BulkPollPlan &ctx,
         _In_ const PollCheckpoint& checkpoint)
     {
         SWSS_LOG_ENTER();
 
-        // This immutable plan is independent of live prefix-context replacement.
+        // Snapshot identities are independent of live prefix-context replacement.
         // Registration epoch checks still reject removed or replaced objects.
         const auto& objectVids = ctx.object_vids;
         const auto& objectKeys = ctx.object_keys;
@@ -2088,12 +2095,19 @@ private:
         }
 
         uint32_t current = 0;
-        std::unordered_map<sai_object_id_t, std::pair<sai_object_id_t, sai_status_t>> completedStatuses;
-        completedStatuses.reserve(size);
+        struct CompletedResult
+        {
+            sai_object_id_t rid;
+            sai_status_t status;
+            size_t index;
+        };
+        std::unordered_map<sai_object_id_t, CompletedResult> completedResults;
+        completedResults.reserve(size);
 
-        // Baseline status slots survive polling passes. Preserve that behavior
+        // Baseline status and payload slots survive polling passes, including
+        // SDK failures that leave output buffers untouched. Preserve that behavior
         // without retaining references into vectors that updates can resize.
-        const auto saveStatuses = [&]
+        const auto saveResults = [&]
         {
             const auto live = m_bulkContexts.find(counterIds);
 
@@ -2107,12 +2121,14 @@ private:
             for (size_t i = 0; i < destination.object_vids.size(); ++i)
             {
                 const auto vid = destination.object_vids[i];
-                const auto result = completedStatuses.find(vid);
+                const auto result = completedResults.find(vid);
 
-                if (result != completedStatuses.end() && isPollRegistrationCurrent(vid) &&
-                        result->second.first == destination.object_keys[i].key.object_id)
+                if (result != completedResults.end() && isPollRegistrationCurrent(vid) &&
+                        result->second.rid == destination.object_keys[i].key.object_id)
                 {
-                    destination.object_statuses[i] = result->second.second;
+                    destination.object_statuses[i] = result->second.status;
+                    std::copy_n(ctx.counters.begin() + result->second.index * counterIds.size(),
+                            counterIds.size(), destination.counters.begin() + i * counterIds.size());
                 }
             }
         };
@@ -2125,7 +2141,7 @@ private:
             {
                 if (!checkpoint(countersTable))
                 {
-                    saveStatuses();
+                    saveResults();
                     return;
                 }
 
@@ -2133,9 +2149,13 @@ private:
                 std::vector<sai_object_id_t> vids;
                 std::vector<sai_object_key_t> keys;
                 std::vector<sai_status_t> statuses;
+                std::vector<size_t> indexes;
+                std::vector<uint64_t> counters;
                 vids.reserve(count);
                 keys.reserve(count);
                 statuses.reserve(count);
+                indexes.reserve(count);
+                counters.reserve(count * counterIds.size());
 
                 for (uint32_t i = current; i < current + count; ++i)
                 {
@@ -2144,6 +2164,10 @@ private:
                         vids.push_back(objectVids[i]);
                         keys.push_back(objectKeys[i]);
                         statuses.push_back(ctx.object_statuses[i]);
+                        indexes.push_back(i);
+                        const auto offset = i * counterIds.size();
+                        counters.insert(counters.end(), ctx.counters.begin() + offset,
+                                ctx.counters.begin() + offset + counterIds.size());
                     }
                 }
 
@@ -2154,7 +2178,6 @@ private:
                     continue;
                 }
 
-                std::vector<uint64_t> counters(keys.size() * counterIds.size());
                 const auto statsMode = m_pollStatsMode == SAI_STATS_MODE_READ ? SAI_STATS_MODE_BULK_READ : SAI_STATS_MODE_BULK_READ_AND_CLEAR;
                 sai_status_t status = m_vendorSai->bulkGetStats(
                     SAI_NULL_OBJECT_ID,
@@ -2175,7 +2198,9 @@ private:
 
                 for (size_t i = 0; i < keys.size(); ++i)
                 {
-                    completedStatuses[vids[i]] = {keys[i].key.object_id, statuses[i]};
+                    completedResults[vids[i]] = {keys[i].key.object_id, statuses[i], indexes[i]};
+                    std::copy_n(counters.begin() + i * counterIds.size(), counterIds.size(),
+                            ctx.counters.begin() + indexes[i] * counterIds.size());
                 }
 
                 // Publish each completed chunk before the next checkpoint. In
@@ -2203,11 +2228,11 @@ private:
         }
         catch (...)
         {
-            saveStatuses();
+            saveResults();
             throw;
         }
 
-        saveStatuses();
+        saveResults();
 
         SWSS_LOG_INFO("After getting bulk %s %s %s total %u objects", m_instanceId.c_str(), m_name.c_str(), name.c_str(), size);
 
@@ -2334,8 +2359,9 @@ private:
                 auto key_iter = ctx.object_keys.begin();
                 std::advance(key_iter, index);
                 ctx.object_keys.erase(key_iter);
-                ctx.counters.resize(ctx.counter_ids.size() * ctx.object_keys.size());
-                ctx.object_statuses.pop_back();
+                const auto first = ctx.counters.begin() + index * ctx.counter_ids.size();
+                ctx.counters.erase(first, first + ctx.counter_ids.size());
+                ctx.object_statuses.erase(ctx.object_statuses.begin() + index);
             }
             // Repeated enrollment may leave a VID in several counter-ID sets,
             // even without a per-prefix chunk configuration. Retire them all.
