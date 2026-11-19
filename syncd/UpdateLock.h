@@ -15,8 +15,15 @@ namespace syncd
     {
         public:
 
+            enum class Mode
+            {
+                Update,
+                ReadOnly,
+            };
+
             UpdateLock(
-                    _Inout_ FlexCounterSyncState& state);
+                    _Inout_ FlexCounterSyncState& state,
+                    _In_ Mode mode = Mode::Update);
 
             ~UpdateLock();
 

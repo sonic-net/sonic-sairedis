@@ -24,5 +24,9 @@ namespace syncd
         uint32_t deferredUpdates = 0;
 
         bool pollInProgress = false;
+
+        // An update guard acquired during the current pass. Read-only queries
+        // get checkpoint priority without changing failed-read plugin inputs.
+        bool pollHadUpdate = false;
     };
 }

@@ -3996,6 +3996,9 @@ namespace
     enum class FlexCounterPendingUpdate
     {
         Enumerate,
+        EnumerateAndRemove,
+        QueryEmpty,
+        QueryDiscarded,
         Remove,
         RemoveCurrent,
         RemoveMultiple,
@@ -4018,7 +4021,8 @@ namespace
             bool bulk,
             bool readAndClear,
             FlexCounterPendingUpdate update,
-            bool unchunkedBulk = false)
+            bool unchunkedBulk = false,
+            bool failFirstRead = false)
     {
         SWSS_LOG_ENTER();
         // Use a private mock rather than modifying the global SAI callbacks:
@@ -4074,7 +4078,7 @@ namespace
                 uint32_t count, const sai_stat_id_t*, uint64_t* counters)
         {
             gate.read(oid, 1, counter && counter->m_syncState.pendingUpdates.load() != 0);
-            if (failedScalar && oid == failedObject && gate.isPollingThread())
+            if ((failedScalar || failFirstRead) && oid == failedObject && gate.isPollingThread())
             {
                 return SAI_STATUS_FAILURE;
             }
@@ -4187,6 +4191,10 @@ namespace
             countersTable.del(toOid(oid));
         }
         countersTable.del(toOid(addedObject));
+        if (failFirstRead)
+        {
+            countersTable.set(toOid(objects.front()), {{counterName, "888"}});
+        }
         if (update == FlexCounterPendingUpdate::RefreshHybrid)
         {
             // Model a previous sweep's bulk value. The current READ_AND_CLEAR
@@ -4199,13 +4207,13 @@ namespace
             countersTable.set(toOid(objects.front()), {
                     {counterName, "888"}, {"SAI_PORT_STAT_IF_IN_UCAST_PKTS", "999"}});
         }
-        bool verifyPlugin = readAndClear && !unchunkedBulk &&
+        bool verifyPlugin = failFirstRead || (readAndClear && !unchunkedBulk &&
             (update == FlexCounterPendingUpdate::Remove ||
              update == FlexCounterPendingUpdate::RemoveCurrent ||
              update == FlexCounterPendingUpdate::Add ||
              update == FlexCounterPendingUpdate::Reenroll ||
              update == FlexCounterPendingUpdate::RemoveAndReadd ||
-             update == FlexCounterPendingUpdate::UpdateAttribute || hybrid || refresh);
+             update == FlexCounterPendingUpdate::UpdateAttribute || hybrid || refresh));
         std::string pluginValue = hybrid ? "6912" : "1234";
         const std::string pluginKey = "pending_update_plugin";
         if (verifyPlugin)
@@ -4247,9 +4255,18 @@ namespace
         std::set<sai_object_id_t> enumeratedVids;
         auto updater = std::async(std::launch::async, [&]
         {
-            if (update == FlexCounterPendingUpdate::Enumerate)
+            if (update == FlexCounterPendingUpdate::Enumerate ||
+                    update == FlexCounterPendingUpdate::EnumerateAndRemove)
             {
                 enumeratedVids = fc.getCounterVids();
+            }
+            else if (update == FlexCounterPendingUpdate::QueryEmpty)
+            {
+                EXPECT_FALSE(fc.isEmpty());
+            }
+            else if (update == FlexCounterPendingUpdate::QueryDiscarded)
+            {
+                EXPECT_FALSE(fc.isDiscarded());
             }
             else if (update == FlexCounterPendingUpdate::Remove ||
                     update == FlexCounterPendingUpdate::RemoveMultiple)
@@ -4324,7 +4341,8 @@ namespace
             }
         });
         std::future<void> secondUpdater;
-        if (update == FlexCounterPendingUpdate::RemoveMultiple || refresh)
+        if (update == FlexCounterPendingUpdate::RemoveMultiple ||
+                update == FlexCounterPendingUpdate::EnumerateAndRemove || refresh)
         {
             secondUpdater = std::async(std::launch::async, [&]
             {
@@ -4332,6 +4350,10 @@ namespace
                 {
                     fc.addCounter(objects.back(), objects.back(), {{PORT_COUNTER_ID_LIST,
                             counterName + ",SAI_PORT_STAT_IF_IN_UCAST_PKTS"}});
+                }
+                else if (update == FlexCounterPendingUpdate::EnumerateAndRemove)
+                {
+                    fc.removeCounter(objects.back());
                 }
                 else
                 {
@@ -4398,6 +4420,15 @@ namespace
         {
             secondUpdater.get();
         }
+        if (update == FlexCounterPendingUpdate::EnumerateAndRemove)
+        {
+            const std::set<sai_object_id_t> allVids(objects.begin(), objects.end());
+            auto remainingVids = allVids;
+            remainingVids.erase(objects.back());
+            // Either lock acquisition order is valid; both requests must drain
+            // before the poller continues with the updated plugin membership.
+            EXPECT_TRUE(enumeratedVids == allVids || enumeratedVids == remainingVids);
+        }
         EXPECT_TRUE(updateFinished) << "The updater waited for the rest of the polling sweep";
         EXPECT_FALSE(gate.readWhileUpdatePending())
                 << "A new SDK read started before queued registry updates drained";
@@ -4411,7 +4442,8 @@ namespace
             const auto vid = initial.first.second;
             const bool removed =
                 ((update == FlexCounterPendingUpdate::Remove ||
-                  update == FlexCounterPendingUpdate::RemoveMultiple) && vid == objects.back()) ||
+                  update == FlexCounterPendingUpdate::RemoveMultiple ||
+                  update == FlexCounterPendingUpdate::EnumerateAndRemove) && vid == objects.back()) ||
                 (update == FlexCounterPendingUpdate::RemoveMultiple && vid == objects[1]) ||
                 (update == FlexCounterPendingUpdate::RemoveCurrent && vid == objects.front());
             if (removed)
@@ -4440,7 +4472,7 @@ namespace
         // including a READ_AND_CLEAR sample whose hardware value is now gone.
         std::string value;
         EXPECT_TRUE(countersTable.hget(toOid(objects.front()), counterName, value));
-        EXPECT_EQ(value, failedScalar ? "888" : "1234");
+        EXPECT_EQ(value, failedScalar || failFirstRead ? "888" : "1234");
         if (readAndClear)
         {
             auto clears = gate.clears();
@@ -4508,6 +4540,7 @@ namespace
                     {"invocations", toOid(objects[1])}, {"1", pluginValue});
             if (update == FlexCounterPendingUpdate::RemoveAndReadd ||
                     update == FlexCounterPendingUpdate::RemoveCurrent ||
+                    (failFirstRead && update == FlexCounterPendingUpdate::EnumerateAndRemove) ||
                     (failedScalar && failedBulk))
             {
                 EXPECT_FALSE(countersTable.hget(pluginKey, toOid(objects.front()), value))
@@ -4520,9 +4553,10 @@ namespace
                 // semantics: a successful fragment can admit the same object's
                 // stale field from another failed fragment. This test records
                 // that limitation, rather than promising whole-sample freshness.
-                EXPECT_EQ(value, failedScalar ? "6566" : failedBulk ? "2233" : pluginValue);
+                EXPECT_EQ(value, failFirstRead ? "888" : failedScalar ? "6566" : failedBulk ? "2233" : pluginValue);
             }
-            if (update == FlexCounterPendingUpdate::Remove)
+            if (update == FlexCounterPendingUpdate::Remove ||
+                    update == FlexCounterPendingUpdate::EnumerateAndRemove)
             {
                 EXPECT_FALSE(countersTable.hget(pluginKey, toOid(objects.back()), value));
             }
@@ -4537,8 +4571,11 @@ namespace
             auto clears = gate.clears();
             EXPECT_EQ(std::count(reads.begin(), reads.end(), objects.front()), hybrid ? 2 : 1)
                     << "Resuming restarted the sweep and overwrote its cleared first sample";
-            EXPECT_EQ(std::count(clears.begin(), clears.end(), objects.front()),
-                    hybrid ? static_cast<int>(!failedScalar) + static_cast<int>(!failedBulk) : 1);
+            if (readAndClear)
+            {
+                EXPECT_EQ(std::count(clears.begin(), clears.end(), objects.front()),
+                        hybrid ? static_cast<int>(!failedScalar) + static_cast<int>(!failedBulk) : 1);
+            }
             if (refresh)
             {
                 EXPECT_EQ(std::count(reads.begin(), reads.end(), objects.back()), 1)
@@ -6398,6 +6435,26 @@ TEST(FlexCounter, pendingModeChangeWakesNextSweepWithoutIntervalUpdate)
 TEST(FlexCounter, pendingEnumerationPreemptsScalarSweep)
 {
     testPendingUpdatePreemptsSweep(false, false, FlexCounterPendingUpdate::Enumerate);
+}
+
+TEST(FlexCounter, pendingEnumerationPreservesFailedReadPluginInput)
+{
+    testPendingUpdatePreemptsSweep(false, false, FlexCounterPendingUpdate::Enumerate, false, true);
+}
+
+TEST(FlexCounter, pendingEmptyQueryPreservesFailedReadPluginInput)
+{
+    testPendingUpdatePreemptsSweep(false, false, FlexCounterPendingUpdate::QueryEmpty, false, true);
+}
+
+TEST(FlexCounter, pendingDiscardedQueryPreservesFailedReadPluginInput)
+{
+    testPendingUpdatePreemptsSweep(false, false, FlexCounterPendingUpdate::QueryDiscarded, false, true);
+}
+
+TEST(FlexCounter, pendingEnumerationAndRemovalFiltersFailedReadPluginInput)
+{
+    testPendingUpdatePreemptsSweep(false, false, FlexCounterPendingUpdate::EnumerateAndRemove, false, true);
 }
 
 TEST(FlexCounter, pendingRemovalPreemptsScalarSweep)

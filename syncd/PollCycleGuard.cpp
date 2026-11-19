@@ -10,6 +10,7 @@ PollCycleGuard::PollCycleGuard(
 {
     SWSS_LOG_ENTER();
 
+    m_state.pollHadUpdate = false;
     m_state.pollInProgress = true;
 }
 

@@ -5,7 +5,8 @@
 using namespace syncd;
 
 UpdateLock::UpdateLock(
-        _Inout_ FlexCounterSyncState& state):
+        _Inout_ FlexCounterSyncState& state,
+        _In_ Mode mode):
     m_state(state),
     m_lock(state.mutex, std::defer_lock)
 {
@@ -16,6 +17,11 @@ UpdateLock::UpdateLock(
     try
     {
         m_lock.lock();
+
+        if (mode == Mode::Update && m_state.pollInProgress)
+        {
+            m_state.pollHadUpdate = true;
+        }
     }
     catch (...)
     {

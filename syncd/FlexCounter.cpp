@@ -27,6 +27,7 @@ using json = nlohmann::json;
 #define MUTEX std::unique_lock<std::mutex> _lock(m_syncState.mutex);
 #define MUTEX_UNLOCK _lock.unlock();
 #define UPDATE_LOCK UpdateLock _lock(m_syncState);
+#define QUERY_LOCK UpdateLock _lock(m_syncState, UpdateLock::Mode::ReadOnly);
 
 namespace
 {
@@ -206,7 +207,8 @@ bool BaseCounterContext::isSampleReady(
     SWSS_LOG_ENTER();
 
     // Preserve existing plugin membership, including failed polls, when no
-    // update interrupted the sweep. A yielded sweep must not expose a newly
+    // update interrupted the sweep. Read-only queries preserve those inputs.
+    // A sweep interrupted by an update must not expose a newly
     // enrolled or removed/re-enrolled registration using an earlier lifetime's
     // sample. Refreshes of existing registrations wait for this pass and its
     // plugins, preserving completed cleared samples before accepted changes
@@ -4609,7 +4611,7 @@ std::set<sai_object_id_t> FlexCounter::getCounterVids()
 {
     SWSS_LOG_ENTER();
 
-    UPDATE_LOCK;
+    QUERY_LOCK;
 
     std::set<sai_object_id_t> vids;
 
@@ -4625,7 +4627,7 @@ bool FlexCounter::isEmpty()
 {
     SWSS_LOG_ENTER();
 
-    UPDATE_LOCK;
+    QUERY_LOCK;
 
     return allIdsEmpty() && allPluginsEmpty();
 }
@@ -4634,7 +4636,7 @@ bool FlexCounter::isDiscarded()
 {
     SWSS_LOG_ENTER();
 
-    UPDATE_LOCK;
+    QUERY_LOCK;
 
     return allIdsEmpty() && allPluginsEmpty() && m_isDiscarded;
 }
@@ -5005,7 +5007,6 @@ void FlexCounter::collectCounters(
     {
         if (m_syncState.pendingUpdates != 0)
         {
-            m_pollingState->yielded = true;
             // Flush on the polling thread before releasing object protection:
             // buffered writes must not recreate entries after a removal.
             countersTable.flush();
@@ -5021,6 +5022,10 @@ void FlexCounter::collectCounters(
             {
                 return m_syncState.pendingUpdates == 0 || !m_runFlexCounterThread;
             });
+
+            // Check after the drain: an updater can join while a query yields
+            // the mutex, and only update guards change plugin eligibility.
+            m_pollingState->yielded = m_syncState.pollHadUpdate;
         }
 
         return m_runFlexCounterThread.load();
