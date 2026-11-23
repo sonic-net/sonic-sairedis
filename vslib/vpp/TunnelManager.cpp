@@ -724,14 +724,20 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
                        old_sw_if_index, entry.req.vni);
         return SAI_STATUS_FAILURE;
     }
+    const std::shared_ptr<IpVrfInfo> old_vrf = entry.tunnel_data.ip_vrf;
+    const bool old_has_encap_router_mac = entry.tunnel_data.has_encap_router_mac;
+    const std::array<uint8_t, 6> old_encap_router_mac = entry.tunnel_data.encap_router_mac;
+
     txn.onRollback("removal of VXLAN tunnel sw_if " + std::to_string(old_sw_if_index),
-            [this, old_req = entry.req, active_neighbors, old_sw_if_index]() mutable
+            [this, old_req = entry.req, old_vrf, active_neighbors, old_sw_if_index]() mutable
             {
                 TunnelVPPData restored;
+                restored.ip_vrf = old_vrf;
                 if (create_vpp_vxlan_encap(old_req, restored, false,
                                            active_neighbors[0].second.data(),
                                            &active_neighbors[0].first) != SAI_STATUS_SUCCESS) {
-                    repoint_vxlan_encap_entries(old_sw_if_index, UINT32_MAX, old_req.decap_any);
+                    repoint_vxlan_encap_entries(old_sw_if_index, UINT32_MAX, old_req.decap_any,
+                                                false, {});
                     return -1;
                 }
                 for (size_t i = 1; i < active_neighbors.size(); ++i) {
@@ -742,13 +748,15 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
                                        restored.sw_if_index);
                     }
                 }
-                repoint_vxlan_encap_entries(old_sw_if_index, restored.sw_if_index, old_req.decap_any);
+                repoint_vxlan_encap_entries(old_sw_if_index, restored.sw_if_index, old_req.decap_any,
+                                            restored.has_encap_router_mac, restored.encap_router_mac);
                 return 0;
             });
 
     vpp_vxlan_tunnel_t new_req = entry.req;
     new_req.decap_any = decap_any;
     TunnelVPPData new_tunnel;
+    new_tunnel.ip_vrf = old_vrf;
     if (create_vpp_vxlan_encap(new_req, new_tunnel, false,
                                active_neighbors[0].second.data(),
                                &active_neighbors[0].first) != SAI_STATUS_SUCCESS) {
@@ -776,11 +784,14 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         }
     }
 
-    repoint_vxlan_encap_entries(old_sw_if_index, new_sw_if_index, decap_any);
+    repoint_vxlan_encap_entries(old_sw_if_index, new_sw_if_index, decap_any,
+                                new_tunnel.has_encap_router_mac, new_tunnel.encap_router_mac);
     txn.onRollback("next hops of VXLAN tunnel sw_if " + std::to_string(new_sw_if_index),
-            [this, new_sw_if_index, old_sw_if_index, old_decap_any]()
+            [this, new_sw_if_index, old_sw_if_index, old_decap_any,
+             old_has_encap_router_mac, old_encap_router_mac]()
             {
-                repoint_vxlan_encap_entries(new_sw_if_index, old_sw_if_index, old_decap_any);
+                repoint_vxlan_encap_entries(new_sw_if_index, old_sw_if_index, old_decap_any,
+                                            old_has_encap_router_mac, old_encap_router_mac);
                 return 0;
             });
 
@@ -799,7 +810,9 @@ void
 TunnelManager::repoint_vxlan_encap_entries(
     _In_ uint32_t from_sw_if_index,
     _In_ uint32_t to_sw_if_index,
-    _In_ bool decap_any)
+    _In_ bool decap_any,
+    _In_ bool has_encap_router_mac,
+    _In_ const std::array<uint8_t, 6>& encap_router_mac)
 {
     SWSS_LOG_ENTER();
 
@@ -807,6 +820,8 @@ TunnelManager::repoint_vxlan_encap_entries(
         for (auto& candidate : nh_pair.second) {
             if (candidate.tunnel_data.sw_if_index == from_sw_if_index) {
                 candidate.tunnel_data.sw_if_index = to_sw_if_index;
+                candidate.tunnel_data.has_encap_router_mac = has_encap_router_mac;
+                candidate.tunnel_data.encap_router_mac = encap_router_mac;
                 candidate.req.decap_any = decap_any;
             }
         }
@@ -814,6 +829,8 @@ TunnelManager::repoint_vxlan_encap_entries(
     for (auto& shared_pair : m_shared_encap_tunnels) {
         if (shared_pair.second.tunnel_data.sw_if_index == from_sw_if_index) {
             shared_pair.second.tunnel_data.sw_if_index = to_sw_if_index;
+            shared_pair.second.tunnel_data.has_encap_router_mac = has_encap_router_mac;
+            shared_pair.second.tunnel_data.encap_router_mac = encap_router_mac;
             shared_pair.second.req.decap_any = decap_any;
         }
     }
@@ -934,6 +951,7 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
                 shared_it->second.tunnel_data = decap;
                 shared_it->second.decap_owners.insert(nh_pair.first);
             }
+            refresh_l3_vni_router_mac(ip_vrf->m_obj_id);
             entry_scope.txn().onRollback("late decap of VNI " + std::to_string(vni) + " on next hop " + nh_obj->get_id(),
                     [this, nh_oid = nh_pair.first, key = entry.key, vni]()
                     {
@@ -944,6 +962,8 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
                                 sit->second.tunnel_data.ip_vrf.reset();
                                 sit->second.tunnel_data.bd_id = 0;
                                 sit->second.tunnel_data.decap_host_if.clear();
+                                sit->second.tunnel_data.has_decap_router_mac = false;
+                                sit->second.tunnel_data.bvi_secondary_macs.clear();
                             }
                         }
                         // rollback cannot use pointor or iterator because the vector may be resized later
@@ -958,6 +978,8 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
                                 candidate.tunnel_data.ip_vrf.reset();
                                 candidate.tunnel_data.bd_id = 0;
                                 candidate.tunnel_data.decap_host_if.clear();
+                                candidate.tunnel_data.has_decap_router_mac = false;
+                                candidate.tunnel_data.bvi_secondary_macs.clear();
                                 return 0;
                             }
                         }
@@ -1049,6 +1071,8 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
                 if (shared_it != m_shared_encap_tunnels.end()) {
                     shared_it->second.tunnel_data.bd_id = 0;
                     shared_it->second.tunnel_data.ip_vrf.reset();
+                    shared_it->second.tunnel_data.has_decap_router_mac = false;
+                    shared_it->second.tunnel_data.bvi_secondary_macs.clear();
                 }
             }
             entry.has_decap = false;
@@ -1281,9 +1305,12 @@ TunnelManager::acquire_shared_vxlan_encap(
                         sit->second.tunnel_data.ip_vrf.reset();
                         sit->second.tunnel_data.bd_id = 0;
                         sit->second.tunnel_data.decap_host_if.clear();
+                        sit->second.tunnel_data.has_decap_router_mac = false;
+                        sit->second.tunnel_data.bvi_secondary_macs.clear();
                     }
                     return 0;
                 });
+        refresh_l3_vni_router_mac(vrf->m_obj_id);
     }
     if (vrf && shared.decap_owners.insert(nexthop_oid).second) {
         txn.onRollback("shared VXLAN decap owner for VNI " + std::to_string(req.vni),
@@ -1465,6 +1492,8 @@ TunnelManager::release_shared_vxlan_encap(
         shared.tunnel_data.bd_id = 0;
         shared.tunnel_data.ip_vrf = nullptr;
         shared.tunnel_data.decap_host_if.clear();
+        shared.tunnel_data.has_decap_router_mac = false;
+        shared.tunnel_data.bvi_secondary_macs.clear();
     }
     if (owns_decap) {
         shared.decap_owners.erase(nexthop_oid);
@@ -1557,17 +1586,21 @@ TunnelManager::create_vpp_vxlan_encap(
         std::copy(inner_dst_mac, inner_dst_mac + dst_mac.size(), dst_mac.begin());
     }
     vpp_ip_addr_t               nbr_addr = neighbor_addr ? *neighbor_addr : req.dst_address;
-    sai_attribute_t             switch_mac_attr{};
+    std::array<uint8_t, 6>      local_mac = {};
 
     if (!skip_neighbor) {
-        switch_mac_attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
-        sai_status_t status = m_switch_db->get(SAI_OBJECT_TYPE_SWITCH,
-                                                m_switch_db->m_switch_id, 1,
-                                                &switch_mac_attr);
-        if (status != SAI_STATUS_SUCCESS) {
-            SWSS_LOG_ERROR("Failed to read switch source MAC for VXLAN encapsulation: %d",
-                           status);
-            return status;
+        if (!tunnel_data.ip_vrf || !get_vr_router_mac(tunnel_data.ip_vrf->m_obj_id, local_mac)) {
+            sai_attribute_t switch_mac_attr{};
+            switch_mac_attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+            sai_status_t status = m_switch_db->get(SAI_OBJECT_TYPE_SWITCH,
+                                                    m_switch_db->m_switch_id, 1,
+                                                    &switch_mac_attr);
+            if (status != SAI_STATUS_SUCCESS) {
+                SWSS_LOG_ERROR("Failed to read switch source MAC for VXLAN encapsulation: %d",
+                               status);
+                return status;
+            }
+            memcpy(local_mac.data(), switch_mac_attr.value.mac, local_mac.size());
         }
     }
 
@@ -1614,11 +1647,13 @@ TunnelManager::create_vpp_vxlan_encap(
         }
         // VPP uses the tunnel interface MAC as the inner Ethernet source.
         // The VXLAN default router MAC is the inner destination, not source.
-        if (sw_interface_set_mac_by_index(sw_if_index, switch_mac_attr.value.mac) != 0) {
-            SWSS_LOG_ERROR("Failed to set switch MAC on VXLAN tunnel sw_if %u",
+        if (sw_interface_set_mac_by_index(sw_if_index, local_mac.data()) != 0) {
+            SWSS_LOG_ERROR("Failed to set router MAC on VXLAN tunnel sw_if %u",
                            sw_if_index);
             return SAI_STATUS_FAILURE;
         }
+        tunnel_data.encap_router_mac = local_mac;
+        tunnel_data.has_encap_router_mac = true;
     }
 
     tunnel_data.sw_if_index = sw_if_index;
@@ -1681,12 +1716,16 @@ TunnelManager::create_vpp_vxlan_decap(
     auto&                       txn = scope.txn();
     TunnelVPPData               td = tunnel_data;
     int                         vpp_status;
-    auto                        router_mac = get_router_mac();
+    std::array<uint8_t, 6>      router_mac = get_router_mac();
+    if (td.ip_vrf) {
+        get_vr_router_mac(td.ip_vrf->m_obj_id, router_mac);
+    }
     auto                        bvi_mac = router_mac.data();
     vpp_ip_route_t              bvi_ip_prefix;
     uint32_t                    tunnel_if_index = td.sw_if_index;
 
     td.decap_host_if.clear();
+    td.bvi_secondary_macs.clear();
 
     //allocate bridge domain ID
     int bd_id = m_switch_db->dynamic_bd_id_pool.alloc();
@@ -1714,6 +1753,8 @@ TunnelManager::create_vpp_vxlan_decap(
         SWSS_LOG_ERROR("Failed to create bvi interface");
         return SAI_STATUS_FAILURE;
     }
+    td.decap_router_mac = router_mac;
+    td.has_decap_router_mac = true;
     // Get new list of physical interfaces from VS
     refresh_interfaces_list();
 
@@ -1744,6 +1785,10 @@ TunnelManager::create_vpp_vxlan_decap(
                 [&]() { return set_sw_interface_l2_bridge(bvi.c_str(), bd_id, true, VPP_API_PORT_TYPE_BVI); },
                 [bvi, bd_id]() { return detach_bvi_and_delete_bridge_domain(bvi.c_str(), bd_id); }) != 0) {
         SWSS_LOG_ERROR("Failed to add bvi interface to bd");
+        return SAI_STATUS_FAILURE;
+    }
+
+    if (install_decap_bvi_secondary_macs(txn, td, bvi, router_mac) != SAI_STATUS_SUCCESS) {
         return SAI_STATUS_FAILURE;
     }
 
@@ -1809,6 +1854,8 @@ TunnelManager::remove_vpp_vxlan_decap(
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
 
     remove_decap_host_path(tunnel_data, hw_bvi_ifname);
+
+    remove_decap_bvi_secondary_macs(tunnel_data, hw_bvi_ifname);
 
     delete_bvi_interface(hw_bvi_ifname);
 
@@ -2153,6 +2200,457 @@ TunnelManager::install_pending_decap_host_paths(
             }
         }
     }
+}
+
+bool
+TunnelManager::get_vr_router_mac(
+    _In_ sai_object_id_t vr_oid,
+    _Out_ std::array<uint8_t, 6>& mac)
+{
+    SWSS_LOG_ENTER();
+
+    if (vr_oid == SAI_NULL_OBJECT_ID) {
+        return false;
+    }
+
+    // Prefer an explicit router MAC configured on the virtual router itself.
+    auto vr_mac = m_switch_db->stored_attr(
+        SAI_OBJECT_TYPE_VIRTUAL_ROUTER,
+        sai_serialize_object_id(vr_oid),
+        SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS);
+    if (vr_mac != nullptr) {
+        memcpy(mac.data(), vr_mac->value.mac, mac.size());
+        return true;
+    }
+
+    // Otherwise inherit the MAC of the VRF's unnumbered L3VNI VLAN RIF.
+    // vxlanorch maps L2VNIs via SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID and skips
+    // that mapping for L3VNI VLANs; numbered SVIs carry connected routes whose
+    // NEXT_HOP_ID is the RIF OID. Excluding both isolates the L3VNI transit SVI
+    // without touching anycast-gateway L2VNI or numbered customer SVIs.
+    auto& objects = m_switch_db->m_objectHash;
+    auto rifs = objects.find(SAI_OBJECT_TYPE_ROUTER_INTERFACE);
+    if (rifs == objects.end()) {
+        return false;
+    }
+
+    std::set<uint16_t> l2vni_vlans;
+    auto map_entries = objects.find(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY);
+    if (map_entries != objects.end()) {
+        for (const auto& entry : map_entries->second) {
+            auto map_type = m_switch_db->stored_attr(
+                SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, entry.first,
+                SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE);
+            if (map_type == nullptr || map_type->value.s32 != SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID) {
+                continue;
+            }
+            auto vlan_val = m_switch_db->stored_attr(
+                SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, entry.first,
+                SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_VALUE);
+            if (vlan_val != nullptr && vlan_val->value.u16 != 0) {
+                l2vni_vlans.insert(vlan_val->value.u16);
+            }
+        }
+    }
+
+    std::set<sai_object_id_t> routed_rifs;
+    auto routes = objects.find(SAI_OBJECT_TYPE_ROUTE_ENTRY);
+    if (routes != objects.end()) {
+        for (const auto& route : routes->second) {
+            auto nh = m_switch_db->stored_attr(
+                SAI_OBJECT_TYPE_ROUTE_ENTRY, route.first,
+                SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID);
+            if (nh != nullptr &&
+                nh->value.oid != SAI_NULL_OBJECT_ID &&
+                RealObjectIdManager::objectTypeQuery(nh->value.oid) == SAI_OBJECT_TYPE_ROUTER_INTERFACE) {
+                routed_rifs.insert(nh->value.oid);
+            }
+        }
+    }
+
+    bool found = false;
+    uint16_t best_vlan_id = 0;
+    std::array<uint8_t, 6> best_mac = {};
+
+    for (const auto& rif : rifs->second) {
+        auto type = m_switch_db->stored_attr(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first,
+            SAI_ROUTER_INTERFACE_ATTR_TYPE);
+        auto vr = m_switch_db->stored_attr(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first,
+            SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID);
+        auto vlan = m_switch_db->stored_attr(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first,
+            SAI_ROUTER_INTERFACE_ATTR_VLAN_ID);
+        if (type == nullptr || vr == nullptr || vlan == nullptr ||
+            type->value.s32 != SAI_ROUTER_INTERFACE_TYPE_VLAN ||
+            vr->value.oid != vr_oid) {
+            continue;
+        }
+
+        sai_object_id_t rif_oid = SAI_NULL_OBJECT_ID;
+        sai_deserialize_object_id(rif.first, rif_oid);
+        if (routed_rifs.count(rif_oid)) {
+            continue;
+        }
+
+        auto vid = m_switch_db->stored_attr(
+            SAI_OBJECT_TYPE_VLAN,
+            sai_serialize_object_id(vlan->value.oid),
+            SAI_VLAN_ATTR_VLAN_ID);
+        if (vid == nullptr || vid->value.u16 == 0 || l2vni_vlans.count(vid->value.u16)) {
+            continue;
+        }
+
+        auto src_mac = m_switch_db->stored_attr(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first,
+            SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS);
+        if (src_mac == nullptr) {
+            continue;
+        }
+
+        if (!found || vid->value.u16 < best_vlan_id) {
+            found = true;
+            best_vlan_id = vid->value.u16;
+            memcpy(best_mac.data(), src_mac->value.mac, best_mac.size());
+        }
+    }
+
+    if (found) {
+        mac = best_mac;
+        return true;
+    }
+
+    return false;
+}
+
+void
+TunnelManager::collect_vr_router_macs(
+    _In_ sai_object_id_t vr_oid,
+    _In_ const std::array<uint8_t, 6>& primary_mac,
+    _Out_ std::set<std::array<uint8_t, 6>>& secondary_macs)
+{
+    SWSS_LOG_ENTER();
+
+    secondary_macs.clear();
+
+    const std::array<uint8_t, 6> zero_mac = {};
+    auto add = [&](const uint8_t* bytes) {
+        std::array<uint8_t, 6> mac;
+        memcpy(mac.data(), bytes, mac.size());
+        if (mac != zero_mac && mac != primary_mac) {
+            secondary_macs.insert(mac);
+        }
+    };
+
+    // Like an ASIC's my-MAC table, accept every router MAC of the VRF: the
+    // remote VTEP addresses whichever one its EVPN route carried, and the
+    // choice of a single L3VNI SVI can't be relied on (an SVI with no subnet
+    // route yet is indistinguishable from the L3VNI one).
+    auto& objects = m_switch_db->m_objectHash;
+    auto rifs = objects.find(SAI_OBJECT_TYPE_ROUTER_INTERFACE);
+    if (rifs != objects.end()) {
+        for (const auto& rif : rifs->second) {
+            auto vr = m_switch_db->stored_attr(
+                SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first,
+                SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID);
+            if (vr == nullptr || vr->value.oid != vr_oid) {
+                continue;
+            }
+            auto src_mac = m_switch_db->stored_attr(
+                SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first,
+                SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS);
+            if (src_mac != nullptr) {
+                add(src_mac->value.mac);
+            }
+        }
+    }
+
+    if (vr_oid != SAI_NULL_OBJECT_ID) {
+        auto vr_mac = m_switch_db->stored_attr(
+            SAI_OBJECT_TYPE_VIRTUAL_ROUTER,
+            sai_serialize_object_id(vr_oid),
+            SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS);
+        if (vr_mac != nullptr) {
+            add(vr_mac->value.mac);
+        }
+    }
+
+    auto switch_mac = m_switch_db->stored_attr(
+        SAI_OBJECT_TYPE_SWITCH,
+        sai_serialize_object_id(m_switch_db->m_switch_id),
+        SAI_SWITCH_ATTR_SRC_MAC_ADDRESS);
+    if (switch_mac != nullptr) {
+        add(switch_mac->value.mac);
+    }
+
+    add(get_router_mac().data());
+}
+
+sai_status_t
+TunnelManager::sync_decap_bvi_macs(
+    _Inout_ TunnelVPPData& td,
+    _In_ const std::string& bvi_name,
+    _In_ const std::array<uint8_t, 6>& primary_mac,
+    _In_ const std::set<std::array<uint8_t, 6>>& secondary_macs)
+{
+    SWSS_LOG_ENTER();
+
+    const char* bvi = bvi_name.c_str();
+    const uint32_t bd_id = td.bd_id;
+    auto mac_str = [](const std::array<uint8_t, 6>& mac) {
+        return sai_serialize_mac(mac.data());
+    };
+
+    // VPP keys a BVI L2FIB entry on (MAC, bridge domain), the same key the
+    // primary MAC's entry has, so a secondary MAC that becomes the primary
+    // goes from the secondaries before the primary changes. Deleting it
+    // after would delete the new primary's entry.
+    auto promoted = td.bvi_secondary_macs.find(primary_mac);
+    if (promoted != td.bvi_secondary_macs.end()) {
+        if (l2fib_add_del_bvi(bvi, primary_mac.data(), bd_id, false) != 0 ||
+            sw_interface_add_del_mac_address(bvi, primary_mac.data(), false) != 0) {
+            SWSS_LOG_ERROR("Failed to remove secondary router MAC %s from decap BVI %s before making it primary",
+                           mac_str(primary_mac).c_str(), bvi);
+            return SAI_STATUS_FAILURE;
+        }
+        td.bvi_secondary_macs.erase(promoted);
+    }
+
+    if (!td.has_decap_router_mac || td.decap_router_mac != primary_mac) {
+        std::array<uint8_t, 6> mac = primary_mac;
+        if (sw_interface_set_mac(bvi, mac.data()) != 0) {
+            SWSS_LOG_ERROR("Failed to update router MAC on decap BVI %s", bvi);
+            return SAI_STATUS_FAILURE;
+        }
+        td.decap_router_mac = primary_mac;
+        td.has_decap_router_mac = true;
+    }
+
+    sai_status_t status = SAI_STATUS_SUCCESS;
+
+    for (const auto& mac : secondary_macs) {
+        if (mac == primary_mac || td.bvi_secondary_macs.count(mac)) {
+            continue;
+        }
+        if (sw_interface_add_del_mac_address(bvi, mac.data(), true) != 0) {
+            SWSS_LOG_ERROR("Failed to add secondary router MAC %s to decap BVI %s",
+                           mac_str(mac).c_str(), bvi);
+            status = SAI_STATUS_FAILURE;
+            continue;
+        }
+        if (l2fib_add_del_bvi(bvi, mac.data(), bd_id, true) != 0) {
+            SWSS_LOG_ERROR("Failed to add BVI L2FIB entry for router MAC %s in bd %u",
+                           mac_str(mac).c_str(), bd_id);
+            sw_interface_add_del_mac_address(bvi, mac.data(), false);
+            status = SAI_STATUS_FAILURE;
+            continue;
+        }
+        td.bvi_secondary_macs.insert(mac);
+    }
+
+    std::vector<std::array<uint8_t, 6>> stale;
+    for (const auto& mac : td.bvi_secondary_macs) {
+        if (!secondary_macs.count(mac)) {
+            stale.push_back(mac);
+        }
+    }
+    for (const auto& mac : stale) {
+        if (l2fib_add_del_bvi(bvi, mac.data(), bd_id, false) != 0 ||
+            sw_interface_add_del_mac_address(bvi, mac.data(), false) != 0) {
+            SWSS_LOG_ERROR("Failed to remove secondary router MAC %s from decap BVI %s",
+                           mac_str(mac).c_str(), bvi);
+            status = SAI_STATUS_FAILURE;
+            continue;
+        }
+        td.bvi_secondary_macs.erase(mac);
+    }
+
+    return status;
+}
+
+void
+TunnelManager::remove_decap_bvi_secondary_macs(
+    _Inout_ TunnelVPPData& td,
+    _In_ const std::string& bvi_name)
+{
+    SWSS_LOG_ENTER();
+
+    for (const auto& mac : td.bvi_secondary_macs) {
+        if (l2fib_add_del_bvi(bvi_name.c_str(), mac.data(), td.bd_id, false) != 0) {
+            SWSS_LOG_ERROR("Failed to delete BVI L2FIB entry for router MAC %s in bd %u",
+                           sai_serialize_mac(mac.data()).c_str(), td.bd_id);
+        }
+        if (sw_interface_add_del_mac_address(bvi_name.c_str(), mac.data(), false) != 0) {
+            SWSS_LOG_ERROR("Failed to delete secondary router MAC %s from %s",
+                           sai_serialize_mac(mac.data()).c_str(), bvi_name.c_str());
+        }
+    }
+    td.bvi_secondary_macs.clear();
+}
+
+sai_status_t
+TunnelManager::install_decap_bvi_secondary_macs(
+    _In_ VppTransaction& txn,
+    _Inout_ TunnelVPPData& td,
+    _In_ const std::string& bvi_name,
+    _In_ const std::array<uint8_t, 6>& primary_mac)
+{
+    SWSS_LOG_ENTER();
+
+    // A new BVI holds no secondary MAC addresses.
+    td.bvi_secondary_macs.clear();
+    if (!td.ip_vrf) {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    std::set<std::array<uint8_t, 6>> secondary_macs;
+    collect_vr_router_macs(td.ip_vrf->m_obj_id, primary_mac, secondary_macs);
+
+    sai_status_t status = sync_decap_bvi_macs(td, bvi_name, primary_mac, secondary_macs);
+
+    if (!td.bvi_secondary_macs.empty()) {
+        txn.onRollback("secondary router MACs of " + bvi_name,
+                [bvi_name, bd_id = td.bd_id, macs = td.bvi_secondary_macs]()
+                {
+                    int ret = 0;
+                    for (const auto& mac : macs) {
+                        if (l2fib_add_del_bvi(bvi_name.c_str(), mac.data(), bd_id, false) != 0) {
+                            ret = -1;
+                        }
+                        if (sw_interface_add_del_mac_address(bvi_name.c_str(), mac.data(), false) != 0) {
+                            ret = -1;
+                        }
+                    }
+                    return ret;
+                });
+    }
+
+    if (status != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_ERROR("Failed to give decap BVI %s the router MACs of its VRF", bvi_name.c_str());
+    }
+    return status;
+}
+
+sai_status_t
+TunnelManager::refresh_l3_vni_router_mac(
+    _In_ sai_object_id_t vr_oid)
+{
+    SWSS_LOG_ENTER();
+
+    sai_status_t status = SAI_STATUS_SUCCESS;
+    bool have_switch_mac = false;
+    bool switch_mac_failed = false;
+    std::array<uint8_t, 6> switch_mac = {};
+    auto read_switch_mac = [&]() -> bool {
+        if (have_switch_mac) {
+            return true;
+        }
+        if (switch_mac_failed) {
+            return false;
+        }
+        sai_attribute_t attr{};
+        attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+        sai_status_t get_status = m_switch_db->get(SAI_OBJECT_TYPE_SWITCH, m_switch_db->m_switch_id, 1, &attr);
+        if (get_status != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to read SAI_SWITCH_ATTR_SRC_MAC_ADDRESS for router MAC refresh (status %d)",
+                get_status);
+            switch_mac_failed = true;
+            status = get_status;
+            return false;
+        }
+        memcpy(switch_mac.data(), attr.value.mac, switch_mac.size());
+        have_switch_mac = true;
+        return true;
+    };
+
+    struct CachedVrMac {
+        bool has_mac = false;
+        std::array<uint8_t, 6> mac = {};
+    };
+    std::unordered_map<sai_object_id_t, CachedVrMac> vr_mac_cache;
+    auto resolve_vr_mac = [&](sai_object_id_t cur_vr_oid, std::array<uint8_t, 6>& out) -> bool {
+        auto it = vr_mac_cache.find(cur_vr_oid);
+        if (it == vr_mac_cache.end()) {
+            CachedVrMac entry;
+            entry.has_mac = get_vr_router_mac(cur_vr_oid, entry.mac);
+            it = vr_mac_cache.emplace(cur_vr_oid, entry).first;
+        }
+        out = it->second.mac;
+        return it->second.has_mac;
+    };
+
+    for (auto& kv : m_shared_encap_tunnels) {
+        TunnelVPPData& td = kv.second.tunnel_data;
+        if (!td.ip_vrf) {
+            continue;
+        }
+        if (vr_oid != SAI_NULL_OBJECT_ID && td.ip_vrf->m_obj_id != vr_oid) {
+            continue;
+        }
+
+        std::array<uint8_t, 6> vr_mac = {};
+        bool has_vr_mac = resolve_vr_mac(td.ip_vrf->m_obj_id, vr_mac);
+
+        if (td.sw_if_index != UINT32_MAX && (has_vr_mac || read_switch_mac())) {
+            std::array<uint8_t, 6> encap_mac = has_vr_mac ? vr_mac : switch_mac;
+            if (!td.has_encap_router_mac || td.encap_router_mac != encap_mac) {
+                if (sw_interface_set_mac_by_index(td.sw_if_index, encap_mac.data()) == 0) {
+                    td.encap_router_mac = encap_mac;
+                    td.has_encap_router_mac = true;
+                } else {
+                    SWSS_LOG_ERROR("Failed to update router MAC on vxlan tunnel sw_if %u", td.sw_if_index);
+                    status = SAI_STATUS_FAILURE;
+                }
+            }
+        }
+
+        if (td.bd_id != 0) {
+            std::array<uint8_t, 6> decap_mac = has_vr_mac ? vr_mac : get_router_mac();
+            std::set<std::array<uint8_t, 6>> secondary_macs;
+            collect_vr_router_macs(td.ip_vrf->m_obj_id, decap_mac, secondary_macs);
+            const std::string bvi = "bvi" + std::to_string(td.bd_id);
+            if (sync_decap_bvi_macs(td, bvi, decap_mac, secondary_macs) != SAI_STATUS_SUCCESS) {
+                status = SAI_STATUS_FAILURE;
+            }
+
+            // Next hop entries carry a copy of the shared decap state, and
+            // remove_vpp_vxlan_decap can be handed one of them.
+            for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
+                for (auto& entry : nh_pair.second) {
+                    if (entry.key == kv.first && entry.has_decap &&
+                        entry.tunnel_data.bd_id == td.bd_id) {
+                        entry.tunnel_data.decap_router_mac = td.decap_router_mac;
+                        entry.tunnel_data.has_decap_router_mac = td.has_decap_router_mac;
+                        entry.tunnel_data.bvi_secondary_macs = td.bvi_secondary_macs;
+                    }
+                }
+            }
+        }
+    }
+
+    for (auto& kv : m_vxlan_decap_term_map) {
+        for (auto& td : kv.second) {
+            if (!td.ip_vrf || td.bd_id == 0) {
+                continue;
+            }
+            if (vr_oid != SAI_NULL_OBJECT_ID && td.ip_vrf->m_obj_id != vr_oid) {
+                continue;
+            }
+
+            std::array<uint8_t, 6> vr_mac = {};
+            bool has_vr_mac = resolve_vr_mac(td.ip_vrf->m_obj_id, vr_mac);
+            std::array<uint8_t, 6> decap_mac = has_vr_mac ? vr_mac : get_router_mac();
+            std::set<std::array<uint8_t, 6>> secondary_macs;
+            collect_vr_router_macs(td.ip_vrf->m_obj_id, decap_mac, secondary_macs);
+            const std::string bvi = "bvi" + std::to_string(td.bd_id);
+            if (sync_decap_bvi_macs(td, bvi, decap_mac, secondary_macs) != SAI_STATUS_SUCCESS) {
+                status = SAI_STATUS_FAILURE;
+            }
+        }
+    }
+
+    return status;
 }
 
 sai_status_t
@@ -3464,7 +3962,10 @@ TunnelManager::create_vxlan_decap_term(
     TxnScope        scope;
     auto&           txn = scope.txn();
     TunnelVPPData   td = tunnel_data;
-    auto            router_mac = get_router_mac();
+    std::array<uint8_t, 6> router_mac = get_router_mac();
+    if (ip_vrf) {
+        get_vr_router_mac(ip_vrf->m_obj_id, router_mac);
+    }
     auto            bvi_mac = router_mac.data();
     vpp_ip_route_t  bvi_ip_prefix;
 
@@ -3514,6 +4015,8 @@ TunnelManager::create_vxlan_decap_term(
         SWSS_LOG_ERROR("Failed to create bvi interface for vxlan decap term");
         return SAI_STATUS_FAILURE;
     }
+    td.decap_router_mac = router_mac;
+    td.has_decap_router_mac = true;
     refresh_interfaces_list();
 
     if (interface_set_state(bvi.c_str(), true) != 0) {
@@ -3536,6 +4039,9 @@ TunnelManager::create_vxlan_decap_term(
                 [bvi, bd_id]() { return detach_bvi_and_delete_bridge_domain(bvi.c_str(), bd_id); }) != 0) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to bridge BVI %s into bd %u for VNI %u",
                        bvi.c_str(), bd_id, vni);
+        return SAI_STATUS_FAILURE;
+    }
+    if (install_decap_bvi_secondary_macs(txn, td, bvi, router_mac) != SAI_STATUS_SUCCESS) {
         return SAI_STATUS_FAILURE;
     }
     // The VRF binding and the addresses go with the BVI, so they need no undo.
@@ -3656,6 +4162,7 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
     // Delete the BVI + bridge domain.
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
     remove_decap_host_path(tunnel_data, hw_bvi_ifname);
+    remove_decap_bvi_secondary_macs(tunnel_data, hw_bvi_ifname);
     delete_bvi_interface(hw_bvi_ifname);
     m_switch_db->dynamic_bd_id_pool.free(tunnel_data.bd_id);
     refresh_interfaces_list();

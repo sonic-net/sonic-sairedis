@@ -827,6 +827,19 @@ extern "C" int __wrap_interface_ip_address_del_all(const char *) {
     return 0;
 }
 
+static std::string mockMacStr(const uint8_t *mac)
+{
+    SWSS_LOG_ENTER();
+
+    char str[18] = {};
+    if (mac)
+    {
+        snprintf(str, sizeof(str), "%02x:%02x:%02x:%02x:%02x:%02x",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+    return str;
+}
+
 extern "C" {
 
 int __wrap_init_vpp_client() {
@@ -990,6 +1003,58 @@ int __wrap_interface_ip_address_add_del(const char *hw_ifname, vpp_ip_route_t *,
 
     vppMock().calls.push_back({"interface_ip_address_add_del", hw_ifname ? hw_ifname : "", 0, 0, is_add});
     return 0;
+}
+
+// Recorded as name: "<interface> <mac>", sub_id: the returned status.
+int __wrap_sw_interface_add_del_mac_address(const char *hwif_name, const uint8_t *mac_address, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    std::string name = hwif_name ? hwif_name : "";
+    std::string mac = mockMacStr(mac_address);
+    int ret = vppMock().secondaryMacResult;
+
+    if (ret == 0)
+    {
+        if (is_add)
+        {
+            vppMock().secondaryMacs[name].insert(mac);
+        }
+        else
+        {
+            vppMock().secondaryMacs[name].erase(mac);
+        }
+    }
+
+    vppMock().calls.push_back({"sw_interface_add_del_mac_address", name + " " + mac, 0, (uint32_t)ret, is_add});
+    return ret;
+}
+
+// Recorded as name: "<interface> <mac>", id: the bridge domain, sub_id: the
+// returned status.
+int __wrap_l2fib_add_del_bvi(const char *hwif_name, const uint8_t *mac_address, uint32_t bd_id, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    std::string name = hwif_name ? hwif_name : "";
+    std::string mac = mockMacStr(mac_address);
+    int ret = vppMock().l2fibBviResult;
+
+    if (ret == 0)
+    {
+        std::string entry = mac + " bd " + std::to_string(bd_id);
+        if (is_add)
+        {
+            vppMock().bviFibEntries[name].insert(entry);
+        }
+        else
+        {
+            vppMock().bviFibEntries[name].erase(entry);
+        }
+    }
+
+    vppMock().calls.push_back({"l2fib_add_del_bvi", name + " " + mac, bd_id, (uint32_t)ret, is_add});
+    return ret;
 }
 
 /*

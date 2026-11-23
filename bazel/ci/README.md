@@ -113,7 +113,9 @@ VPP test linker wrapper, `sw_interface_feature_enable_disable`, under the same
 `if USE_VPP`. The in-place route update adds two more, `vpp_route_stats_query`
 and `vpp_route_stats_dump_all`. Shared VXLAN encap tunnel support adds the
 VPP test linker wrappers `ip6_nbr_add_del`, `sw_interface_set_mac_by_index`,
-and `interface_ip_address_add_del` under `if USE_VPP`.
+and `interface_ip_address_add_del` under `if USE_VPP`. Decap BVI secondary
+router MACs add `sw_interface_add_del_mac_address` and `l2fib_add_del_bvi`
+under the same `if USE_VPP`.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.
