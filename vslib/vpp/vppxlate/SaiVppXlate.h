@@ -530,6 +530,8 @@ typedef enum {
     extern int sw_interface_set_link_speed(const char *hwif_name, uint32_t link_speed);
     extern int sw_interface_set_mac(const char *hwif_name, uint8_t *mac_address);
     extern int sw_interface_set_mac_by_index(uint32_t sw_if_index, uint8_t *mac_address);
+    /* Add or delete a secondary MAC address of an interface. */
+    extern int sw_interface_add_del_mac_address(const char *hwif_name, const uint8_t *mac_address, bool is_add);
     extern int sw_interface_ip6_enable_disable(const char *hwif_name, bool enable);
     extern int sw_interface_feature_enable_disable(const char *hwif_name, const char *arc_name,
                                                    const char *feature_name, bool enable);
@@ -642,6 +644,9 @@ typedef enum {
     extern const char * vpp_get_swif_name(const uint32_t swif_idx);
     extern int l2fib_add_del(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
     extern int l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
+    /* Add or delete a static BVI L2FIB entry: frames to mac in bd_id go to
+     * the BVI hwif_name's L3 input. */
+    extern int l2fib_add_del_bvi(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add);
     extern int l2fib_flush_all();
     extern int l2fib_flush_int(const char *hwif_name);
     extern int l2fib_flush_bd(uint32_t bd_id);
