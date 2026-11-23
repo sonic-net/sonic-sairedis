@@ -3376,6 +3376,9 @@ sai_status_t SwitchVpp::createRouterif(
         if (attr_vr != NULL)
         {
             m_tunnel_mgr.install_pending_decap_host_paths(attr_vr->value.oid);
+
+            // Every router interface MAC is one the VRF's decap BVIs accept.
+            m_tunnel_mgr.refresh_l3_vni_router_mac(attr_vr->value.oid);
         }
     }
 
@@ -3386,6 +3389,16 @@ sai_status_t SwitchVpp::removeRouterif(
         _In_ sai_object_id_t objectId)
 {
     SWSS_LOG_ENTER();
+
+    sai_object_id_t removed_rif_vr = SAI_NULL_OBJECT_ID;
+    {
+        sai_attribute_t vr_attr{};
+        vr_attr.id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+        if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, objectId, 1, &vr_attr) == SAI_STATUS_SUCCESS)
+        {
+            removed_rif_vr = vr_attr.value.oid;
+        }
+    }
 
     // the outside feature goes before the interface does
     m_nat.removeRouterInterface(objectId);
@@ -3401,6 +3414,11 @@ sai_status_t SwitchVpp::removeRouterif(
 
     m_ifaceRegistry.clearRifOid(objectId);
     m_rifStatsBaseMap.erase(objectId);
+
+    if (removed_rif_vr != SAI_NULL_OBJECT_ID)
+    {
+        m_tunnel_mgr.refresh_l3_vni_router_mac(removed_rif_vr);
+    }
 
     return SAI_STATUS_SUCCESS;
 }

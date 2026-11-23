@@ -707,6 +707,16 @@ sai_status_t SwitchVpp::addIpRoute(
         return status;
     }
 
+    auto attr_nh = sai_metadata_get_attr_by_id(SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID, attr_count, attr_list);
+    if (attr_nh != nullptr &&
+        attr_nh->value.oid != SAI_NULL_OBJECT_ID &&
+        RealObjectIdManager::objectTypeQuery(attr_nh->value.oid) == SAI_OBJECT_TYPE_ROUTER_INTERFACE)
+    {
+        sai_route_entry_t route_entry{};
+        sai_deserialize_route_entry(serializedObjectId, route_entry);
+        m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
+    }
+
     return SAI_STATUS_SUCCESS;
 }
 
@@ -835,6 +845,24 @@ sai_status_t SwitchVpp::updateIpRoute(
         getRouteForwarding(route_db_obj.get(), old_action, old_next_hop);
         getRouteForwarding(&route_mod_obj, new_action, new_next_hop);
 
+        auto refresh_if_rif_nh_changed = [&]()
+        {
+            if (old_next_hop == new_next_hop)
+            {
+                return;
+            }
+            bool old_is_rif = old_next_hop != SAI_NULL_OBJECT_ID &&
+                RealObjectIdManager::objectTypeQuery(old_next_hop) == SAI_OBJECT_TYPE_ROUTER_INTERFACE;
+            bool new_is_rif = new_next_hop != SAI_NULL_OBJECT_ID &&
+                RealObjectIdManager::objectTypeQuery(new_next_hop) == SAI_OBJECT_TYPE_ROUTER_INTERFACE;
+            if (old_is_rif || new_is_rif)
+            {
+                sai_route_entry_t route_entry;
+                sai_deserialize_route_entry(serializedObjectId, route_entry);
+                m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
+            }
+        };
+
         // IpRouteAddRemove() programs only the packet action and, for FORWARD,
         // the next hop. A set that changes neither, like the
         // PACKET_ACTION=FORWARD orchagent sets before each default route next
@@ -847,7 +875,12 @@ sai_status_t SwitchVpp::updateIpRoute(
               RealObjectIdManager::objectTypeQuery(old_next_hop) != SAI_OBJECT_TYPE_PORT)))
         {
             SWSS_LOG_INFO("route %s forwarding is unchanged", serializedObjectId.c_str());
-            return set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
+            sai_status_t status = set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
+            if (status == SAI_STATUS_SUCCESS)
+            {
+                refresh_if_rif_nh_changed();
+            }
+            return status;
         }
 
         sai_object_id_t counter_oid = getRouteBoundCounter(serializedObjectId);
@@ -974,7 +1007,22 @@ sai_status_t SwitchVpp::updateIpRoute(
             m_routeCounterStatsBaseMap[counter_oid] = new_counter_base;
         }
 
+        refresh_if_rif_nh_changed();
+
         return SAI_STATUS_SUCCESS;
+    }
+
+    sai_object_id_t old_next_hop = SAI_NULL_OBJECT_ID;
+    sai_object_id_t new_next_hop = SAI_NULL_OBJECT_ID;
+    if (attr->id == SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID)
+    {
+        auto old_nh_attr = stored_attr(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId,
+                                       SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID);
+        if (old_nh_attr != nullptr)
+        {
+            old_next_hop = old_nh_attr->value.oid;
+        }
+        new_next_hop = attr->value.oid;
     }
 
     sai_object_id_t counter_oid = getRouteBoundCounter(serializedObjectId);
@@ -1003,6 +1051,17 @@ sai_status_t SwitchVpp::updateIpRoute(
             carryRouteCounterStatsDelta(counter_oid, old_counter_stats);
         }
         m_routeCounterStatsBaseMap[counter_oid] = new_counter_base;
+    }
+
+    if (old_next_hop != new_next_hop &&
+        ((old_next_hop != SAI_NULL_OBJECT_ID &&
+          RealObjectIdManager::objectTypeQuery(old_next_hop) == SAI_OBJECT_TYPE_ROUTER_INTERFACE) ||
+         (new_next_hop != SAI_NULL_OBJECT_ID &&
+          RealObjectIdManager::objectTypeQuery(new_next_hop) == SAI_OBJECT_TYPE_ROUTER_INTERFACE)))
+    {
+        sai_route_entry_t route_entry;
+        sai_deserialize_route_entry(serializedObjectId, route_entry);
+        m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
     }
 
     return SAI_STATUS_SUCCESS;
@@ -1065,6 +1124,16 @@ sai_status_t SwitchVpp::removeIpRoute(
 	    }
     }
 
+    bool isRifRoute = false;
+    if (route_obj) {
+        attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+        if (route_obj->get_attr(attr) == SAI_STATUS_SUCCESS &&
+            attr.value.oid != SAI_NULL_OBJECT_ID &&
+            RealObjectIdManager::objectTypeQuery(attr.value.oid) == SAI_OBJECT_TYPE_ROUTER_INTERFACE) {
+            isRifRoute = true;
+        }
+    }
+
     // Capture the bound counter before remove_internal tears down the route's
     // SaiObjectDB relationship, so its base/carry tables can still be cleaned up.
     // route_obj is the committed object fetched above; reuse it to avoid a
@@ -1077,6 +1146,13 @@ sai_status_t SwitchVpp::removeIpRoute(
     {
         m_routeCounterStatsBaseMap.erase(counter_oid);
         m_routeCounterStatsCarryMap.erase(counter_oid);
+    }
+
+    if (isRifRoute)
+    {
+        sai_route_entry_t route_entry{};
+        sai_deserialize_route_entry(serializedObjectId, route_entry);
+        m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
     }
     m_routeStatsIndexMap.erase(serializedObjectId);
 

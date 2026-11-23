@@ -175,6 +175,13 @@ struct VppMock
     // sw_interface_set_mac() result, and the MAC each interface carries.
     int macResult = 0;
     std::map<std::string, std::string> macs;
+    // sw_interface_add_del_mac_address() and l2fib_add_del_bvi() results, and
+    // per interface, the secondary MAC addresses and the BVI L2FIB entries
+    // (MAC address and bridge domain) VPP holds.
+    int secondaryMacResult = 0;
+    int l2fibBviResult = 0;
+    std::map<std::string, std::set<std::string>> secondaryMacs;
+    std::map<std::string, std::set<std::string>> bviFibEntries;
     // sw_interface_set_ip_directed_broadcast() result, for the ref-counted
     // directed-broadcast flag of the sub-net broadcast neighbors.
     int directedBcastResult = 0;

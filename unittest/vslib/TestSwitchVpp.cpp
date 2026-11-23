@@ -4242,7 +4242,9 @@ class SwitchVppVrf : public ::testing::Test
 
         sai_status_t createVlanRif(
                 sai_object_id_t vr,
-                uint16_t vlanId)
+                uint16_t vlanId,
+                const uint8_t *srcMac = nullptr,
+                sai_object_id_t *rifOut = nullptr)
         {
             SWSS_LOG_ENTER();
 
@@ -4258,6 +4260,10 @@ class SwitchVppVrf : public ::testing::Test
 
             sai_attribute_t attrs[4];
             sai_mac_t mac = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+            if (srcMac)
+            {
+                memcpy(mac, srcMac, sizeof(sai_mac_t));
+            }
 
             attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
             attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_VLAN;
@@ -4269,6 +4275,10 @@ class SwitchVppVrf : public ::testing::Test
             memcpy(attrs[3].value.mac, mac, sizeof(sai_mac_t));
 
             auto rif = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
+            if (rifOut)
+            {
+                *rifOut = rif;
+            }
 
             return m_sw->create(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(rif), m_switchId, 4, attrs);
         }
@@ -5231,6 +5241,492 @@ TEST_F(SwitchVppTunnelNexthop, P2pTunnelKeepsSourceCheckWhenMapEntryArrivesLate)
     EXPECT_EQ(1u, vppCallsTo("create_bvi_interface").size());
     EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
     EXPECT_FALSE(g_vxlanTunnelDecapAny.at(sw_if_index));
+}
+
+TEST_F(SwitchVppTunnelNexthop, DecapBviAndTunnelUseL3VniSviMacIgnoringL2VniAndNumberedSvis)
+{
+    const uint8_t sagMac[6] = { 0x00, 0x00, 0x5e, 0x00, 0x01, 0x01 };
+    const uint8_t numberedMac[6] = { 0x02, 0x00, 0x11, 0x22, 0x33, 0x44 };
+    const uint8_t l3vniMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x65, 0x0d };
+
+    // An L2VNI VLAN RIF mapped in VNI_TO_VLAN_ID must be ignored.
+    sai_object_id_t l2Map = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+    sai_object_id_t l2Entry = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, m_switchId);
+    sai_attribute_t l2Attrs[4]{};
+    l2Attrs[0].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
+    l2Attrs[0].value.s32 = SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID;
+    l2Attrs[1].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
+    l2Attrs[1].value.oid = l2Map;
+    l2Attrs[2].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY;
+    l2Attrs[2].value.u32 = 100100;
+    l2Attrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_VALUE;
+    l2Attrs[3].value.u16 = 100;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry), m_switchId, 4, l2Attrs));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 100, sagMac));
+
+    // A numbered customer VLAN RIF (carrying a connected route) must also be ignored.
+    sai_object_id_t numberedRif = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 200, numberedMac, &numberedRif));
+    sai_route_entry_t connRoute{};
+    connRoute.switch_id = m_switchId;
+    connRoute.vr_id = m_vrB;
+    connRoute.destination.addr_family = SAI_IP_ADDR_FAMILY_IPV4;
+    ASSERT_EQ(1, inet_pton(AF_INET, "10.200.0.0", &connRoute.destination.addr.ip4));
+    ASSERT_EQ(1, inet_pton(AF_INET, "255.255.255.0", &connRoute.destination.mask.ip4));
+    sai_attribute_t routeAttr{};
+    routeAttr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    routeAttr.value.oid = numberedRif;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, sai_serialize_route_entry(connRoute), m_switchId, 1, &routeAttr));
+
+    // The unnumbered L3VNI VLAN RIF owns the VRF's EVPN router MAC.
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, l3vniMac));
+
+    vppMock().calls.clear();
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    auto setMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, setMacs.size());
+    EXPECT_EQ("02:00:c0:a8:65:0d", setMacs[0].name);
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(1u, bvis.size());
+    EXPECT_EQ("02:00:c0:a8:65:0d", bvis[0].name);
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+    auto termBvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(1u, termBvis.size());
+    EXPECT_EQ("02:00:c0:a8:65:0d", termBvis[0].name);
+}
+
+/*
+ * The default VRF has no SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS, so the
+ * lowest unnumbered SVI decides the decap BVI's own MAC, even one with no IP
+ * at all. The BVI accepts every other router MAC of the VRF as a secondary
+ * MAC with a BVI L2FIB entry, like an ASIC my-MAC table, so the L3VNI SVI's
+ * MAC still reaches L3, and follows that SVI's MAC changes and removal.
+ */
+TEST_F(SwitchVppTunnelNexthop, DecapBviAcceptsEveryRouterMacOfTheDefaultVrf)
+{
+    const uint8_t noIpSviMac[6] = { 0x02, 0x00, 0x0a, 0x0a, 0x0a, 0x01 };
+    const uint8_t l3vniSviMac[6] = { 0x02, 0x00, 0x0b, 0x0b, 0x0b, 0x02 };
+    const uint8_t newL3vniSviMac[6] = { 0x02, 0x00, 0x0b, 0x0b, 0x0b, 0x03 };
+
+    addEncapMapEntry(m_defaultVr, 5000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_defaultVr, 100, noIpSviMac));
+    sai_object_id_t l3vniRif = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_defaultVr, 3000, l3vniSviMac, &l3vniRif));
+
+    vppMock().calls.clear();
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(5000, nh, REMOTE_ROUTER_MAC));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(1u, bvis.size());
+    EXPECT_EQ("02:00:0a:0a:0a:01", bvis[0].name);
+    const std::string bvi = "bvi" + std::to_string(bvis[0].id);
+    const std::string bd = " bd " + std::to_string(bvis[0].id);
+
+    auto& secondaries = vppMock().secondaryMacs[bvi];
+    auto& fib = vppMock().bviFibEntries[bvi];
+    for (const char* mac : { "02:00:0b:0b:0b:02", "22:fd:e1:99:49:9e", "00:00:00:00:00:01" })
+    {
+        EXPECT_EQ(1u, secondaries.count(mac)) << mac;
+        EXPECT_EQ(1u, fib.count(std::string(mac) + bd)) << mac;
+    }
+    EXPECT_EQ(0u, secondaries.count("02:00:0a:0a:0a:01"));
+    EXPECT_EQ(0u, fib.count("02:00:0a:0a:0a:01" + bd));
+
+    // The L3VNI SVI's MAC changes: the BVI accepts the new one instead
+    sai_attribute_t macAttr{};
+    macAttr.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
+    memcpy(macAttr.value.mac, newL3vniSviMac, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(l3vniRif), &macAttr));
+
+    EXPECT_EQ(0u, secondaries.count("02:00:0b:0b:0b:02"));
+    EXPECT_EQ(0u, fib.count("02:00:0b:0b:0b:02" + bd));
+    EXPECT_EQ(1u, secondaries.count("02:00:0b:0b:0b:03"));
+    EXPECT_EQ(1u, fib.count("02:00:0b:0b:0b:03" + bd));
+
+    // The L3VNI SVI goes: so does its MAC
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(l3vniRif)));
+
+    EXPECT_EQ(0u, secondaries.count("02:00:0b:0b:0b:03"));
+    EXPECT_EQ(0u, fib.count("02:00:0b:0b:0b:03" + bd));
+    EXPECT_EQ(1u, secondaries.count("22:fd:e1:99:49:9e"));
+
+    // Tearing the decap down deletes the secondaries before the BVI: VPP
+    // only removes the primary MAC's L2FIB entry when a BVI leaves its
+    // bridge domain
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+
+    const auto& calls = vppMock().calls;
+    size_t bviDelete = calls.size();
+    size_t lastSecondaryDelete = 0;
+    size_t secondaryDeletes = 0;
+    for (size_t i = 0; i < calls.size(); i++)
+    {
+        if (calls[i].api == "delete_bvi_interface" && calls[i].name == bvi && bviDelete == calls.size())
+        {
+            bviDelete = i;
+        }
+        if ((calls[i].api == "l2fib_add_del_bvi" || calls[i].api == "sw_interface_add_del_mac_address") &&
+            calls[i].name.compare(0, bvi.size() + 1, bvi + " ") == 0)
+        {
+            EXPECT_FALSE(calls[i].flag);
+            lastSecondaryDelete = i;
+            secondaryDeletes++;
+        }
+    }
+    ASSERT_NE(calls.size(), bviDelete);
+    EXPECT_GT(secondaryDeletes, 0u);
+    EXPECT_LT(lastSecondaryDelete, bviDelete);
+    EXPECT_TRUE(secondaries.empty());
+    EXPECT_TRUE(fib.empty());
+}
+
+/*
+ * A secondary MAC that becomes the BVI's own MAC leaves the secondaries
+ * before the primary changes, since its BVI L2FIB entry has the same key as
+ * the primary's. The old primary becomes a secondary after.
+ */
+TEST_F(SwitchVppTunnelNexthop, DecapBviSwapsPrimaryAndSecondaryRouterMacsWithoutCollision)
+{
+    const uint8_t sviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x67, 0x01 };
+    const uint8_t otherSviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x67, 0x02 };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, sviMac));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3001, otherSviMac));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(3u, bvis.size()); // Vlan3000, Vlan3001, decap BVI
+    EXPECT_EQ("02:00:c0:a8:67:01", bvis[2].name);
+    const std::string bvi = "bvi" + std::to_string(bvis[2].id);
+    auto& secondaries = vppMock().secondaryMacs[bvi];
+    ASSERT_EQ(1u, secondaries.count("02:00:c0:a8:67:02"));
+
+    // The VRF gets its own MAC, the second SVI's
+    vppMock().calls.clear();
+    sai_attribute_t vrMac{};
+    vrMac.id = SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS;
+    memcpy(vrMac.value.mac, otherSviMac, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sai_serialize_object_id(m_vrB), &vrMac));
+
+    const auto& calls = vppMock().calls;
+    auto indexOf = [&](const std::string& api, const std::string& name, bool flag) {
+        for (size_t i = 0; i < calls.size(); i++)
+        {
+            if (calls[i].api == api && calls[i].name == name && calls[i].flag == flag)
+            {
+                return i;
+            }
+        }
+        return calls.size();
+    };
+    size_t demoteFib = indexOf("l2fib_add_del_bvi", bvi + " 02:00:c0:a8:67:02", false);
+    size_t demoteMac = indexOf("sw_interface_add_del_mac_address", bvi + " 02:00:c0:a8:67:02", false);
+    size_t setPrimary = indexOf("sw_interface_set_mac", bvi, true);
+    size_t addOldMac = indexOf("sw_interface_add_del_mac_address", bvi + " 02:00:c0:a8:67:01", true);
+    size_t addOldFib = indexOf("l2fib_add_del_bvi", bvi + " 02:00:c0:a8:67:01", true);
+
+    ASSERT_NE(calls.size(), demoteFib);
+    ASSERT_NE(calls.size(), demoteMac);
+    ASSERT_NE(calls.size(), setPrimary);
+    ASSERT_NE(calls.size(), addOldMac);
+    ASSERT_NE(calls.size(), addOldFib);
+    EXPECT_LT(demoteFib, setPrimary);
+    EXPECT_LT(demoteMac, setPrimary);
+    EXPECT_LT(setPrimary, addOldMac);
+    EXPECT_LT(addOldMac, addOldFib);
+
+    EXPECT_EQ("02:00:c0:a8:67:02", vppMock().macs.at(bvi));
+    EXPECT_EQ(0u, secondaries.count("02:00:c0:a8:67:02"));
+    EXPECT_EQ(1u, secondaries.count("02:00:c0:a8:67:01"));
+}
+
+/*
+ * VPP refusing a secondary MAC's BVI L2FIB entry: the secondary MAC is taken
+ * back, the refresh reports the failure, and the next refresh installs it.
+ */
+TEST_F(SwitchVppTunnelNexthop, DecapBviSecondaryRouterMacL2fibFailureIsUndoneAndRetried)
+{
+    const uint8_t sviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x68, 0x01 };
+    const uint8_t lateSviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x68, 0x02 };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, sviMac));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(2u, bvis.size()); // Vlan3000, decap BVI
+    const std::string bvi = "bvi" + std::to_string(bvis[1].id);
+    const std::string late = bvi + " 02:00:c0:a8:68:02";
+
+    vppMock().calls.clear();
+    vppMock().l2fibBviResult = -1;
+
+    // The SVI's own refresh is best effort
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3001, lateSviMac));
+
+    auto macCalls = vppCallsTo("sw_interface_add_del_mac_address", late);
+    ASSERT_EQ(2u, macCalls.size());
+    EXPECT_TRUE(macCalls[0].flag);
+    EXPECT_FALSE(macCalls[1].flag);
+    EXPECT_EQ(0u, vppMock().secondaryMacs[bvi].count("02:00:c0:a8:68:02"));
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->m_tunnel_mgr.refresh_l3_vni_router_mac(m_vrB));
+
+    vppMock().calls.clear();
+    vppMock().l2fibBviResult = 0;
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.refresh_l3_vni_router_mac(m_vrB));
+
+    auto fibCalls = vppCallsTo("l2fib_add_del_bvi", late);
+    ASSERT_EQ(1u, fibCalls.size());
+    EXPECT_TRUE(fibCalls[0].flag);
+    EXPECT_EQ(1u, vppMock().secondaryMacs[bvi].count("02:00:c0:a8:68:02"));
+    EXPECT_EQ(1u, vppMock().bviFibEntries[bvi].count("02:00:c0:a8:68:02 bd " + std::to_string(bvis[1].id)));
+}
+
+TEST_F(SwitchVppTunnelNexthop, UpdatingL3VniSviMacRefreshesExistingDecapBviAndTunnel)
+{
+    const uint8_t initialMac[6] = { 0x02, 0x00, 0xaa, 0xbb, 0xcc, 0x01 };
+    const uint8_t sharedMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x66, 0x0d };
+
+    sai_object_id_t l3vniRif = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, initialMac, &l3vniRif));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(3u, bvis.size()); // Vlan3000 + encap decap BVI + decap term BVI
+    std::string encapBvi = "bvi" + std::to_string(bvis[1].id);
+    std::string termBvi = "bvi" + std::to_string(bvis[2].id);
+
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+
+    sai_attribute_t macAttr{};
+    macAttr.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
+    memcpy(macAttr.value.mac, sharedMac, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(l3vniRif), &macAttr));
+
+    auto tunMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, tunMacs.size());
+    EXPECT_EQ("02:00:c0:a8:66:0d", tunMacs[0].name);
+    EXPECT_EQ("02:00:c0:a8:66:0d", vppMock().macs.at(encapBvi));
+    EXPECT_EQ("02:00:c0:a8:66:0d", vppMock().macs.at(termBvi));
+}
+
+TEST_F(SwitchVppTunnelNexthop, CreatingAndRemovingL3VniSviRefreshesExistingTunnels)
+{
+    const uint8_t sharedMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x67, 0x0d };
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(2u, bvis.size());
+    std::string encapBvi = "bvi" + std::to_string(bvis[0].id);
+    std::string termBvi = "bvi" + std::to_string(bvis[1].id);
+
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+
+    sai_object_id_t l3vniRif = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, sharedMac, &l3vniRif));
+
+    auto tunMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, tunMacs.size());
+    EXPECT_EQ("02:00:c0:a8:67:0d", tunMacs[0].name);
+    EXPECT_EQ("02:00:c0:a8:67:0d", vppMock().macs.at(encapBvi));
+    EXPECT_EQ("02:00:c0:a8:67:0d", vppMock().macs.at(termBvi));
+
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(l3vniRif)));
+
+    auto revertTun = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, revertTun.size());
+    EXPECT_EQ("22:fd:e1:99:49:9e", revertTun[0].name);
+    EXPECT_EQ("00:00:00:00:00:01", vppMock().macs.at(encapBvi));
+    EXPECT_EQ("00:00:00:00:00:01", vppMock().macs.at(termBvi));
+}
+
+TEST_F(SwitchVppTunnelNexthop, VirtualRouterSrcMacOverridesSviAndUpdatesTunnels)
+{
+    const uint8_t sviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x65, 0x0d };
+    const uint8_t vrMac[6] = { 0x02, 0x00, 0xde, 0xad, 0xbe, 0xef };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, sviMac));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(2u, bvis.size());
+    std::string encapBvi = "bvi" + std::to_string(bvis[1].id);
+
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+
+    sai_attribute_t vrMacAttr{};
+    vrMacAttr.id = SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS;
+    memcpy(vrMacAttr.value.mac, vrMac, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sai_serialize_object_id(m_vrB), &vrMacAttr));
+
+    auto tunMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, tunMacs.size());
+    EXPECT_EQ("02:00:de:ad:be:ef", tunMacs[0].name);
+    EXPECT_EQ("02:00:de:ad:be:ef", vppMock().macs.at(encapBvi));
+}
+
+TEST_F(SwitchVppTunnelNexthop, VirtualRouterSrcMacUpdateFailureRollsBackAndReportsError)
+{
+    const uint8_t sviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x65, 0x0d };
+    const uint8_t vrMac[6] = { 0x02, 0x00, 0xde, 0xad, 0xbe, 0xef };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, sviMac));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(2u, bvis.size());
+    std::string encapBvi = "bvi" + std::to_string(bvis[1].id);
+
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+    vppMock().macResult = -1;
+
+    sai_attribute_t vrMacAttr{};
+    vrMacAttr.id = SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS;
+    memcpy(vrMacAttr.value.mac, vrMac, sizeof(sai_mac_t));
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->set(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sai_serialize_object_id(m_vrB), &vrMacAttr));
+
+    // Encap tunnel was updated to vrMac, then rolled back to sviMac when decap BVI update failed.
+    auto tunMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(2u, tunMacs.size());
+    EXPECT_EQ("02:00:de:ad:be:ef", tunMacs[0].name);
+    EXPECT_EQ("02:00:c0:a8:65:0d", tunMacs[1].name);
+    EXPECT_EQ(nullptr, m_sw->stored_attr(SAI_OBJECT_TYPE_VIRTUAL_ROUTER,
+                                         sai_serialize_object_id(m_vrB),
+                                         SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS));
+
+    // Once VPP accepts BVI MAC updates again, retrying the set succeeds.
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+    vppMock().macResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sai_serialize_object_id(m_vrB), &vrMacAttr));
+
+    auto retryMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, retryMacs.size());
+    EXPECT_EQ("02:00:de:ad:be:ef", retryMacs[0].name);
+    EXPECT_EQ("02:00:de:ad:be:ef", vppMock().macs.at(encapBvi));
+}
+
+TEST_F(SwitchVppTunnelNexthop, RouterMacRefreshReportsSwitchMacReadFailure)
+{
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    // With no SVI or VRF MAC, the encap tunnel falls back to the switch MAC.
+    auto& switchAttrs = m_sw->m_objectHash.at(SAI_OBJECT_TYPE_SWITCH).at(sai_serialize_object_id(m_switchId));
+    auto macIt = switchAttrs.find("SAI_SWITCH_ATTR_SRC_MAC_ADDRESS");
+    ASSERT_NE(switchAttrs.end(), macIt);
+    auto savedMac = macIt->second;
+    switchAttrs.erase(macIt);
+
+    vppMock().calls.clear();
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.refresh_l3_vni_router_mac(m_vrB));
+    EXPECT_TRUE(vppCallsTo("sw_interface_set_mac_by_index").empty());
+
+    switchAttrs["SAI_SWITCH_ATTR_SRC_MAC_ADDRESS"] = savedMac;
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.refresh_l3_vni_router_mac(m_vrB));
+}
+
+TEST_F(SwitchVppTunnelNexthop, InPlaceRouteUpdateToAndFromVlanRifRefreshesTunnelMac)
+{
+    const uint8_t macA[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x65, 0x0a };
+    const uint8_t macB[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x65, 0x0b };
+
+    sai_object_id_t rifA = SAI_NULL_OBJECT_ID;
+    sai_object_id_t rifB = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, macA, &rifA));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3001, macB, &rifB));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(3u, bvis.size());
+    std::string encapBvi = "bvi" + std::to_string(bvis[2].id);
+
+    sai_route_entry_t route{};
+    route.switch_id = m_switchId;
+    route.vr_id = m_vrB;
+    route.destination.addr_family = SAI_IP_ADDR_FAMILY_IPV4;
+    ASSERT_EQ(1, inet_pton(AF_INET, "10.210.0.0", &route.destination.addr.ip4));
+    ASSERT_EQ(1, inet_pton(AF_INET, "255.255.255.0", &route.destination.mask.ip4));
+    std::string routeSid = sai_serialize_route_entry(route);
+
+    sai_attribute_t routeAttrs[2]{};
+    routeAttrs[0].id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+    routeAttrs[0].value.s32 = SAI_PACKET_ACTION_FORWARD;
+    routeAttrs[1].id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    routeAttrs[1].value.oid = nh;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create(SAI_OBJECT_TYPE_ROUTE_ENTRY, routeSid, m_switchId, 2, routeAttrs));
+
+    // Pointing the route in-place to VLAN 3000 disqualifies it and switches to VLAN 3001.
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+
+    sai_attribute_t setToRif{};
+    setToRif.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    setToRif.value.oid = rifA;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_ROUTE_ENTRY, routeSid, &setToRif));
+
+    auto toB = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, toB.size());
+    EXPECT_EQ("02:00:c0:a8:65:0b", toB[0].name);
+    EXPECT_EQ("02:00:c0:a8:65:0b", vppMock().macs.at(encapBvi));
+
+    // Moving the route back off VLAN 3000 restores it as the unnumbered L3VNI SVI.
+    vppMock().calls.clear();
+    vppMock().macs.clear();
+
+    sai_attribute_t setToNh{};
+    setToNh.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    setToNh.value.oid = nh;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_ROUTE_ENTRY, routeSid, &setToNh));
+
+    auto backToA = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, backToA.size());
+    EXPECT_EQ("02:00:c0:a8:65:0a", backToA[0].name);
+    EXPECT_EQ("02:00:c0:a8:65:0a", vppMock().macs.at(encapBvi));
 }
 
 /*
