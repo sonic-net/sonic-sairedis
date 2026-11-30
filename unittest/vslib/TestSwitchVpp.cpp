@@ -4776,6 +4776,8 @@ TEST_F(SwitchVppTunnelNexthop, FailedNexthopDecapLeavesNoTunnelOrBvi)
  */
 TEST_F(SwitchVppTunnelNexthop, DecapTermWithoutLocalReceiveLeavesNothingBehind)
 {
+    // a secondary VTEP: no interface owns its address
+    vppMock().findByIpResult = -1;
     vppMock().ipRouteResults = {-1};
 
     sai_object_id_t entry;
