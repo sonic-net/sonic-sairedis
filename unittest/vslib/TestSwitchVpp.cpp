@@ -3859,10 +3859,22 @@ TEST_F(SwitchVppEvpnRemoteMac, FailedLateMapEntryRemovesTheTunnelsItCreated)
     sai_object_id_t bpA;
     sai_object_id_t bpB;
 
-    addRemoteVtep(VTEP_A, &bpA);
+    auto tunnelA = addRemoteVtep(VTEP_A, &bpA);
     addRemoteVtep(VTEP_B, &bpB);
 
-    ASSERT_EQ(SAI_STATUS_SUCCESS, addRemoteMac(bpA, VTEP_A));
+    auto mapper = m_sw->get_sai_object(SAI_OBJECT_TYPE_TUNNEL_MAP, sai_serialize_object_id(m_mapper));
+
+    ASSERT_NE(nullptr, mapper);
+
+    auto children = mapper->get_child_objs(SAI_OBJECT_TYPE_TUNNEL);
+
+    ASSERT_NE(nullptr, children);
+
+    // the map entry creates the tunnels in this order; the remote MAC goes on the first
+    const bool aFirst = children->begin()->first == sai_serialize_object_id(tunnelA);
+    const char *first = aFirst ? VTEP_A : VTEP_B;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addRemoteMac(aFirst ? bpA : bpB, first));
 
     vppMock().calls.clear();
     g_vxlanTunnelAddResults = {0, -1};
@@ -3878,11 +3890,11 @@ TEST_F(SwitchVppEvpnRemoteMac, FailedLateMapEntryRemovesTheTunnelsItCreated)
     EXPECT_TRUE(tunnels[0].flag);
     EXPECT_FALSE(tunnels[1].flag);
 
-    const uint32_t swifA = tunnels[0].sub_id;
+    const uint32_t swifFirst = tunnels[0].sub_id;
 
-    ASSERT_EQ(VTEP_A, g_vxlanTunnelDst.at(swifA));
+    ASSERT_EQ(first, g_vxlanTunnelDst.at(swifFirst));
 
-    auto bridged = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index", std::to_string(swifA));
+    auto bridged = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index", std::to_string(swifFirst));
 
     ASSERT_EQ(2u, bridged.size());
     EXPECT_TRUE(bridged[0].flag);
@@ -3892,9 +3904,9 @@ TEST_F(SwitchVppEvpnRemoteMac, FailedLateMapEntryRemovesTheTunnelsItCreated)
     auto macs = vppCallsTo("l2fib_add_del_by_index");
 
     ASSERT_EQ(2u, macs.size());
-    EXPECT_EQ(onTunnel(swifA), macs[0].name);
+    EXPECT_EQ(onTunnel(swifFirst), macs[0].name);
     EXPECT_TRUE(macs[0].flag);
-    EXPECT_EQ(onTunnel(swifA), macs[1].name);
+    EXPECT_EQ(onTunnel(swifFirst), macs[1].name);
     EXPECT_FALSE(macs[1].flag);
 
     int macDel = -1;
@@ -3925,7 +3937,7 @@ TEST_F(SwitchVppEvpnRemoteMac, FailedLateMapEntryRemovesTheTunnelsItCreated)
     auto adds = vppCallsTo("l2fib_add_del_by_index");
 
     ASSERT_EQ(1u, adds.size());
-    EXPECT_EQ(onTunnel(tunnelTo(VTEP_A)), adds[0].name);
+    EXPECT_EQ(onTunnel(tunnelTo(first)), adds[0].name);
     EXPECT_TRUE(adds[0].flag);
 }
 
