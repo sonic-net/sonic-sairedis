@@ -626,6 +626,10 @@ namespace saivs
                     _In_ uint32_t attr_count,
                     _In_ const sai_attribute_t *attr_list) const;
 
+            static std::vector<sai_attribute_t> withEquivalentProtectionControl(
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
             virtual sai_status_t setBridgePort(
                     _In_ sai_object_id_t bridgePortId,
                     _In_ const sai_attribute_t* attr);

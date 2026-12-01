@@ -142,9 +142,15 @@ sai_status_t SwitchStateBase::create(
 {
     SWSS_LOG_ENTER();
 
+    std::vector<sai_attribute_t> bridgePortAttrs;
+
     if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
     {
         CHECK_STATUS(validateBridgePortProtection(attr_count, attr_list));
+
+        bridgePortAttrs = withEquivalentProtectionControl(attr_count, attr_list);
+        attr_count = static_cast<uint32_t>(bridgePortAttrs.size());
+        attr_list = bridgePortAttrs.data();
     }
 
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
@@ -670,6 +676,72 @@ namespace
 
         attrHash[a->getAttrMetadata()->attridname] = a;
     }
+
+    /*
+     * SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER is the deprecated form of
+     * the administrative mode: true is PROTECTION and false is AUTO. Return the
+     * same request in the other form, so both read back what was last asked.
+     */
+    sai_attribute_t equivalentProtectionControl(
+            _In_ const sai_attribute_t& attr)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t other;
+
+        if (attr.id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
+        {
+            other.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+            other.value.booldata = attr.value.s32 == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+        }
+        else
+        {
+            other.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+            other.value.s32 = attr.value.booldata
+                ? SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION
+                : SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
+        }
+
+        return other;
+    }
+}
+
+std::vector<sai_attribute_t> SwitchStateBase::withEquivalentProtectionControl(
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<sai_attribute_t> attrs(attr_list, attr_list + attr_count);
+
+    auto type = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_TYPE, attr_count, attr_list);
+
+    if (type == nullptr || type->value.s32 != SAI_BRIDGE_PORT_TYPE_PORT)
+    {
+        return attrs;
+    }
+
+    // the administrative mode wins when both are given, as it does at attach
+    auto source = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, attr_count, attr_list);
+
+    if (source == nullptr)
+    {
+        source = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER, attr_count, attr_list);
+    }
+
+    if (source == nullptr)
+    {
+        return attrs;
+    }
+
+    auto other = equivalentProtectionControl(*source);
+
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                [&](const sai_attribute_t& a) { return a.id == other.id; }), attrs.end());
+
+    attrs.push_back(other);
+
+    return attrs;
 }
 
 sai_status_t SwitchStateBase::validateBridgePortProtection(
@@ -752,6 +824,18 @@ sai_status_t SwitchStateBase::setBridgePort(
     CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid, attr));
 
     auto& attrHash = bridgePorts.at(sid);
+
+    auto type = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_TYPE);
+
+    if (attr->id != SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID &&
+            type && type->value.s32 == SAI_BRIDGE_PORT_TYPE_PORT)
+    {
+        auto other = equivalentProtectionControl(*attr);
+
+        auto a = std::make_shared<SaiAttrWrap>(SAI_OBJECT_TYPE_BRIDGE_PORT, &other);
+
+        attrHash[a->getAttrMetadata()->attridname] = a;
+    }
 
     auto path = SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE;
 

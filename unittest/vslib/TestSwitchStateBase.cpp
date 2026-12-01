@@ -889,6 +889,55 @@ TEST_F(BridgePortProtectionTest, switchoverSetBeforeAttachSelectsProtection)
     EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
 }
 
+TEST_F(BridgePortProtectionTest, switchoverAndAdminModeAreOneControl)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+
+    auto expectControl = [&](sai_object_id_t bp, int32_t admin, bool switchover)
+    {
+        sai_attribute_t attrs[2];
+        attrs[0].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+        attrs[1].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+
+        ASSERT_EQ(m_ss->get(SAI_OBJECT_TYPE_BRIDGE_PORT, bp, 2, attrs), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(attrs[0].value.s32, admin);
+        EXPECT_EQ(attrs[1].value.booldata, switchover);
+    };
+
+    sai_attribute_t attr;
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+    attr.value.booldata = true;
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {attr}, bp), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, true);
+
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY, false);
+
+    ASSERT_EQ(setSwitchover(bp, false), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO, false);
+
+    // the latest request decides the path at attach, whichever form it took
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY), SAI_STATUS_SUCCESS);
+    ASSERT_EQ(setSwitchover(bp, true), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, true);
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    // given both at create, the administrative mode wins
+    std::vector<sai_attribute_t> attrs(2);
+    attrs[0].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    attrs[0].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
+    attrs[1] = attr;
+
+    sai_object_id_t both;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, attrs, both), SAI_STATUS_SUCCESS);
+    expectControl(both, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO, false);
+    ASSERT_EQ(setGroup(both, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(both), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+}
+
 TEST_F(BridgePortProtectionTest, notApplicableOnNonPortBridgePort)
 {
     auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
