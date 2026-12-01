@@ -3554,8 +3554,12 @@ int init_vpp_client()
         /* Enable ARP pass through in linux-cp */
         vpp_lcp_ethertype_enable(0x0806);
 
-        /* Scan the L2FIB for MAC learn/age/move events every 10ms (VPP default 100ms) */
-        vpp_l2fib_set_scan_delay(1);
+        /*
+         * Wait 50ms between L2FIB scans for MAC learn/age/move events (VPP
+         * default 100ms). Each scan walks every L2FIB bucket however few MACs
+         * there are, so a shorter wait keeps vpp_main busier.
+         */
+        vpp_l2fib_set_scan_delay(5);
 
         /*
          * Bring up the dedicated event connection before subscribing to any
