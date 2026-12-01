@@ -622,6 +622,22 @@ namespace saivs
                 _In_ sai_object_id_t tam_tel_type_id,
                 _In_ const sai_attribute_t *attr);
 
+            sai_status_t validateBridgePortProtection(
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list) const;
+
+            virtual sai_status_t setBridgePort(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ const sai_attribute_t* attr);
+
+            sai_status_t refresh_bridge_port_protection_state(
+                    _In_ sai_object_id_t bridgePortId);
+
+            static bool getBridgePortProtectionDefault(
+                    _In_ sai_object_type_t objectType,
+                    _In_ const SwitchState::AttrHash& attrHash,
+                    _Inout_ sai_attribute_t& attr);
+
             sai_status_t createMACsecPort(
                 _In_ sai_object_id_t macsec_sa_id,
                 _In_ sai_object_id_t switch_id,
