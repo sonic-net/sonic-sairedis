@@ -3942,6 +3942,67 @@ TEST_F(SwitchVppEvpnRemoteMac, FailedLateMapEntryRemovesTheTunnelsItCreated)
 }
 
 /*
+ * A late map entry that fails, and whose rollback cannot delete the MAC
+ * address it programmed: VPP keeps that entry on the deleted tunnel. The
+ * next attempt programs the MAC address on the new tunnel, which replaces it.
+ */
+TEST_F(SwitchVppEvpnRemoteMac, MacTheRollbackFailedToDeleteIsProgrammedOnTheRecreatedTunnel)
+{
+    sai_object_id_t bpA;
+    sai_object_id_t bpB;
+
+    auto tunnelA = addRemoteVtep(VTEP_A, &bpA);
+    addRemoteVtep(VTEP_B, &bpB);
+
+    auto mapper = m_sw->get_sai_object(SAI_OBJECT_TYPE_TUNNEL_MAP, sai_serialize_object_id(m_mapper));
+
+    ASSERT_NE(nullptr, mapper);
+
+    auto children = mapper->get_child_objs(SAI_OBJECT_TYPE_TUNNEL);
+
+    ASSERT_NE(nullptr, children);
+
+    // the map entry creates the tunnels in this order; the remote MAC goes on the first
+    const bool aFirst = children->begin()->first == sai_serialize_object_id(tunnelA);
+    const char *first = aFirst ? VTEP_A : VTEP_B;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addRemoteMac(aFirst ? bpA : bpB, first));
+
+    vppMock().calls.clear();
+    g_vxlanTunnelAddResults = {0, -1};
+    g_l2fibByIndexDelResult = -1;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createMapEntry());
+    EXPECT_TRUE(m_sw->m_tunnel_mgr.m_l2_tunnel_map.empty());
+
+    auto tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
+
+    ASSERT_EQ(2u, tunnels.size());
+
+    const uint32_t swifOld = tunnels[0].sub_id;
+
+    ASSERT_EQ(1u, m_sw->m_remote_fdb.count(remoteSid()));
+    EXPECT_EQ(swifOld, m_sw->m_remote_fdb.at(remoteSid()).sw_if_index);
+
+    vppMock().calls.clear();
+    g_vxlanTunnelDst.clear();
+    g_l2fibByIndexDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createMapEntry());
+
+    const uint32_t swifNew = tunnelTo(first);
+
+    ASSERT_NE(swifOld, swifNew);
+
+    auto adds = vppCallsTo("l2fib_add_del_by_index");
+
+    ASSERT_EQ(1u, adds.size());
+    EXPECT_EQ(onTunnel(swifNew), adds[0].name);
+    EXPECT_TRUE(adds[0].flag);
+    EXPECT_EQ(swifNew, m_sw->m_remote_fdb.at(remoteSid()).sw_if_index);
+}
+
+/*
  * L2 tunnels do not learn, so a flush of a tunnel bridge port has nothing to
  * take out of VPP. It must not flush the MAC addresses learned on local ports.
  */

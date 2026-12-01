@@ -666,11 +666,20 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         }
     }
 
+    // Filled by the rollback detach from the replacement tunnel, which runs
+    // before the rollback reattach below
+    auto replacement_detached = std::make_shared<SwitchVpp::DetachedNexthopRoutes>();
+
     SwitchVpp::DetachedNexthopRoutes detached_routes;
     m_switch_db->detachRoutesForNexthops(affected_nhs, detached_routes);
     txn.onRollback("routes over VXLAN tunnel sw_if " + std::to_string(old_sw_if_index),
-            [this, detached_routes]()
+            [this, detached_routes, replacement_detached]() mutable
             {
+                // The routes' counters carried this tunnel's packets forward
+                // when they moved; carry the replacement tunnel's instead
+                for (const auto& stats : replacement_detached->counter_stats) {
+                    detached_routes.counter_stats[stats.first] = stats.second;
+                }
                 m_switch_db->reattachRoutesForNexthops(detached_routes);
                 return 0;
             });
@@ -714,10 +723,9 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
 
     m_switch_db->reattachRoutesForNexthops(detached_routes);
     txn.onRollback("routes over VXLAN tunnel sw_if " + std::to_string(new_sw_if_index),
-            [this, affected_nhs]()
+            [this, affected_nhs, replacement_detached]()
             {
-                SwitchVpp::DetachedNexthopRoutes detached;
-                m_switch_db->detachRoutesForNexthops(affected_nhs, detached);
+                m_switch_db->detachRoutesForNexthops(affected_nhs, *replacement_detached);
                 return 0;
             });
     scope.commit();
@@ -1793,8 +1801,7 @@ TunnelManager::remove_l2_vxlan_tunnel(
     TunnelVPPData& tunnel_data = it->second.data;
     const uint32_t vni = tunnel_data.vni;
 
-    // VPP keeps a provisioned L2FIB entry after its interface is gone, and
-    // takes a delete only while the interface exists
+    // VPP keeps a provisioned L2FIB entry after its interface is gone
     if (!m_switch_db->remote_fdb_drop_tunnel(tunnel_data.sw_if_index)) {
         SWSS_LOG_ERROR("Failed to drop remote FDB entries on L2 VXLAN tunnel "
                        "VNI=%u sw_if=%u", vni, tunnel_data.sw_if_index);

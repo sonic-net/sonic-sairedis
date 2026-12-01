@@ -5145,6 +5145,11 @@ void SwitchVpp::remote_fdb_resync(
 
     std::vector<std::string> sids;
 
+    /*
+     * A cached MAC address is synced too: its tunnel may be gone, the cache
+     * entry left by a delete that failed. VPP keeps that provisioned entry,
+     * and the add on the new tunnel replaces it.
+     */
     for (auto& kv: m_objectHash.at(SAI_OBJECT_TYPE_FDB_ENTRY))
     {
         sai_fdb_entry_t fdb_entry;
@@ -5152,8 +5157,7 @@ void SwitchVpp::remote_fdb_resync(
 
         uint16_t entry_vlan_id;
 
-        if (vlan_id_of_bv(fdb_entry.bv_id, entry_vlan_id) && entry_vlan_id == vlan_id &&
-                m_remote_fdb.find(kv.first) == m_remote_fdb.end())
+        if (vlan_id_of_bv(fdb_entry.bv_id, entry_vlan_id) && entry_vlan_id == vlan_id)
         {
             sids.push_back(kv.first);
         }
