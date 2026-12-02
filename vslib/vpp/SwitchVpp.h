@@ -1224,10 +1224,13 @@ namespace saivs
             unsigned long ipToInteger(
                     _In_ const std::string &ipAddress);
 
+            // With replace, an add swaps all the route's VPP paths for the new
+            // ones in one step (is_multipath=0), even for a next hop group.
             sai_status_t IpRouteAddRemove(
                     _In_ const SaiObject* route_obj,
                     _In_ bool is_add,
-                    _Out_ uint32_t *stats_index = nullptr);
+                    _Out_ uint32_t *stats_index = nullptr,
+                    _In_ bool replace = false);
 
             sai_status_t IpRoutePathAddRemove(
                     _In_ const SaiObject* route_obj,
