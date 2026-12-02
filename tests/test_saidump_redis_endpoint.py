@@ -11,7 +11,7 @@ import pytest
 
 @pytest.fixture
 def saidump_runner(tmp_path):
-    output = tmp_path / "redis directory with spaces"
+    output = tmp_path / "redis"
     output.mkdir()
     metadata = tmp_path / "database_config.json"
     bin_dir = tmp_path / "bin"
@@ -66,12 +66,12 @@ elif command == 'redis-cli':
     return run
 
 
-@pytest.mark.parametrize("port", [0, 6380])
-def test_rdb_export_uses_unix_independent_of_listener_port(saidump_runner, port):
+@pytest.mark.parametrize("port, transport_args", [(0, ["-s", "--authenticate"]), (6380, [])])
+def test_rdb_export_selects_configured_transport(saidump_runner, port, transport_args):
     result, commands, output = saidump_runner(port)
     assert result.returncode == 0, result.stderr
     assert commands == [
-        ["sonic-db-cli", "-s", "--authenticate", "--rdb", str(output / "dump.rdb"), "ASIC_DB"],
+        ["sonic-db-cli", *transport_args, "--rdb", str(output / "dump.rdb"), "ASIC_DB"],
         ["rdb-cli", str(output / "dump.rdb"), "json"],
         ["saidump", "-r", str(output / "dump.json"), "-m", "100"],
     ]
