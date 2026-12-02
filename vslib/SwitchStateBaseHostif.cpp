@@ -140,7 +140,7 @@ void SwitchStateBase::send_port_oper_status_notification(
 {
     SWSS_LOG_ENTER();
 
-    sai_port_oper_status_notification_t data;
+    sai_port_oper_status_notification_t data = {};
 
     data.port_id = portId;
     data.port_state = status;
