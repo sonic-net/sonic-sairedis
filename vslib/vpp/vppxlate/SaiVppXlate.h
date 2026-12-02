@@ -552,6 +552,14 @@ typedef enum {
 				      uint16_t gre_protocol, uint8_t ttl, bool enable);
     /* Fixed outer TTL / hop limit of a tunnel's encap (SAI pipe TTL model), 0 = none */
     extern int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl);
+    /* Subnet decap (SAI MP2MP tunnel termination): IP-in-IP packets in vrf_id
+     * whose outer dst/src fall in the given prefixes are decapsulated on the
+     * decap-only tunnel sw_if_index with its VPP tunnel decap flags. */
+    extern bool vpp_sonic_ext_subnet_decap_supported(void);
+    extern int vpp_sonic_ext_subnet_decap_add_del(bool is_add, uint32_t vrf_id,
+                                                  vpp_ip_addr_t *dst, uint8_t dst_len,
+                                                  vpp_ip_addr_t *src, uint8_t src_len,
+                                                  uint32_t sw_if_index, uint8_t flags);
 
     /* CoPP policer: create/replace, delete, and read counters for a VPP
      * native policer backing a SAI_OBJECT_TYPE_POLICER. */

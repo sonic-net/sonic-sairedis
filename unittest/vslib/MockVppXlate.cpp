@@ -2,10 +2,13 @@
 
 #include <arpa/inet.h>
 
+#include <cerrno>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 
@@ -518,6 +521,15 @@ extern "C" int __wrap_vpp_iface_loopback_set_action(const char *name, int action
 extern "C" int __wrap_vpp_ipip_tunnel_add(vpp_ipip_tunnel_t *tunnel, uint32_t *sw_if_index)
 {
     SWSS_LOG_ENTER();
+    const vpp_ip_addr_t &src = tunnel->src_address;
+    const vpp_ip_addr_t &dst = tunnel->dst_address;
+    if (src.sa_family == dst.sa_family &&
+        (src.sa_family == AF_INET6
+            ? memcmp(&src.addr.ip6.sin6_addr, &dst.addr.ip6.sin6_addr, sizeof(struct in6_addr)) == 0
+            : src.addr.ip4.sin_addr.s_addr == dst.addr.ip4.sin_addr.s_addr))
+    {
+        return -82; // VNET_API_ERROR_SAME_SRC_DST
+    }
     uint32_t instance = 0;
     while (vppMock().swifNames.count(1000 + instance))
     {
@@ -543,6 +555,59 @@ extern "C" int __wrap_vpp_ipip_tunnel_del(uint32_t sw_if_index)
     vppMock().encapTtls.erase(vppMock().swifNames[sw_if_index]);
     vppMock().ipipFlags.erase(vppMock().swifNames[sw_if_index]);
     vppMock().swifNames.erase(sw_if_index);
+    return 0;
+}
+
+namespace
+{
+std::string prefixStr(const vpp_ip_addr_t *addr, uint8_t len)
+{
+    SWSS_LOG_ENTER();
+    char buf[INET6_ADDRSTRLEN] = "";
+    if (addr->sa_family == AF_INET)
+    {
+        inet_ntop(AF_INET, &addr->addr.ip4.sin_addr, buf, sizeof(buf));
+    }
+    else if (addr->sa_family == AF_INET6)
+    {
+        inet_ntop(AF_INET6, &addr->addr.ip6.sin6_addr, buf, sizeof(buf));
+    }
+    return std::string(buf) + "/" + std::to_string(len);
+}
+}
+
+extern "C" bool __wrap_vpp_sonic_ext_subnet_decap_supported()
+{
+    SWSS_LOG_ENTER();
+    return vppMock().subnetDecapSupported;
+}
+
+/*
+ * Subnet decap entries, kept by table, destination and source prefix. As in the sonic_ext plugin, an
+ * add of an existing entry replaces it and a delete of a missing one fails.
+ */
+extern "C" int __wrap_vpp_sonic_ext_subnet_decap_add_del(bool is_add, uint32_t vrf_id,
+        vpp_ip_addr_t *dst, uint8_t dst_len, vpp_ip_addr_t *src, uint8_t src_len,
+        uint32_t sw_if_index, uint8_t flags)
+{
+    SWSS_LOG_ENTER();
+    if (!vppMock().subnetDecapSupported)
+    {
+        return -ENOTSUP;
+    }
+    VppSubnetDecapCall call{is_add, vrf_id, prefixStr(dst, dst_len), prefixStr(src, src_len),
+                            sw_if_index, flags};
+    vppMock().subnetDecapCalls.push_back(call);
+    const std::string key = std::to_string(vrf_id) + " " + call.dst + " " + call.src;
+    if (!is_add)
+    {
+        return vppMock().subnetDecaps.erase(key) ? 0 : -1;
+    }
+    if (vppMock().subnetDecapFailures.count(key))
+    {
+        return -1;
+    }
+    vppMock().subnetDecaps[key] = {sw_if_index, flags};
     return 0;
 }
 

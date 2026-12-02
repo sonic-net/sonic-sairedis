@@ -59,6 +59,7 @@ namespace
                 SwitchVppTest::SetUp();
 
                 ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+                vppMock().enabledFeatures.insert("subnet-decap");
 
                 std::vector<sai_attribute_t> attrs(2);
                 attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
@@ -171,6 +172,65 @@ namespace
                 }
 
                 return create(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, term, attrs);
+            }
+
+            /*
+             * An MP2MP term, as orchagent creates for subnet decap: the
+             * packets to the destination prefix from the source prefix. An
+             * empty mask is left out.
+             */
+            sai_status_t createSubnetTerm(
+                    sai_object_id_t& term,
+                    sai_object_id_t tunnel,
+                    const char *dst,
+                    const char *dstMask,
+                    const char *src,
+                    const char *srcMask)
+            {
+                SWSS_LOG_ENTER();
+
+                std::vector<sai_attribute_t> attrs(6);
+                attrs[0].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_VR_ID;
+                attrs[0].value.oid = m_defaultVr;
+                attrs[1].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TYPE;
+                attrs[1].value.s32 = SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_MP2MP;
+                attrs[2].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP;
+                sai_deserialize_ip_address(dst, attrs[2].value.ipaddr);
+                attrs[3].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP;
+                sai_deserialize_ip_address(src, attrs[3].value.ipaddr);
+                attrs[4].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TUNNEL_TYPE;
+                attrs[4].value.s32 = SAI_TUNNEL_TYPE_IPINIP;
+                attrs[5].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_ACTION_TUNNEL_ID;
+                attrs[5].value.oid = tunnel;
+
+                if (*dstMask)
+                {
+                    sai_attribute_t mask{};
+                    mask.id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP_MASK;
+                    sai_deserialize_ip_address(dstMask, mask.value.ipaddr);
+                    attrs.push_back(mask);
+                }
+                if (*srcMask)
+                {
+                    sai_attribute_t mask{};
+                    mask.id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP_MASK;
+                    sai_deserialize_ip_address(srcMask, mask.value.ipaddr);
+                    attrs.push_back(mask);
+                }
+
+                return create(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, term, attrs);
+            }
+
+            /* The subnet decap entry VPP has, as sw_if_index and flags; sw_if_index ~0 if none */
+            std::pair<uint32_t, uint8_t> vppSubnetDecap(
+                    const std::string& dst,
+                    const std::string& src)
+            {
+                SWSS_LOG_ENTER();
+
+                auto it = vppMock().subnetDecaps.find("0 " + dst + " " + src);
+
+                return it == vppMock().subnetDecaps.end() ? std::make_pair(~0u, uint8_t(0)) : it->second;
             }
 
             sai_status_t setLoopbackAction(
@@ -902,4 +962,231 @@ TEST_F(SwitchVppIpIpTest, encapTtlModeCannotChange)
 
         _exit(0);
     }, ::testing::ExitedWithCode(0), "");
+}
+
+/*
+ * MP2MP terms: subnet decap of the packets to a VLAN subnet, or a VIP within
+ * it, from the subnet decap source prefix. Each is a sonic_ext subnet decap
+ * entry on a decap-only MP2P VPP tunnel the terms of an address family share.
+ */
+namespace
+{
+    // TUNNEL_API_ENCAP_DECAP_FLAG_DECAP_COPY_ECN
+    const uint8_t DECAP_COPY_ECN = 0x10;
+
+    sai_attribute_t decapEcnCopyFromOuter()
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr{};
+        attr.id = SAI_TUNNEL_ATTR_DECAP_ECN_MODE;
+        attr.value.s32 = SAI_TUNNEL_DECAP_ECN_MODE_COPY_FROM_OUTER;
+
+        return attr;
+    }
+}
+
+TEST_F(SwitchVppIpIpTest, mp2mpTermsShareDecapTunnel)
+{
+    sai_object_id_t tunnel;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel, {decapEcnCopyFromOuter()}));
+
+    /* The VLAN subnet, then a VIP within it */
+    sai_object_id_t vlanTerm;
+    sai_object_id_t vipTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(vlanTerm, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(vipTerm, tunnel,
+                "192.168.1.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(1u, adds.size());
+    EXPECT_EQ(static_cast<uint32_t>(IpIpTunnelVPPData::TUNNEL_API_MODE_MP2P), adds[0].sub_id);
+    uint32_t decapTunnel = adds[0].id;
+
+    /* Only the ECN copy of the tunnel's flags means anything to a decap */
+    EXPECT_EQ(std::make_pair(decapTunnel, DECAP_COPY_ECN), vppSubnetDecap("192.168.0.0/21", "20.20.20.0/24"));
+    EXPECT_EQ(std::make_pair(decapTunnel, DECAP_COPY_ECN), vppSubnetDecap("192.168.1.0/24", "20.20.20.0/24"));
+    EXPECT_EQ(2u, vppMock().subnetDecaps.size());
+
+    /* The decap tunnel stays while a term uses it */
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, vipTerm));
+    EXPECT_EQ(~0u, vppSubnetDecap("192.168.1.0/24", "20.20.20.0/24").first);
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+    EXPECT_TRUE(vppCallsTo("vpp_ipip_tunnel_del").empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, vlanTerm));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+    auto dels = vppCallsTo("vpp_ipip_tunnel_del");
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(decapTunnel, dels[0].id);
+
+    /* The entry goes before the tunnel it is received on */
+    ASSERT_FALSE(vppMock().subnetDecapCalls.empty());
+    EXPECT_FALSE(vppMock().subnetDecapCalls.back().isAdd);
+}
+
+TEST_F(SwitchVppIpIpTest, mp2mpTermsOfEachFamilyHaveTheirDecapTunnel)
+{
+    sai_object_id_t tunnel;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+
+    sai_object_id_t v4Term;
+    sai_object_id_t v6Term;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(v4Term, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(v6Term, tunnel,
+                "fc02:1000::", "ffff:ffff:ffff:ffff::", "fc01::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ff00"));
+
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(2u, adds.size());
+    EXPECT_NE(adds[0].id, adds[1].id);
+
+    /* Without ECN copy_from_outer, the tunnel's decap flags are none */
+    EXPECT_EQ(std::make_pair(adds[0].id, uint8_t(0)), vppSubnetDecap("192.168.0.0/21", "20.20.20.0/24"));
+    EXPECT_EQ(std::make_pair(adds[1].id, uint8_t(0)), vppSubnetDecap("fc02:1000::/64", "fc01::/120"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, v6Term));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, v4Term));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+    EXPECT_EQ(2u, vppCallsTo("vpp_ipip_tunnel_del").size());
+}
+
+TEST_F(SwitchVppIpIpTest, mp2mpTermDoesNotShareVppTunnelOfP2mpTerm)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t subnetTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(subnetTerm, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(2u, adds.size());
+    EXPECT_EQ(adds[1].id, vppSubnetDecap("192.168.0.0/21", "20.20.20.0/24").first);
+
+    /* Removing the subnet decap leaves the P2MP term's tunnel */
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, subnetTerm));
+    auto dels = vppCallsTo("vpp_ipip_tunnel_del");
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(adds[1].id, dels[0].id);
+}
+
+TEST_F(SwitchVppIpIpTest, mp2mpTermNeedsPrefixesOfOneFamily)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t term;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+
+    EXPECT_EQ(SAI_STATUS_MANDATORY_ATTRIBUTE_MISSING, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "", "20.20.20.0", "255.255.255.0"));
+    EXPECT_EQ(SAI_STATUS_MANDATORY_ATTRIBUTE_MISSING, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", ""));
+    /* A mask that is not contiguous */
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.0.255.0", "20.20.20.0", "255.255.255.0"));
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, createSubnetTerm(term, tunnel,
+                "fc02:1000::", "ffff:ff00:ffff::", "fc01::", "ffff::"));
+    /* A mask of the other family, and a source of the other family */
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "ffff::", "20.20.20.0", "255.255.255.0"));
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.255.248.0", "fc01::", "ffff::"));
+
+    EXPECT_TRUE(vppCallsTo("vpp_ipip_tunnel_add").empty());
+    EXPECT_TRUE(vppMock().subnetDecapCalls.empty());
+}
+
+TEST_F(SwitchVppIpIpTest, failedMp2mpTermLeavesNoDecapTunnel)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t term;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+
+    vppMock().subnetDecapFailures.insert("0 192.168.0.0/21 20.20.20.0/24");
+    EXPECT_EQ(SAI_STATUS_FAILURE, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(1u, adds.size());
+    auto dels = vppCallsTo("vpp_ipip_tunnel_del");
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(adds[0].id, dels[0].id);
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+
+    /* The term can be created afresh */
+    vppMock().subnetDecapFailures.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+    EXPECT_EQ(2u, vppCallsTo("vpp_ipip_tunnel_add").size());
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+}
+
+TEST_F(SwitchVppIpIpTest, failedMp2mpTermKeepsDecapTunnelOfOtherTerms)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t vlanTerm;
+    sai_object_id_t vipTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(vlanTerm, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+
+    vppMock().subnetDecapFailures.insert("0 192.168.1.0/24 20.20.20.0/24");
+    EXPECT_EQ(SAI_STATUS_FAILURE, createSubnetTerm(vipTerm, tunnel,
+                "192.168.1.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+    EXPECT_TRUE(vppCallsTo("vpp_ipip_tunnel_del").empty());
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+
+    /* The reference the failed term took is released */
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, vlanTerm));
+    EXPECT_EQ(1u, vppCallsTo("vpp_ipip_tunnel_del").size());
+}
+
+TEST_F(SwitchVppIpIpTest, mp2mpTermNeedsSubnetDecapApi)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t term;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+
+    vppMock().subnetDecapSupported = false;
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+    EXPECT_TRUE(vppCallsTo("vpp_ipip_tunnel_add").empty());
+}
+
+/* The feature state is kept process-wide, so the case runs as a death test */
+TEST_F(SwitchVppIpIpTest, mp2mpTermNeedsSubnetDecapFeature)
+{
+    ASSERT_EXIT({
+        vppMock().enabledFeatures.erase("subnet-decap");
+
+        sai_object_id_t tunnel;
+        sai_object_id_t term;
+        EXIT_UNLESS(createTunnel(tunnel) == SAI_STATUS_SUCCESS);
+        EXIT_UNLESS(createSubnetTerm(term, tunnel,
+                    "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0") == SAI_STATUS_NOT_SUPPORTED);
+        EXIT_UNLESS(vppCallsTo("vpp_ipip_tunnel_add").empty());
+        EXIT_UNLESS(vppMock().subnetDecapCalls.empty());
+
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(SwitchVppIpIpTest, failedMp2mpTermRemoveKeepsEntry)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t term;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(term, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+    uint32_t decapTunnel = vppSubnetDecap("192.168.0.0/21", "20.20.20.0/24").first;
+
+    /* VPP keeps the decap tunnel, so the entry is put back on it */
+    vppMock().ipipDelResult = -1;
+    EXPECT_NE(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, term));
+    EXPECT_EQ(decapTunnel, vppSubnetDecap("192.168.0.0/21", "20.20.20.0/24").first);
+
+    vppMock().ipipDelResult = 0;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, term));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
 }
