@@ -3,6 +3,7 @@
 #include <climits>
 #include <cstring>
 #include <functional>
+#include <utility>
 
 #include <fcntl.h>
 #include <limits.h>
@@ -21,6 +22,8 @@
 #include "vppxlate/SaiVppXlate.h"
 
 using namespace saivs;
+
+static constexpr uint16_t VXLAN_DEFAULT_PORT = 4789;
 
 #define CHECK_STATUS_W_MSG(status, msg, ...) {                                  \
     sai_status_t _status = (status);                            \
@@ -174,7 +177,7 @@ TunnelManager::TunnelManager(SwitchVpp* switch_db): m_switch_db(switch_db)
     SWSS_LOG_ENTER();
 
     m_router_mac = {0, 0, 0, 0, 0, 1};
-    m_vxlan_port = 4789;
+    m_vxlan_port = VXLAN_DEFAULT_PORT;
 
     m_netdev_master = TunnelManager::read_netdev_master;
     m_disable_ipv6 = TunnelManager::disable_netdev_ipv6;
@@ -206,12 +209,30 @@ TunnelManager::set_router_mac(const sai_attribute_t* attr)
     }
 }
 
-void
+sai_status_t
 TunnelManager::set_vxlan_port(const sai_attribute_t* attr)
 {
     SWSS_LOG_ENTER();
 
-    m_vxlan_port = attr->value.u16;
+    // The VPP API interprets zero as the standard UDP port.
+    const uint16_t port = attr->value.u16 ? attr->value.u16 : VXLAN_DEFAULT_PORT;
+    for (auto& entry : m_vxlan_decap_term_map) {
+        for (auto& term : entry.second) {
+            if (update_vxlan_decap_term_port(term, port) != SAI_STATUS_SUCCESS) {
+                for (auto& previous : m_vxlan_decap_term_map) {
+                    for (auto& previous_term : previous.second) {
+                        if (update_vxlan_decap_term_port(previous_term, m_vxlan_port) != SAI_STATUS_SUCCESS) {
+                            SWSS_LOG_ERROR("Failed to restore VXLAN decap port %u for VNI %u",
+                                           m_vxlan_port, previous_term.active.vni);
+                        }
+                    }
+                }
+                return SAI_STATUS_FAILURE;
+            }
+        }
+    }
+    m_vxlan_port = port;
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t
@@ -348,7 +369,7 @@ TunnelManager::tunnel_encap_nexthop_action(
                            tunnel_nh_obj->get_id().c_str());
             return SAI_STATUS_FAILURE;
         }
-        sai_status_t status = remove_vxlan_encap_entries(it->second);
+        sai_status_t status = remove_vxlan_encap_entries(object_id, it->second);
         if (status == SAI_STATUS_SUCCESS) {
             m_tunnel_encap_nexthop_map.erase(it);
         }
@@ -396,6 +417,13 @@ TunnelManager::tunnel_encap_nexthop_action(
     attr.id = SAI_TUNNEL_ATTR_PEER_MODE;
     if (tunnel_obj->get_attr(attr) == SAI_STATUS_SUCCESS) {
         tunnel_is_p2mp = (attr.value.s32 == SAI_TUNNEL_PEER_MODE_P2MP);
+    }
+
+    if (action == Action::CREATE && tunnel_is_p2mp && override_vni == 0) {
+        // The route identifies the VRF. get_tunnel_if() resolves its mapper
+        // on first use and caches each VRF profile independently.
+        m_tunnel_encap_nexthop_map.emplace(object_id, std::vector<VxlanEncapEntry>{});
+        return SAI_STATUS_SUCCESS;
     }
 
     std::map<uint32_t, std::shared_ptr<IpVrfInfo>> vni_to_vrf_map;
@@ -467,38 +495,28 @@ TunnelManager::tunnel_encap_nexthop_action(
                 }
                 SWSS_LOG_ERROR("VXLAN VNI %u already belongs to another VRF on next hop %s",
                                pair.first, tunnel_nh_obj->get_id().c_str());
-                remove_vxlan_encap_entries(created);
+                remove_vxlan_encap_entries(object_id, created);
                 return SAI_STATUS_FAILURE;
             }
         }
-        VxlanEncapEntry entry{};
-        entry.req.dst_port = m_vxlan_port;
-        entry.req.src_port = m_vxlan_port;
-        entry.req.instance = ~0u;
-        entry.req.decap_next_index = ~0u;
-        entry.req.vni = pair.first;
-        entry.req.decap_any = tunnel_is_p2mp && pair.second != nullptr;
-        sai_ip_address_t_to_vpp_ip_addr_t(src_ip, entry.req.src_address);
-        sai_ip_address_t_to_vpp_ip_addr_t(dst_ip, entry.req.dst_address);
-        entry.tunnel_data.ip_vrf = pair.second;
-        entry.tunnel_data.vni = pair.first;
-        entry.dst_mac = dst_mac;
-        entry.any_vrf = override_vni != 0;
+        vpp_vxlan_tunnel_t req{};
+        req.dst_port = m_vxlan_port;
+        req.src_port = m_vxlan_port;
+        req.instance = ~0u;
+        req.decap_next_index = ~0u;
+        req.vni = pair.first;
+        req.decap_any = tunnel_is_p2mp && pair.second != nullptr;
+        sai_ip_address_t_to_vpp_ip_addr_t(src_ip, req.src_address);
+        sai_ip_address_t_to_vpp_ip_addr_t(dst_ip, req.dst_address);
 
-        if (create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                                   entry.dst_mac.data()) != SAI_STATUS_SUCCESS) {
-            remove_vxlan_encap_entries(created);
-            return SAI_STATUS_FAILURE;
+        VxlanEncapEntry entry{};
+        sai_status_t acq_status = acquire_shared_vxlan_encap(
+            object_id, src_ip, dst_ip, req, pair.second, dst_mac, entry);
+        if (acq_status != SAI_STATUS_SUCCESS) {
+            remove_vxlan_encap_entries(object_id, created);
+            return acq_status;
         }
-        if (pair.second) {
-            if (create_vpp_vxlan_decap(entry.tunnel_data) != SAI_STATUS_SUCCESS) {
-                remove_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                                       entry.dst_mac.data());
-                remove_vxlan_encap_entries(created);
-                return SAI_STATUS_FAILURE;
-            }
-            entry.has_decap = true;
-        }
+        entry.any_vrf = override_vni != 0;
         created.push_back(entry);
     }
 
@@ -637,6 +655,7 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         return SAI_STATUS_FAILURE;
     }
 
+    auto shared_it = m_shared_encap_tunnels.find(entry.key);
     entry.req.decap_any = decap_any;
     if (create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
                                entry.dst_mac.data()) != SAI_STATUS_SUCCESS) {
@@ -649,11 +668,19 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
                 shared->req.decap_any = old_decap_any;
                 shared->tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
             }
+            if (shared_it != m_shared_encap_tunnels.end()) {
+                shared_it->second.req.decap_any = old_decap_any;
+                shared_it->second.tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
+            }
             m_switch_db->reattachRoutesForNexthops(detached_routes);
         } else {
             for (auto* shared : shared_entries) {
                 shared->req.decap_any = old_decap_any;
                 shared->tunnel_data.sw_if_index = UINT32_MAX;
+            }
+            if (shared_it != m_shared_encap_tunnels.end()) {
+                shared_it->second.req.decap_any = old_decap_any;
+                shared_it->second.tunnel_data.sw_if_index = UINT32_MAX;
             }
             SWSS_LOG_ERROR("Failed to restore VXLAN tunnel for VNI %u with decap_any=%d",
                            entry.req.vni, old_decap_any);
@@ -664,6 +691,10 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     for (auto* shared : shared_entries) {
         shared->req.decap_any = decap_any;
         shared->tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
+    }
+    if (shared_it != m_shared_encap_tunnels.end()) {
+        shared_it->second.req.decap_any = decap_any;
+        shared_it->second.tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
     }
     m_switch_db->reattachRoutesForNexthops(detached_routes);
     return SAI_STATUS_SUCCESS;
@@ -717,6 +748,15 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
                 }
             }
 
+            auto shared_it = m_shared_encap_tunnels.find(entry.key);
+            if (shared_it != m_shared_encap_tunnels.end() &&
+                !shared_it->second.decap_owners.empty()) {
+                entry.tunnel_data = shared_it->second.tunnel_data;
+                entry.has_decap = true;
+                shared_it->second.decap_owners.insert(nh_pair.first);
+                continue;
+            }
+
             // VPP reads decap_any only when creating the VXLAN tunnel, so a
             // P2MP tunnel created before its VNI was mapped must be recreated
             // with decap_any enabled while any routes referencing it are rebound.
@@ -731,8 +771,12 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
             }
 
             entry.tunnel_data.ip_vrf = ip_vrf;
-            if (create_vpp_vxlan_decap(entry.tunnel_data) == SAI_STATUS_SUCCESS) {
+            if (create_vpp_vxlan_decap(entry.tunnel_data, entry.req.decap_any) == SAI_STATUS_SUCCESS) {
                 entry.has_decap = true;
+                if (shared_it != m_shared_encap_tunnels.end()) {
+                    shared_it->second.tunnel_data = entry.tunnel_data;
+                    shared_it->second.decap_owners.insert(nh_pair.first);
+                }
             } else {
                 entry.tunnel_data.ip_vrf.reset();
                 if (flipped_decap_any &&
@@ -747,7 +791,7 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
     }
 }
 
-void
+sai_status_t
 TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
     _In_ const std::string& serializedObjectId)
 {
@@ -756,13 +800,13 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
     auto entry_obj = m_switch_db->get_sai_object(
         SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, serializedObjectId);
     if (!entry_obj) {
-        return;
+        return SAI_STATUS_SUCCESS;
     }
 
     sai_attribute_t attr;
     attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
     if (entry_obj->get_attr(attr) != SAI_STATUS_SUCCESS) {
-        return;
+        return SAI_STATUS_SUCCESS;
     }
 
     uint32_t vni = 0;
@@ -777,13 +821,13 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
             vni = attr.value.u32;
         }
     } else {
-        return;
+        return SAI_STATUS_SUCCESS;
     }
 
     attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
     if (vni == 0 || entry_obj->get_attr(attr) != SAI_STATUS_SUCCESS ||
         attr.value.oid == SAI_NULL_OBJECT_ID) {
-        return;
+        return SAI_STATUS_SUCCESS;
     }
     sai_object_id_t tunnel_map_oid = attr.value.oid;
 
@@ -815,24 +859,25 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
             if (find_l3_vxlan_vrf_for_vni(tunnel_obj.get(), vni, map_entry_oid) != nullptr) {
                 continue;
             }
-            remove_vpp_vxlan_decap(entry.tunnel_data);
+            auto shared_it = m_shared_encap_tunnels.find(entry.key);
+            const bool shared_still_has_decap = shared_it != m_shared_encap_tunnels.end() &&
+                shared_it->second.decap_owners.size() > shared_it->second.decap_owners.count(nh_pair.first);
+            if (!shared_still_has_decap) {
+                if (remove_vpp_vxlan_decap(entry.tunnel_data) != SAI_STATUS_SUCCESS) {
+                    return SAI_STATUS_FAILURE;
+                }
+                if (shared_it != m_shared_encap_tunnels.end()) {
+                    shared_it->second.tunnel_data.bd_id = 0;
+                    shared_it->second.tunnel_data.ip_vrf.reset();
+                }
+            }
+            if (shared_it != m_shared_encap_tunnels.end()) {
+                shared_it->second.decap_owners.erase(nh_pair.first);
+            }
             entry.has_decap = false;
             entry.tunnel_data.ip_vrf.reset();
             entry.tunnel_data.bd_id = 0;
 
-            bool shared_still_has_decap = false;
-            for (const auto& other_nh : m_tunnel_encap_nexthop_map) {
-                for (const auto& other : other_nh.second) {
-                    if (other.tunnel_data.sw_if_index == entry.tunnel_data.sw_if_index &&
-                        other.has_decap) {
-                        shared_still_has_decap = true;
-                        break;
-                    }
-                }
-                if (shared_still_has_decap) {
-                    break;
-                }
-            }
             if (entry.req.decap_any && !shared_still_has_decap) {
                 if (recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
                     SWSS_LOG_ERROR("Failed to clear decap_any for VNI %u on next hop %s",
@@ -841,24 +886,235 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
             }
         }
     }
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t
+TunnelManager::set_vpp_vxlan_encap_neighbor(
+    _In_ vpp_vxlan_tunnel_t& req,
+    _In_ uint32_t sw_if_index,
+    _In_ const std::array<uint8_t, 6>& dst_mac,
+    _In_ bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    std::array<uint8_t, 6> mac_copy = dst_mac;
+    int status;
+    if (req.dst_address.sa_family == AF_INET6) {
+        status = ip6_nbr_add_del(NULL, sw_if_index, &req.dst_address.addr.ip6,
+                                 false, true /*no_fib_entry*/, mac_copy.data(), is_add ? 1 : 0);
+    } else {
+        status = ip4_nbr_add_del(NULL, sw_if_index, &req.dst_address.addr.ip4,
+                                 false, true /*no_fib_entry*/, mac_copy.data(), is_add ? 1 : 0);
+    }
+    if (status != 0) {
+        SWSS_LOG_ERROR("Failed to %s inner destination MAC on VXLAN tunnel sw_if %u",
+                       is_add ? "set" : "remove", sw_if_index);
+        return SAI_STATUS_FAILURE;
+    }
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t
+TunnelManager::acquire_shared_vxlan_encap(
+    _In_ sai_object_id_t nexthop_oid,
+    _In_ const sai_ip_address_t& src_ip,
+    _In_ const sai_ip_address_t& dst_ip,
+    _In_ vpp_vxlan_tunnel_t& req,
+    _In_ const std::shared_ptr<IpVrfInfo>& vrf,
+    _In_ const std::array<uint8_t, 6>& dst_mac,
+    _Out_ VxlanEncapEntry& out_entry)
+{
+    SWSS_LOG_ENTER();
+
+    L2TunnelKey key = l2_tunnel_key(src_ip, dst_ip, req.vni);
+    auto shared_it = m_shared_encap_tunnels.find(key);
+
+    if (shared_it == m_shared_encap_tunnels.end()) {
+        TunnelVPPData tunnel_data;
+        tunnel_data.ip_vrf = vrf;
+        tunnel_data.vni = req.vni;
+        tunnel_data.src_ip = src_ip;
+
+        if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data()) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
+        }
+        if (vrf) {
+            if (create_vpp_vxlan_decap(tunnel_data, req.decap_any) != SAI_STATUS_SUCCESS) {
+                remove_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data());
+                return SAI_STATUS_FAILURE;
+            }
+        }
+
+        SharedVxlanEncapTunnel shared{};
+        shared.req = req;
+        shared.tunnel_data = tunnel_data;
+        shared.encap_owners.emplace_back(nexthop_oid, dst_mac);
+        if (vrf) {
+            shared.decap_owners.insert(nexthop_oid);
+        }
+        m_shared_encap_tunnels.emplace(key, std::move(shared));
+
+        out_entry.key = key;
+        out_entry.req = req;
+        out_entry.tunnel_data = tunnel_data;
+        out_entry.dst_mac = dst_mac;
+        out_entry.has_decap = (vrf != nullptr);
+        return SAI_STATUS_SUCCESS;
+    }
+
+    SharedVxlanEncapTunnel& shared = shared_it->second;
+    if (req.decap_any && !shared.req.decap_any) {
+        SWSS_LOG_ERROR("Existing VXLAN encap tunnel VNI %u lacks source-independent decap", req.vni);
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+    if (vrf && !shared.decap_owners.empty() &&
+        shared.tunnel_data.ip_vrf && shared.tunnel_data.ip_vrf->m_obj_id != vrf->m_obj_id) {
+        SWSS_LOG_ERROR("VXLAN encap tunnel VNI %u already bound to another VRF", req.vni);
+        return SAI_STATUS_FAILURE;
+    }
+
+    bool created_decap = false;
+    TunnelVPPData decap_data = shared.tunnel_data;
+    if (vrf && shared.decap_owners.empty()) {
+        decap_data.ip_vrf = vrf;
+        if (create_vpp_vxlan_decap(decap_data, shared.req.decap_any) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
+        }
+        created_decap = true;
+    }
+
+    if (shared.encap_owners.empty() || shared.encap_owners.back().second != dst_mac) {
+        if (set_vpp_vxlan_encap_neighbor(shared.req, shared.tunnel_data.sw_if_index,
+                                         dst_mac, true) != SAI_STATUS_SUCCESS) {
+            if (created_decap) {
+                remove_vpp_vxlan_decap(decap_data);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    if (created_decap) {
+        shared.tunnel_data = decap_data;
+    }
+    if (vrf) {
+        shared.decap_owners.insert(nexthop_oid);
+    }
+
+    auto owner_it = std::find_if(shared.encap_owners.begin(), shared.encap_owners.end(),
+        [&](const std::pair<sai_object_id_t, std::array<uint8_t, 6>>& p) {
+            return p.first == nexthop_oid;
+        });
+    if (owner_it != shared.encap_owners.end()) {
+        shared.encap_owners.erase(owner_it);
+    }
+    shared.encap_owners.emplace_back(nexthop_oid, dst_mac);
+
+    out_entry.key = key;
+    out_entry.req = shared.req;
+    out_entry.tunnel_data = shared.tunnel_data;
+    out_entry.tunnel_data.ip_vrf = vrf;
+    out_entry.dst_mac = dst_mac;
+    out_entry.has_decap = (vrf != nullptr);
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t
+TunnelManager::release_shared_vxlan_encap(
+    _In_ sai_object_id_t nexthop_oid,
+    _In_ VxlanEncapEntry& entry)
+{
+    SWSS_LOG_ENTER();
+
+    auto shared_it = m_shared_encap_tunnels.find(entry.key);
+    if (shared_it == m_shared_encap_tunnels.end()) {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    SharedVxlanEncapTunnel& shared = shared_it->second;
+    auto owner_it = std::find_if(shared.encap_owners.begin(), shared.encap_owners.end(),
+        [&](const std::pair<sai_object_id_t, std::array<uint8_t, 6>>& p) {
+            return p.first == nexthop_oid;
+        });
+    const bool owns_decap = entry.has_decap && shared.decap_owners.count(nexthop_oid) != 0;
+    const bool last_decap = owns_decap && shared.decap_owners.size() == 1;
+    const bool last_encap = owner_it != shared.encap_owners.end() && shared.encap_owners.size() == 1;
+
+    if (last_encap) {
+        // VPP deletes the decap bridge domain only once the tunnel has left it,
+        // so the decap goes first, and comes back if the tunnel delete fails,
+        // leaving the next hop as it was for the retry
+        if (last_decap && remove_vpp_vxlan_decap(shared.tunnel_data) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
+        }
+        const auto active_mac = shared.encap_owners.back().second;
+        if (remove_vpp_vxlan_encap(shared.req, shared.tunnel_data, false,
+                                   active_mac.data()) != SAI_STATUS_SUCCESS) {
+            if (last_decap && create_vpp_vxlan_decap(shared.tunnel_data, shared.req.decap_any) != SAI_STATUS_SUCCESS) {
+                SWSS_LOG_ERROR("Failed to restore decap of VXLAN tunnel sw_if %u VNI %u",
+                               shared.tunnel_data.sw_if_index, shared.req.vni);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+        m_shared_encap_tunnels.erase(shared_it);
+        return SAI_STATUS_SUCCESS;
+    }
+
+    bool updated_mac = false;
+    std::array<uint8_t, 6> prev_mac{};
+    if (owner_it != shared.encap_owners.end() &&
+        shared.encap_owners.back().first == nexthop_oid) {
+        prev_mac = shared.encap_owners.back().second;
+        const auto& next_mac = shared.encap_owners[shared.encap_owners.size() - 2].second;
+        if (next_mac != prev_mac) {
+            if (set_vpp_vxlan_encap_neighbor(shared.req, shared.tunnel_data.sw_if_index,
+                                             next_mac, true) != SAI_STATUS_SUCCESS) {
+                return SAI_STATUS_FAILURE;
+            }
+            updated_mac = true;
+        }
+    }
+
+    if (last_decap && remove_vpp_vxlan_decap(shared.tunnel_data) != SAI_STATUS_SUCCESS) {
+        if (updated_mac &&
+            set_vpp_vxlan_encap_neighbor(shared.req, shared.tunnel_data.sw_if_index,
+                                         prev_mac, true) != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to revert inner destination MAC on VXLAN tunnel sw_if %u",
+                           shared.tunnel_data.sw_if_index);
+        }
+        return SAI_STATUS_FAILURE;
+    }
+
+    if (last_decap) {
+        shared.tunnel_data.bd_id = 0;
+        shared.tunnel_data.ip_vrf = nullptr;
+    }
+    if (owns_decap) {
+        shared.decap_owners.erase(nexthop_oid);
+    }
+    if (owner_it != shared.encap_owners.end()) {
+        shared.encap_owners.erase(owner_it);
+    }
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t
 TunnelManager::remove_vxlan_encap_entries(
+    _In_ sai_object_id_t nexthop_oid,
     _Inout_ std::vector<VxlanEncapEntry>& entries)
 {
     SWSS_LOG_ENTER();
 
     sai_status_t result = SAI_STATUS_SUCCESS;
+    std::vector<VxlanEncapEntry> remaining;
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-        if (it->has_decap && remove_vpp_vxlan_decap(it->tunnel_data) != SAI_STATUS_SUCCESS) {
+        if (release_shared_vxlan_encap(nexthop_oid, *it) != SAI_STATUS_SUCCESS) {
             result = SAI_STATUS_FAILURE;
-        }
-        if (remove_vpp_vxlan_encap(it->req, it->tunnel_data, false,
-                                   it->dst_mac.data()) != SAI_STATUS_SUCCESS) {
-            result = SAI_STATUS_FAILURE;
+            remaining.push_back(*it);
         }
     }
+    std::reverse(remaining.begin(), remaining.end());
+    entries.swap(remaining);
     return result;
 }
 sai_status_t
@@ -899,7 +1155,7 @@ TunnelManager::create_vpp_vxlan_encap(
     SWSS_LOG_ENTER();
 
     int                         vpp_status;
-    u_int32_t                   sw_if_index;
+    u_int32_t                   sw_if_index = ~0u;
     char                        src_ip_str[INET6_ADDRSTRLEN];
     char                        dst_ip_str[INET6_ADDRSTRLEN];
     auto                        dst_mac = get_router_mac();
@@ -1007,147 +1263,17 @@ TunnelManager::remove_vpp_vxlan_encap(
     }
     return SAI_STATUS_SUCCESS;
 }
-sai_status_t
-TunnelManager::create_vpp_vxlan_decap(
-                    _Out_ TunnelVPPData& tunnel_data)
+namespace
 {
-    SWSS_LOG_ENTER();
-
-    int                         vpp_status;
-    char                        hw_bvi_ifname[32];
-    auto                        router_mac = get_router_mac();
-    auto                        bvi_mac = router_mac.data();
-    vpp_ip_route_t              bvi_ip_prefix;
-    uint32_t                    tunnel_if_index = tunnel_data.sw_if_index;
-
-    //allocate bridge domain ID
-    int bd_id = m_switch_db->dynamic_bd_id_pool.alloc();
-    if (bd_id == -1) {
-        SWSS_LOG_ERROR("Failed to allocate bridge domain ID");
-        return SAI_STATUS_FAILURE;
+std::string vxlan_ip_key(const sai_ip_address_t& ip)
+{
+    if (ip.addr_family == SAI_IP_ADDR_FAMILY_IPV6) {
+        return std::string(1, '6') +
+            std::string(reinterpret_cast<const char *>(ip.addr.ip6), sizeof(ip.addr.ip6));
     }
-    tunnel_data.bd_id = bd_id;
-    snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
-    //create bvi interface using instance same as bd_id
-    vpp_status = create_bvi_interface(bvi_mac, bd_id);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to create bvi interface");
-        m_switch_db->dynamic_bd_id_pool.free(bd_id);
-        return SAI_STATUS_FAILURE;
-    }
-    bool bridge_created = false;
-    auto rollback = [&]() -> sai_status_t {
-        remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-        delete_bvi_interface(hw_bvi_ifname);
-        if (bridge_created) {
-            vpp_bridge_domain_add_del(tunnel_data.bd_id, false);
-        }
-        m_switch_db->dynamic_bd_id_pool.free(bd_id);
-        refresh_interfaces_list();
-        return SAI_STATUS_FAILURE;
-    };
-    // Get new list of physical interfaces from VS
-    refresh_interfaces_list();
-
-    //bring up bvi interface
-    vpp_status = interface_set_state(hw_bvi_ifname, true);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to bring up bvi interface");
-        return rollback();
-    }
-
-    // Before the BVI joins its bridge domain, see create_decap_host_path.
-    // Without a host path the switch's own addresses in the VRF are unreachable
-    // over the tunnel, but transit still works, so a failure is not fatal; a
-    // failed attempt leaves nothing half-built behind.
-    if (create_decap_host_path(tunnel_data, hw_bvi_ifname) != SAI_STATUS_SUCCESS) {
-        SWSS_LOG_WARN("%s has no host path: the switch's own addresses in the VRF of VNI %u are unreachable over the tunnel",
-            hw_bvi_ifname, tunnel_data.vni);
-    }
-
-    //Create bridge and set BVI to the BD
-    vpp_status = set_sw_interface_l2_bridge(hw_bvi_ifname, bd_id, true, VPP_API_PORT_TYPE_BVI);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to add bvi interface to bd");
-        return rollback();
-    }
-    bridge_created = true;
-
-    //bind bvi to vrf
-    vpp_status = set_decap_bvi_table(hw_bvi_ifname, tunnel_data.ip_vrf->m_vrf_id);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to bind VXLAN bvi interface to vrf");
-        return rollback();
-    }
-
-    //set bvi IPv4
-    uint16_t offset = (uint16_t)((uint16_t)(bd_id - SwitchVpp::dynamic_bd_id_base) + 2);
-
-    bvi_ip_prefix.prefix_len = 32;
-    bvi_ip_prefix.prefix_addr.sa_family = AF_INET;
-    struct sockaddr_in *sin =  &bvi_ip_prefix.prefix_addr.addr.ip4;
-    sin->sin_addr.s_addr = htonl(offset);
-    vpp_status = interface_ip_address_add_del(hw_bvi_ifname, &bvi_ip_prefix, true);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to config IP on bvi interface");
-        return rollback();
-    }
-
-    //set bvi IPv6 (the same tunnel can carry ipv4 or ipv6)
-    bvi_ip_prefix.prefix_len = 128;
-    bvi_ip_prefix.prefix_addr.sa_family = AF_INET6;
-    struct sockaddr_in6 *sin6 =  &bvi_ip_prefix.prefix_addr.addr.ip6;
-    memset(&sin6->sin6_addr, 0, sizeof(struct in6_addr));
-    sin6->sin6_addr.s6_addr[14] = (uint8_t)(offset >> 8) & 0xFF;
-    sin6->sin6_addr.s6_addr[15] = (uint8_t)(offset & 0xFF);
-    vpp_status = interface_ip_address_add_del(hw_bvi_ifname, &bvi_ip_prefix, true);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to config IP on bvi interface");
-        return rollback();
-    }
-
-    //set vxlan tunnel to bridge domain
-    vpp_status = set_sw_interface_l2_bridge_by_index(tunnel_if_index, bd_id, true, VPP_API_PORT_TYPE_NORMAL);
-    if (vpp_status != 0) {
-        SWSS_LOG_ERROR("Failed to add tunnel interface to bd");
-        return rollback();
-    }
-    SWSS_LOG_INFO("successfully created decap for vxlan tunnel %d with BD %d",
-                        tunnel_if_index, bd_id);
-    return SAI_STATUS_SUCCESS;
+    return std::string(1, '4') +
+        std::string(reinterpret_cast<const char *>(&ip.addr.ip4), sizeof(ip.addr.ip4));
 }
-
-sai_status_t
-TunnelManager::remove_vpp_vxlan_decap(
-                    _In_ TunnelVPPData& tunnel_data)
-{
-    SWSS_LOG_ENTER();
-
-    char                        hw_bvi_ifname[32];
-
-    snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
-
-    remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-
-    delete_bvi_interface(hw_bvi_ifname);
-
-    // Detach the vxlan tunnel interface from the BD before deleting the BD. The
-    // tunnel itself is deleted later by remove_vpp_vxlan_encap; if it is still a
-    // member here, vpp_bridge_domain_add_del(is_add=0) fails with -120 (BD in use).
-    if (set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, tunnel_data.bd_id,
-                                            false, VPP_API_PORT_TYPE_NORMAL) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap remove: failed to detach tunnel sw_if %u from BD %u; "
-                       "subsequent BD delete may fail with -120 (BD in use)",
-                       tunnel_data.sw_if_index, tunnel_data.bd_id);
-    }
-
-    m_switch_db->dynamic_bd_id_pool.free(tunnel_data.bd_id);
-    refresh_interfaces_list();
-    //bd is create automatically when the fist interface is add to it but requires manual deletion
-    vpp_bridge_domain_add_del(tunnel_data.bd_id, false);
-    SWSS_LOG_INFO("successfully deleted decap of vxlan tunnel %d with BD %d",
-                        tunnel_data.sw_if_index, tunnel_data.bd_id);
-    return SAI_STATUS_SUCCESS;
 }
 
 TunnelManager::L2TunnelKey
@@ -1158,16 +1284,178 @@ TunnelManager::l2_tunnel_key(
 {
     SWSS_LOG_ENTER();
 
-    auto ip_key = [](const sai_ip_address_t& ip) {
-        if (ip.addr_family == SAI_IP_ADDR_FAMILY_IPV6) {
-            return std::string(1, '6') +
-                std::string(reinterpret_cast<const char *>(ip.addr.ip6), sizeof(ip.addr.ip6));
-        }
-        return std::string(1, '4') +
-            std::string(reinterpret_cast<const char *>(&ip.addr.ip4), sizeof(ip.addr.ip4));
-    };
+    return L2TunnelKey{vxlan_ip_key(src_ip), vxlan_ip_key(dst_ip), vni};
+}
 
-    return L2TunnelKey{ip_key(src_ip), ip_key(dst_ip), vni};
+TunnelManager::VxlanDecapKey
+TunnelManager::vxlan_decap_key(const TunnelVPPData& tunnel_data, bool shared)
+{
+    return std::make_tuple(vxlan_ip_key(tunnel_data.src_ip), tunnel_data.vni,
+                          tunnel_data.ip_vrf->m_obj_id, shared ? UINT32_MAX : tunnel_data.sw_if_index);
+}
+
+sai_status_t
+TunnelManager::create_vxlan_decap_bridge(VxlanDecapBridge& bridge, bool shared)
+{
+    SWSS_LOG_ENTER();
+
+    const int bd_id = m_switch_db->dynamic_bd_id_pool.alloc();
+    if (bd_id == -1) {
+        SWSS_LOG_ERROR("Failed to allocate bridge domain ID for VNI %u", bridge.vni);
+        return SAI_STATUS_FAILURE;
+    }
+    bridge.bd_id = static_cast<uint32_t>(bd_id);
+    char bvi_name[32];
+    snprintf(bvi_name, sizeof(bvi_name), "bvi%u", bridge.bd_id);
+    auto router_mac = get_router_mac();
+    if (create_bvi_interface(router_mac.data(), bridge.bd_id) != 0) {
+        SWSS_LOG_ERROR("Failed to create BVI %s", bvi_name);
+        return SAI_STATUS_FAILURE;
+    }
+    bridge.has_bvi = true;
+
+    if (interface_set_state(bvi_name, true) != 0) {
+        SWSS_LOG_ERROR("Failed to bring up BVI %s", bvi_name);
+        return SAI_STATUS_FAILURE;
+    }
+
+    // Pair before bridging so sonic_ext leaves punts on the BVI's host tap.
+    if (create_decap_host_path(bridge, bvi_name) != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_WARN("%s has no host path into the kernel VRF for VNI %u", bvi_name, bridge.vni);
+    }
+    if (set_sw_interface_l2_bridge(bvi_name, bridge.bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
+        SWSS_LOG_ERROR("Failed to add BVI %s to bridge domain %u", bvi_name, bridge.bd_id);
+        return SAI_STATUS_FAILURE;
+    }
+    bridge.has_bridge_domain = true;
+    // A routed VXLAN bridge must neither learn remote MACs nor bridge
+    // between tunnels. The tunnel ports also share a split horizon group.
+    if ((shared && set_bridge_domain_flags(bridge.bd_id, VPP_BD_FLAG_LEARN, false) != 0) ||
+        set_decap_bvi_table(bvi_name, bridge.ip_vrf->m_vrf_id) != 0) {
+        SWSS_LOG_ERROR("Failed to configure BVI %s for VNI %u", bvi_name, bridge.vni);
+        return SAI_STATUS_FAILURE;
+    }
+
+    // Synthetic per-BD addresses enable both address families on the BVI.
+    const auto offset = static_cast<uint16_t>(bridge.bd_id - SwitchVpp::dynamic_bd_id_base + 2);
+    vpp_ip_route_t prefix{};
+    prefix.prefix_len = 32;
+    prefix.prefix_addr.sa_family = AF_INET;
+    prefix.prefix_addr.addr.ip4.sin_addr.s_addr = htonl(offset);
+    if (interface_ip_address_add_del(bvi_name, &prefix, true) != 0) {
+        SWSS_LOG_ERROR("Failed to configure IPv4 on BVI %s", bvi_name);
+        return SAI_STATUS_FAILURE;
+    }
+    prefix.prefix_len = 128;
+    prefix.prefix_addr.sa_family = AF_INET6;
+    memset(&prefix.prefix_addr.addr.ip6, 0, sizeof(prefix.prefix_addr.addr.ip6));
+    prefix.prefix_addr.addr.ip6.sin6_addr.s6_addr[14] = static_cast<uint8_t>(offset >> 8);
+    prefix.prefix_addr.addr.ip6.sin6_addr.s6_addr[15] = static_cast<uint8_t>(offset & 0xff);
+    if (interface_ip_address_add_del(bvi_name, &prefix, true) != 0) {
+        SWSS_LOG_ERROR("Failed to configure IPv6 on BVI %s", bvi_name);
+        return SAI_STATUS_FAILURE;
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+bool
+TunnelManager::remove_vxlan_decap_bridge(VxlanDecapBridge& bridge)
+{
+    SWSS_LOG_ENTER();
+
+    if (bridge.has_bvi) {
+        char bvi_name[32];
+        snprintf(bvi_name, sizeof(bvi_name), "bvi%u", bridge.bd_id);
+        remove_decap_host_path(bridge, bvi_name);
+        if (delete_bvi_interface(bvi_name) != 0) {
+            SWSS_LOG_ERROR("Failed to delete BVI %s", bvi_name);
+            return false;
+        }
+        bridge.has_bvi = false;
+    }
+    if (bridge.has_bridge_domain && vpp_bridge_domain_add_del(bridge.bd_id, false) != 0) {
+        SWSS_LOG_ERROR("Failed to delete bridge domain %u", bridge.bd_id);
+        return false;
+    }
+    if (bridge.bd_id) {
+        m_switch_db->dynamic_bd_id_pool.free(bridge.bd_id);
+    }
+    return true;
+}
+
+sai_status_t
+TunnelManager::create_vpp_vxlan_decap(TunnelVPPData& tunnel_data, bool shared)
+{
+    SWSS_LOG_ENTER();
+
+    const auto key = vxlan_decap_key(tunnel_data, shared);
+    auto it = m_vxlan_decap_bridges.find(key);
+    if (it != m_vxlan_decap_bridges.end() && it->second.tunnel_count == 0) {
+        // A previous teardown failed. Retire it before reusing this key.
+        if (!remove_vxlan_decap_bridge(it->second)) {
+            return SAI_STATUS_FAILURE;
+        }
+        m_vxlan_decap_bridges.erase(it);
+        it = m_vxlan_decap_bridges.end();
+    }
+
+    if (it == m_vxlan_decap_bridges.end()) {
+        it = m_vxlan_decap_bridges.emplace(key, VxlanDecapBridge{}).first;
+        auto& bridge = it->second;
+        bridge.vni = tunnel_data.vni;
+        bridge.ip_vrf = tunnel_data.ip_vrf;
+        if (create_vxlan_decap_bridge(bridge, shared) != SAI_STATUS_SUCCESS) {
+            if (remove_vxlan_decap_bridge(bridge)) {
+                m_vxlan_decap_bridges.erase(it);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    auto& bridge = it->second;
+    if (set_sw_interface_l2_bridge_shg_by_index(tunnel_data.sw_if_index, bridge.bd_id, true,
+                                               VPP_API_PORT_TYPE_NORMAL, shared ? L2_TUNNEL_SHG : 0) != 0) {
+        SWSS_LOG_ERROR("Failed to attach VXLAN interface %u to bridge domain %u",
+                       tunnel_data.sw_if_index, bridge.bd_id);
+        if (bridge.tunnel_count == 0 && remove_vxlan_decap_bridge(bridge)) {
+            m_vxlan_decap_bridges.erase(it);
+        }
+        return SAI_STATUS_FAILURE;
+    }
+    ++bridge.tunnel_count;
+    tunnel_data.bd_id = bridge.bd_id;
+    tunnel_data.shared_decap = shared;
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t
+TunnelManager::remove_vpp_vxlan_decap(TunnelVPPData& tunnel_data)
+{
+    SWSS_LOG_ENTER();
+
+    if (tunnel_data.bd_id == 0) {
+        return SAI_STATUS_SUCCESS;
+    }
+    auto it = m_vxlan_decap_bridges.find(vxlan_decap_key(tunnel_data, tunnel_data.shared_decap));
+    if (it == m_vxlan_decap_bridges.end()) {
+        SWSS_LOG_ERROR("Missing VXLAN decap bridge domain %u", tunnel_data.bd_id);
+        return SAI_STATUS_FAILURE;
+    }
+    auto& bridge = it->second;
+    if (set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bridge.bd_id, false,
+                                           VPP_API_PORT_TYPE_NORMAL) != 0) {
+        SWSS_LOG_ERROR("Failed to detach VXLAN interface %u from bridge domain %u",
+                       tunnel_data.sw_if_index, bridge.bd_id);
+        return SAI_STATUS_FAILURE;
+    }
+
+    tunnel_data.bd_id = 0;
+    --bridge.tunnel_count;
+    if (bridge.tunnel_count == 0 && remove_vxlan_decap_bridge(bridge)) {
+        m_vxlan_decap_bridges.erase(it);
+    }
+    return SAI_STATUS_SUCCESS;
 }
 
 std::string
@@ -1324,7 +1612,7 @@ TunnelManager::get_kernel_vrf(
 
 sai_status_t
 TunnelManager::create_decap_host_path(
-    _Inout_ TunnelVPPData& tunnel_data,
+    _Inout_ VxlanDecapBridge& bridge,
     _In_ const char* hw_bvi_ifname)
 {
     SWSS_LOG_ENTER();
@@ -1337,7 +1625,7 @@ TunnelManager::create_decap_host_path(
     //
     // Unlike a VLAN SVI (bvi<vlan>), where aggr-tap-redirect steers punts to
     // the ingress VLAN member tap whose Vlan<id> netdev is enslaved to the VRF,
-    // this BVI's only bridge member is vxlan_tunnel and orig_rx_sw_if_index is
+    // this BVI's bridge members are VXLAN tunnels and orig_rx_sw_if_index is
     // the underlay port in the default VRF. Pairing before the BVI joins its
     // bridge domain keeps sonic_ext from enabling aggr-tap-redirect so punts
     // land on tap_bvi<bd_id>, and tc redirect steers them into the kernel VRF
@@ -1347,14 +1635,14 @@ TunnelManager::create_decap_host_path(
     // Disable IPv6 on tap_bvi<bd_id> so the kernel never assigns fe80:: or
     // emits ND/RS/MLD frames onto this internal punt tap, which sonic_ext
     // host-xc would send straight to bvi<bd_id> and out the VXLAN tunnel.
-    if (!tunnel_data.ip_vrf || tunnel_data.ip_vrf->m_vrf_id == 0) {
+    if (!bridge.ip_vrf || bridge.ip_vrf->m_vrf_id == 0) {
         return SAI_STATUS_SUCCESS;
     }
 
-    std::string vrf = get_kernel_vrf(tunnel_data.ip_vrf->m_obj_id);
+    std::string vrf = get_kernel_vrf(bridge.ip_vrf->m_obj_id);
     if (vrf.empty()) {
         SWSS_LOG_NOTICE("No kernel VRF found for the VR of VNI %u, %s gets no host path",
-            tunnel_data.vni, hw_bvi_ifname);
+            bridge.vni, hw_bvi_ifname);
         return SAI_STATUS_SUCCESS;
     }
 
@@ -1364,7 +1652,7 @@ TunnelManager::create_decap_host_path(
         SWSS_LOG_ERROR("Failed to pair %s with host tap %s", hw_bvi_ifname, tap.c_str());
         return SAI_STATUS_FAILURE;
     }
-    tunnel_data.decap_host_if = tap;
+    bridge.host_if = tap;
 
     if (m_disable_ipv6(tap) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_WARN("Failed to disable IPv6 on host tap %s", tap.c_str());
@@ -1374,7 +1662,7 @@ TunnelManager::create_decap_host_path(
         SWSS_LOG_ERROR("Failed to redirect host tap %s into VRF %s", tap.c_str(), vrf.c_str());
         // Without the redirect the pair punts into the tap outside the VRF,
         // which is worse than no host path at all. Take it back down.
-        remove_decap_host_path(tunnel_data, hw_bvi_ifname);
+        remove_decap_host_path(bridge, hw_bvi_ifname);
         return SAI_STATUS_FAILURE;
     }
 
@@ -1385,75 +1673,57 @@ TunnelManager::create_decap_host_path(
 
 void
 TunnelManager::remove_decap_host_path(
-    _Inout_ TunnelVPPData& tunnel_data,
+    _Inout_ VxlanDecapBridge& bridge,
     _In_ const char* hw_bvi_ifname)
 {
     SWSS_LOG_ENTER();
 
-    if (tunnel_data.decap_host_if.empty()) {
+    if (bridge.host_if.empty()) {
         return;
     }
 
     if (m_del_tc_redirect) {
-        m_del_tc_redirect(tunnel_data.decap_host_if);
+        m_del_tc_redirect(bridge.host_if);
     }
-    configure_lcp_interface(hw_bvi_ifname, tunnel_data.decap_host_if.c_str(), false);
-    tunnel_data.decap_host_if.clear();
+    configure_lcp_interface(hw_bvi_ifname, bridge.host_if.c_str(), false);
+    bridge.host_if.clear();
 }
 
 void
-TunnelManager::install_pending_decap_host_paths(
-    _In_ sai_object_id_t vr_oid)
+TunnelManager::install_pending_decap_host_paths(sai_object_id_t vr_oid)
 {
     SWSS_LOG_ENTER();
 
     if (vr_oid == SAI_NULL_OBJECT_ID) {
         return;
     }
-
-    std::vector<TunnelVPPData*> pending;
-    for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
-        for (auto& entry : nh_pair.second) {
-            if (entry.has_decap && entry.tunnel_data.decap_host_if.empty() &&
-                entry.tunnel_data.ip_vrf && entry.tunnel_data.ip_vrf->m_vrf_id != 0 &&
-                entry.tunnel_data.ip_vrf->m_obj_id == vr_oid) {
-                pending.push_back(&entry.tunnel_data);
-            }
-        }
-    }
-    for (auto& term_pair : m_vxlan_decap_term_map) {
-        for (auto& td : term_pair.second) {
-            if (td.decap_host_if.empty() &&
-                td.ip_vrf && td.ip_vrf->m_vrf_id != 0 &&
-                td.ip_vrf->m_obj_id == vr_oid) {
-                pending.push_back(&td);
-            }
-        }
-    }
-
-    if (pending.empty() || get_kernel_vrf(vr_oid).empty()) {
-        return;
-    }
-
-    for (auto* td : pending) {
-        char hw_bvi_ifname[32];
-        snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", td->bd_id);
-
-        // Detach the BVI from its bridge domain while creating the linux-cp
-        // pair so sonic_ext sees a plain interface rather than a BVI and does
-        // not enable aggr-tap-redirect onto the underlay port tap.
-        if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, false, VPP_API_PORT_TYPE_BVI) != 0) {
-            SWSS_LOG_WARN("Failed to detach %s from bridge domain %u before pairing host tap",
-                hw_bvi_ifname, td->bd_id);
+    std::string kernel_vrf;
+    for (auto& pair : m_vxlan_decap_bridges) {
+        auto& bridge = pair.second;
+        if (!bridge.tunnel_count || !bridge.host_if.empty() || bridge.ip_vrf->m_obj_id != vr_oid ||
+            bridge.ip_vrf->m_vrf_id == 0) {
             continue;
         }
-        if (create_decap_host_path(*td, hw_bvi_ifname) != SAI_STATUS_SUCCESS) {
-            SWSS_LOG_WARN("%s has no host path: the switch's own addresses in the VRF of VNI %u are unreachable over the tunnel",
-                hw_bvi_ifname, td->vni);
+        if (kernel_vrf.empty()) {
+            kernel_vrf = get_kernel_vrf(vr_oid);
+            if (kernel_vrf.empty()) {
+                return;
+            }
         }
-        if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
-            SWSS_LOG_ERROR("Failed to re-attach %s to bridge domain %u after pairing host tap",
-                hw_bvi_ifname, td->bd_id);
+        char bvi_name[32];
+        snprintf(bvi_name, sizeof(bvi_name), "bvi%u", bridge.bd_id);
+
+        // Pair without the BVI feature enabled to avoid installing an
+        // aggregate redirect to the underlay port tap.
+        if (set_sw_interface_l2_bridge(bvi_name, bridge.bd_id, false, VPP_API_PORT_TYPE_BVI) != 0) {
+            SWSS_LOG_WARN("Failed to detach %s before pairing host tap", bvi_name);
+            continue;
+        }
+        if (create_decap_host_path(bridge, bvi_name) != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_WARN("%s has no host path into the kernel VRF for VNI %u", bvi_name, bridge.vni);
+        }
+        if (set_sw_interface_l2_bridge(bvi_name, bridge.bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
+            SWSS_LOG_ERROR("Failed to re-attach %s after pairing host tap", bvi_name);
         }
     }
 }
@@ -2107,7 +2377,7 @@ TunnelManager::install_l3_vxlan_decap_terms(
     // in the loop below; a newly-appearing VTEP is installed and appended to
     // the entry's vector.
     auto existing_it = m_vxlan_decap_term_map.find(term_oid);
-    const std::vector<TunnelVPPData>* existing =
+    const std::vector<VxlanDecapTerm>* existing =
         (existing_it != m_vxlan_decap_term_map.end()) ? &existing_it->second : nullptr;
 
     // The map entry VR -> VPP VRF that routes the decapped inner packet.
@@ -2135,15 +2405,15 @@ TunnelManager::install_l3_vxlan_decap_terms(
         return SAI_STATUS_SUCCESS;
     }
 
-    std::vector<TunnelVPPData> created;
+    std::vector<VxlanDecapTerm> created;
 
     // A VTEP already has a decap term if it is recorded under this entry from a
     // prior hook (existing) or was installed earlier in this same loop pass.
-    auto vtep_already_termed = [](const std::vector<TunnelVPPData>* vec,
+    auto vtep_already_termed = [](const std::vector<VxlanDecapTerm>* vec,
                                   const sai_ip_address_t& vtep) -> bool {
         if (!vec) return false;
         for (const auto& t : *vec) {
-            if (sai_ip_address_equal(t.src_ip, vtep)) return true;
+            if (sai_ip_address_equal(t.active.src_ip, vtep)) return true;
         }
         return false;
     };
@@ -2172,14 +2442,14 @@ TunnelManager::install_l3_vxlan_decap_terms(
             continue;
         }
 
-        TunnelVPPData td;
-        if (create_vxlan_decap_term(vtep_ip, vni, ip_vrf, td)
+        VxlanDecapTerm term;
+        if (create_vxlan_decap_term(vtep_ip, vni, ip_vrf, term.active)
                 != SAI_STATUS_SUCCESS) {
             SWSS_LOG_ERROR("VXLAN decap map entry %s: decap create failed VNI %u",
                            map_entry_serialized_oid.c_str(), vni);
             continue;
         }
-        created.push_back(td);
+        created.push_back(std::move(term));
     }
 
     if (!created.empty()) {
@@ -2334,8 +2604,10 @@ TunnelManager::handle_l3_vxlan_tunnel_removal(
             // hold terms for several VTEP sources.
             auto& vec = term_it->second;
             for (auto it = vec.begin(); it != vec.end();) {
-                if (sai_ip_address_equal(it->src_ip, deleted_vtep)) {
-                    remove_vxlan_decap_term(*it);
+                if (sai_ip_address_equal(it->active.src_ip, deleted_vtep)) {
+                    if (remove_vxlan_decap_term(*it) != SAI_STATUS_SUCCESS) {
+                        return SAI_STATUS_FAILURE;
+                    }
                     it = vec.erase(it);
                 } else {
                     ++it;
@@ -2576,7 +2848,9 @@ TunnelManager::handle_l2_vxlan_tunnel_map_entry_removal(
 {
     SWSS_LOG_ENTER();
 
-    remove_nexthop_vxlan_decap_for_map_entry(serializedObjectId);
+    if (remove_nexthop_vxlan_decap_for_map_entry(serializedObjectId) != SAI_STATUS_SUCCESS) {
+        return SAI_STATUS_FAILURE;
+    }
 
     // L3 VNET decap teardown, keyed by map-entry OID so it works
     // even if the SAI object is already gone from the DB.
@@ -2585,8 +2859,12 @@ TunnelManager::handle_l2_vxlan_tunnel_map_entry_removal(
         sai_deserialize_object_id(serializedObjectId, term_oid);
         auto term_it = m_vxlan_decap_term_map.find(term_oid);
         if (term_it != m_vxlan_decap_term_map.end()) {
-            for (auto& td : term_it->second) {
-                remove_vxlan_decap_term(td);
+            auto& terms = term_it->second;
+            while (!terms.empty()) {
+                if (remove_vxlan_decap_term(terms.back()) != SAI_STATUS_SUCCESS) {
+                    return SAI_STATUS_FAILURE;
+                }
+                terms.pop_back();
             }
             m_vxlan_decap_term_map.erase(term_it);
             return SAI_STATUS_SUCCESS;
@@ -2761,15 +3039,10 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  * Fill the decap-only VXLAN tunnel's destination address.
  *
  * VPP derives a tunnel's address-family from its SOURCE and then REJECTS any
- * tunnel whose src/dst families differ (vxlan_add_del_tunnel_clean_input:
- * "ip46_address_is_ip4(src) != ip46_address_is_ip4(dst)"). For IPv4 the
- * decap-only sentinel dst is the unspecified 0.0.0.0. For IPv6 the unspecified
- * :: is misclassified as IPv4 by ip46_address_is_ip4() (its top 12 bytes are
- * zero), which would fail the family-match check and reject the tunnel. So for
- * IPv6 use a non-zero, non-multicast placeholder derived from src: it is
- * guaranteed IPv6-classified and different from src. The dst is never used for
- * forwarding - decap matches the source-independent (src, vni) wildcard that
- * patch 0017 registers on tunnel add.
+ * tunnel whose src/dst families differ. Use a nonzero destination so the
+ * exact key used to delete this tunnel is distinct from the wildcard key
+ * that a receive-capable next hop can also register. The destination is
+ * only a placeholder. VPP uses the wildcard for source-independent decap.
  */
 static void
 vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _Out_ vpp_ip_addr_t& dst)
@@ -2792,8 +3065,81 @@ vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _Out_ vpp_ip_addr_t& dst
         dst.addr.ip6.sin6_addr.s6_addr[0]  = 0x20;   /* non-zero, non-multicast */
     } else {
         dst.sa_family = AF_INET;
-        dst.addr.ip4.sin_addr.s_addr = 0;   /* 0.0.0.0 sentinel */
+        dst.addr.ip4.sin_addr.s_addr = src.addr.ip4.sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+            ? htonl(INADDR_LOOPBACK + 1u) : htonl(INADDR_LOOPBACK);
     }
+}
+
+vpp_vxlan_tunnel_t
+TunnelManager::vxlan_decap_term_request(const TunnelVPPData& data)
+{
+    vpp_vxlan_tunnel_t req{};
+    req.dst_port = data.vxlan_port;
+    req.src_port = data.vxlan_port;
+    req.instance = ~0u;
+    req.vni = data.vni;
+    req.decap_next_index = ~0u;
+    req.decap_any = true;
+    auto src = data.src_ip;
+    sai_ip_address_t_to_vpp_ip_addr_t(src, req.src_address);
+    vxlan_decap_term_set_dst(req.src_address, req.dst_address);
+    return req;
+}
+
+sai_status_t
+TunnelManager::program_vxlan_decap_term_tunnel(TunnelVPPData& data)
+{
+    if (data.sw_if_index == 0) {
+        auto req = vxlan_decap_term_request(data);
+        CHECK_STATUS(create_vpp_vxlan_encap(req, data, /*skip_neighbor=*/true));
+    }
+    return data.bd_id ? SAI_STATUS_SUCCESS : create_vpp_vxlan_decap(data, true);
+}
+
+sai_status_t
+TunnelManager::remove_vxlan_decap_term_tunnel(TunnelVPPData& data)
+{
+    if (data.sw_if_index == 0) {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    auto req = vxlan_decap_term_request(data);
+    const bool was_bridged = data.bd_id != 0;
+    CHECK_STATUS(remove_vpp_vxlan_decap(data));
+    auto status = remove_vpp_vxlan_encap(req, data, /*skip_neighbor=*/true);
+    if (status == SAI_STATUS_SUCCESS) {
+        data.sw_if_index = 0;
+    } else if (was_bridged && create_vpp_vxlan_decap(data, true) != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_ERROR("Failed to restore VXLAN decap for VNI %u port %u", data.vni, data.vxlan_port);
+    }
+    return status;
+}
+
+sai_status_t
+TunnelManager::update_vxlan_decap_term_port(VxlanDecapTerm& term, uint16_t port)
+{
+    if (term.active.vxlan_port == port) {
+        CHECK_STATUS(program_vxlan_decap_term_tunnel(term.active));
+        return remove_vxlan_decap_term_tunnel(term.replacement);
+    }
+
+    if (term.replacement.vxlan_port != port) {
+        CHECK_STATUS(remove_vxlan_decap_term_tunnel(term.replacement));
+    }
+    if (term.replacement.sw_if_index == 0) {
+        term.replacement = term.active;
+        term.replacement.vxlan_port = port;
+        term.replacement.sw_if_index = 0;
+        term.replacement.bd_id = 0;
+    }
+
+    // The port is part of the VPP tunnel key, so both receive interfaces can
+    // join the same bridge during the update. The VTEP receive route is
+    // owned by the logical term and is unaffected by the exchange.
+    CHECK_STATUS(program_vxlan_decap_term_tunnel(term.replacement));
+    CHECK_STATUS(remove_vxlan_decap_term_tunnel(term.active));
+    term.active = std::exchange(term.replacement, TunnelVPPData{});
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t
@@ -2804,11 +3150,6 @@ TunnelManager::create_vxlan_decap_term(
                     _Out_ TunnelVPPData& tunnel_data)
 {
     SWSS_LOG_ENTER();
-
-    char            hw_bvi_ifname[32];
-    auto            router_mac = get_router_mac();
-    auto            bvi_mac = router_mac.data();
-    vpp_ip_route_t  bvi_ip_prefix;
 
     // A local VTEP already has an interface receive route. A secondary VTEP
     // needs one installed below; both need this decap tunnel because a VNET
@@ -2825,121 +3166,14 @@ TunnelManager::create_vxlan_decap_term(
         }
     }
 
-    // Allocate a BD + BVI so the decapped inner packet is L3-routed by a BVI
-    // bound to the decap-mapper VRF (mirrors create_vpp_vxlan_decap).
-    int bd_id = m_switch_db->dynamic_bd_id_pool.alloc();
-    if (bd_id == -1) {
-        SWSS_LOG_ERROR("Failed to allocate bridge domain ID for vxlan decap term");
-        return SAI_STATUS_FAILURE;
-    }
-    tunnel_data.bd_id = bd_id;
     tunnel_data.ip_vrf = ip_vrf;
     tunnel_data.vni = vni;
     tunnel_data.src_ip = vtep_ip;
-    memset(&tunnel_data.dst_ip, 0, sizeof(tunnel_data.dst_ip));
-    tunnel_data.dst_ip.addr_family = vtep_ip.addr_family;
+    tunnel_data.vxlan_port = m_vxlan_port;
 
-    if (create_bvi_interface(bvi_mac, bd_id) != 0) {
-        SWSS_LOG_ERROR("Failed to create bvi interface for vxlan decap term");
-        m_switch_db->dynamic_bd_id_pool.free(bd_id);
-        return SAI_STATUS_FAILURE;
-    }
-    refresh_interfaces_list();
-
-    snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", bd_id);
-
-    // Rollback the BD/BVI state allocated so far. Used on any setup failure
-    // before the decap tunnel is created (mirrors the checked ladder below).
-    auto rollback_bd_bvi = [&]() {
-        SWSS_LOG_ENTER();
-        remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-        delete_bvi_interface(hw_bvi_ifname);
-        m_switch_db->dynamic_bd_id_pool.free(bd_id);
-        refresh_interfaces_list();
-        vpp_bridge_domain_add_del(bd_id, false);
-    };
-
-    if (interface_set_state(hw_bvi_ifname, true) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap term: failed to set BVI %s up for VNI %u",
-                       hw_bvi_ifname, vni);
-        rollback_bd_bvi();
-        return SAI_STATUS_FAILURE;
-    }
-    if (create_decap_host_path(tunnel_data, hw_bvi_ifname) != SAI_STATUS_SUCCESS) {
-        SWSS_LOG_WARN("%s has no host path: the switch's own addresses in the VRF of VNI %u are unreachable over the tunnel",
-            hw_bvi_ifname, vni);
-    }
-    if (set_sw_interface_l2_bridge(hw_bvi_ifname, bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap term: failed to bridge BVI %s into bd %u for VNI %u",
-                       hw_bvi_ifname, bd_id, vni);
-        rollback_bd_bvi();
-        return SAI_STATUS_FAILURE;
-    }
-    if (set_decap_bvi_table(hw_bvi_ifname, ip_vrf->m_vrf_id) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap term: failed to set VRF %u on BVI %s for VNI %u",
-                       ip_vrf->m_vrf_id, hw_bvi_ifname, vni);
-        rollback_bd_bvi();
-        return SAI_STATUS_FAILURE;
-    }
-
-    // Synthetic per-BD addresses L3-enable both families on the BVI so a v4
-    // VTEP can still route inner v6 and vice-versa (mirrors decap path).
-    uint16_t offset = (uint16_t)((uint16_t)(bd_id - SwitchVpp::dynamic_bd_id_base) + 2);
-
-    bvi_ip_prefix.prefix_len = 32;
-    bvi_ip_prefix.prefix_addr.sa_family = AF_INET;
-    {
-        struct sockaddr_in *sin = &bvi_ip_prefix.prefix_addr.addr.ip4;
-        sin->sin_addr.s_addr = htonl(offset);
-    }
-    if (interface_ip_address_add_del(hw_bvi_ifname, &bvi_ip_prefix, true) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap term: failed to add v4 BVI addr on %s for VNI %u",
-                       hw_bvi_ifname, vni);
-        rollback_bd_bvi();
-        return SAI_STATUS_FAILURE;
-    }
-
-    bvi_ip_prefix.prefix_len = 128;
-    bvi_ip_prefix.prefix_addr.sa_family = AF_INET6;
-    {
-        struct sockaddr_in6 *sin6 = &bvi_ip_prefix.prefix_addr.addr.ip6;
-        memset(&sin6->sin6_addr, 0, sizeof(struct in6_addr));
-        sin6->sin6_addr.s6_addr[14] = (uint8_t)((offset >> 8) & 0xFF);
-        sin6->sin6_addr.s6_addr[15] = (uint8_t)(offset & 0xFF);
-    }
-    if (interface_ip_address_add_del(hw_bvi_ifname, &bvi_ip_prefix, true) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap term: failed to add v6 BVI addr on %s for VNI %u",
-                       hw_bvi_ifname, vni);
-        rollback_bd_bvi();
-        return SAI_STATUS_FAILURE;
-    }
-
-    // Create the decap-capable VXLAN tunnel: src = VTEP IP, dst = unspecified.
-    // Its add registers the source-independent decap entry (VTEP IP, VNI).
-    vpp_vxlan_tunnel_t req;
-    memset(&req, 0, sizeof(req));
-    req.dst_port = m_vxlan_port;
-    req.src_port = m_vxlan_port;
-    req.instance = ~0;
-    req.vni = vni;
-    req.decap_next_index = ~0;
-    req.decap_any = true;
-    sai_ip_address_t vtep_ip_nc = vtep_ip;
-    sai_ip_address_t_to_vpp_ip_addr_t(vtep_ip_nc, req.src_address);
-    vxlan_decap_term_set_dst(req.src_address, req.dst_address);
-
-    if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
+    if (program_vxlan_decap_term_tunnel(tunnel_data) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to create tunnel for VNI %u", vni);
-        rollback_bd_bvi();
-        return SAI_STATUS_FAILURE;
-    }
-
-    // Bridge the tunnel into the BD so decapped frames reach the BVI.
-    if (set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, true,
-                                            VPP_API_PORT_TYPE_NORMAL) != 0) {
-        SWSS_LOG_ERROR("VXLAN decap term: failed to bridge tunnel for VNI %u", vni);
-        remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
-        rollback_bd_bvi();
+        remove_vxlan_decap_term_tunnel(tunnel_data);
         return SAI_STATUS_FAILURE;
     }
 
@@ -2947,56 +3181,28 @@ TunnelManager::create_vxlan_decap_term(
     if (!is_local_vtep &&
         vxlan_secondary_vtep_local_receive(vtep_ip, true) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to add VRF0 local-receive for VNI %u", vni);
-        set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, false,
-                                            VPP_API_PORT_TYPE_NORMAL);
-        remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
-        rollback_bd_bvi();
+        remove_vxlan_decap_term_tunnel(tunnel_data);
         return SAI_STATUS_FAILURE;
     }
     tunnel_data.owns_local_receive = !is_local_vtep;
 
     SWSS_LOG_NOTICE("VXLAN decap term: installed VTEP decap VNI %u bd %u sw_if %u",
-                    vni, bd_id, tunnel_data.sw_if_index);
+                    tunnel_data.vni, tunnel_data.bd_id, tunnel_data.sw_if_index);
     return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t
-TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
+TunnelManager::remove_vxlan_decap_term(_Inout_ VxlanDecapTerm& term)
 {
     SWSS_LOG_ENTER();
 
-    char hw_bvi_ifname[32];
-
-    if (tunnel_data.owns_local_receive) {
-        vxlan_secondary_vtep_local_receive(tunnel_data.src_ip, false);
+    CHECK_STATUS(remove_vxlan_decap_term_tunnel(term.replacement));
+    CHECK_STATUS(remove_vxlan_decap_term_tunnel(term.active));
+    if (term.active.owns_local_receive) {
+        CHECK_STATUS(vxlan_secondary_vtep_local_receive(term.active.src_ip, false));
     }
 
-    // Unbridge + delete the decap VXLAN tunnel.
-    vpp_vxlan_tunnel_t req;
-    memset(&req, 0, sizeof(req));
-    req.dst_port = m_vxlan_port;
-    req.src_port = m_vxlan_port;
-    req.instance = ~0;
-    req.vni = tunnel_data.vni;
-    req.decap_next_index = ~0;
-    sai_ip_address_t src_nc = tunnel_data.src_ip;
-    sai_ip_address_t_to_vpp_ip_addr_t(src_nc, req.src_address);
-    vxlan_decap_term_set_dst(req.src_address, req.dst_address);
-
-    set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, tunnel_data.bd_id,
-                                        false, VPP_API_PORT_TYPE_NORMAL);
-    remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
-
-    // Delete the BVI + bridge domain.
-    snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
-    remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-    delete_bvi_interface(hw_bvi_ifname);
-    m_switch_db->dynamic_bd_id_pool.free(tunnel_data.bd_id);
-    refresh_interfaces_list();
-    vpp_bridge_domain_add_del(tunnel_data.bd_id, false);
-
-    SWSS_LOG_NOTICE("VXLAN decap term: removed VTEP decap VNI %u bd %u",
-                    tunnel_data.vni, tunnel_data.bd_id);
+    SWSS_LOG_NOTICE("VXLAN decap term: removed VTEP decap VNI %u", term.active.vni);
     return SAI_STATUS_SUCCESS;
 }
 

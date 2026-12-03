@@ -84,6 +84,7 @@ typedef struct vpp_ip_addr_ {
         VPP_ACL_ACTION_API_PERMIT = 1,
         VPP_ACL_ACTION_API_PERMIT_STFULL = 2,
         VPP_ACL_ACTION_PERMIT_MIRROR = 3,
+        VPP_ACL_ACTION_SET_INNER_SRC_MAC = 4,
     } vpp_acl_action_e;
 
 /*
@@ -124,6 +125,9 @@ _Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
         uint16_t outer_vlan_id;
         uint16_t outer_vlan_id_mask;
         uint32_t mirror_action;
+        uint32_t tunnel_vni;
+        uint32_t tunnel_vni_mask;
+        uint8_t inner_src_mac[6];
         /*
          * Match only packets received on this interface. Empty for any, which
          * is what a rule with no SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS gets. The
