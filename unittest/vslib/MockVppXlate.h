@@ -97,6 +97,19 @@ struct VppAclListResult
     bool commitOnError;
 };
 
+struct VppCoppNeighborMissBindCall
+{
+    std::string policerName;
+    bool isBind;
+};
+
+struct VppCoppDhcpBindCall
+{
+    std::string policerName;
+    bool isIpv6;
+    bool isBind;
+};
+
 struct VppMock
 {
     bool loopbackEnabled = false;
@@ -108,6 +121,7 @@ struct VppMock
     std::set<std::pair<std::string, int>> loopbackFailures;
     int featureResult = 0;
     unsigned int featureCalls = 0;
+    int featureEnableResult = 0;
     int statsResult = 0;
     int lcpResult = 0;
     unsigned int statsCalls = 0;
@@ -122,6 +136,8 @@ struct VppMock
     std::function<int(const std::string&, std::string&)> execHook;
     int getVrfResult = 0;
     int setVrfResult = 0;
+    // fail only IPv6 binds with setVrfResult, after IPv4 succeeds
+    bool setVrfFailsIpv6Only = false;
     unsigned int vrfSetCalls = 0;
     uint32_t nextSwIfIndex = 200;
     int settingsResult = 0;
@@ -132,6 +148,9 @@ struct VppMock
     int mplsResult = 0;
     int adminResult = 0;
     int deleteResult = 0;
+    // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
+    int vrfDelResult = 0;
+    bool vrfDelFailsIpv6 = false;
     // sw_interface_ip6_enable_disable() result, and the per-interface lock count
     // VPP keeps for IPv6 (ip6_link_t.il_locks), so a test can check that the
     // enables a RIF takes are released again.
@@ -145,6 +164,8 @@ struct VppMock
     int directedBcastResult = 0;
     uint32_t routeStatsIndex = 42;
     std::vector<int> routeResults;
+    // Results returned by ip_route_add_del(), consumed in call order.
+    std::vector<int> ipRouteResults;
     std::vector<VppRouteCall> routeCalls;
     // Active FIB next hop sw_if_index list per (table, prefix)
     std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
@@ -159,6 +180,12 @@ struct VppMock
     std::map<std::string, uint32_t> nodeNexts;
     uint32_t nextClassifyTable = 0;
     std::vector<VppClassifySession> classifySessions;
+
+    // Semantic trap rows supplied by sonic_ext_copp.api.
+    int coppNeighborMissBindResult = 0;
+    int coppDhcpBindResult = 0;
+    std::vector<VppCoppNeighborMissBindCall> coppNeighborMissBindCalls;
+    std::vector<VppCoppDhcpBindCall> coppDhcpBindCalls;
 
     // Policy Based Hashing.
     int pbhProfileResult = 0;
@@ -183,7 +210,9 @@ struct VppMock
     std::vector<bool> aclListAdminUp;
     std::map<std::string, VppAclListCall> aclLists;
 
+    // IPv4 and IPv6 table of each interface; VPP binds the families separately
     std::map<std::string, uint32_t> interfaceVrfs;
+    std::map<std::string, uint32_t> interfaceVrfs6;
     std::set<uint32_t> vrfTables;
     std::map<std::string, vpp_interface_stats_t> interfaceStats;
     std::map<std::string, int> actions;
@@ -215,12 +244,26 @@ struct VppMock
     bool natSupported = true;
     // NAT sessions VPP reports, by inside address (network order)
     std::map<uint32_t, std::vector<vpp_nat44_session_t>> natSessions;
+    // sw_if_index vpp_get_swif_idx_by_name() returns for these names; any
+    // other name gets the next nextSwIfIndex
+    std::map<std::string, uint32_t> swIfIndexByName;
+    // /sonic-ext/drop-reason/<reason> counters: reason -> sw_if_index ->
+    // one value per VPP thread
+    std::map<std::string, std::map<uint32_t, std::vector<uint64_t>>> dropReasonStats;
+    int dropReasonDumpResult = 0;
+    unsigned int dropReasonDumpCalls = 0;
     // Names of the interfaces the mock creates, by sw_if_index: IP-in-IP tunnels
     std::map<uint32_t, std::string> swifNames;
     // vpp_ipip_tunnel_del() result: on failure, VPP keeps the tunnel
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+    // Encap TTL of the interfaces that have one, by name
+    std::map<std::string, uint8_t> encapTtls;
+    // The interfaces VPP fails to set an encap TTL on, with that TTL
+    std::set<std::pair<std::string, int>> encapTtlFailures;
+    // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
+    std::map<std::string, uint8_t> ipipFlags;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;

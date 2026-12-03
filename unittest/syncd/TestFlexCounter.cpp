@@ -2474,7 +2474,8 @@ TEST(FlexCounter, addRemoveDashMeterCounter)
         return SAI_STATUS_SUCCESS;
     };
 
-    sai->mock_bulkGetStats = [](sai_object_id_t,
+    auto bulkCalls = std::make_shared<std::atomic_uint>(0);
+    sai->mock_bulkGetStats = [bulkCalls](sai_object_id_t,
                                 sai_object_type_t object_type,
                                 uint32_t object_count,
                                 const sai_object_key_t *object_keys,
@@ -2487,6 +2488,14 @@ TEST(FlexCounter, addRemoveDashMeterCounter)
         EXPECT_TRUE(object_type == (sai_object_type_t)SAI_OBJECT_TYPE_METER_BUCKET_ENTRY);
         EXPECT_TRUE(object_count == DASH_NUM_METER_BUCKETS_PER_ENI);
         EXPECT_EQ(number_of_counters, 2);
+        // The first call probes support. Fail the first poll with partial data
+        // in meter class 2, which remains zero in every successful poll.
+        if (++(*bulkCalls) == 2)
+        {
+            object_status[1] = SAI_STATUS_SUCCESS;
+            counters[number_of_counters] = 999;
+            return SAI_STATUS_FAILURE;
+        }
         for (uint32_t i = 0; i < object_count; ++i)
         {
             EXPECT_EQ(object_keys[i].key.meter_bucket_entry.meter_class, i + 1);
@@ -2500,6 +2509,8 @@ TEST(FlexCounter, addRemoveDashMeterCounter)
     {
         std::string value;
         auto switchVid = VidManager::switchIdQuery(eni_id);
+        auto discarded = sai_meter_bucket_entry_t {.switch_id = switchVid, .eni_id = eni_id, .meter_class = 2};
+        EXPECT_FALSE(countersTable.hget(sai_serialize_meter_bucket_entry(discarded), counterIdNames[0], value));
         for (uint32_t i = 0; i < (expectedValues.size()/counterIdNames.size()); i++)
         {
             auto entry_key = sai_meter_bucket_entry_t {.switch_id = switchVid, .eni_id = eni_id,
@@ -2817,6 +2828,56 @@ TEST_F(FlexCounterTcpFallback, tcpFallbackWhenNoUnixSocket)
     EXPECT_TRUE(fc.isEmpty());
 
     countersTable.del(key);
+}
+
+TEST(FlexCounter, onlyProbeRequestedCounterGroups)
+{
+    ScopedPerPortCounterDiscovery enablePerPortCounterDiscovery(true);
+
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_QUEUE);
+    auto oids = generateOids(2, SAI_OBJECT_TYPE_QUEUE);
+    std::vector<uint32_t> secondQueueProbeSizes;
+    std::vector<sai_stat_id_t> secondQueueProbedCounters;
+
+    // Force fallback discovery
+    sai->mock_queryStatsCapability = [](sai_object_id_t, sai_object_type_t,
+                                        sai_stat_capability_list_t *)
+    {
+        return SAI_STATUS_FAILURE;
+    };
+    sai->mock_bulkGetStats = [](sai_object_id_t, sai_object_type_t, uint32_t,
+        const sai_object_key_t *, uint32_t,
+        const sai_stat_id_t *, sai_stats_mode_t,
+        sai_status_t *, uint64_t *)
+    {
+        return SAI_STATUS_FAILURE;
+    };
+
+    // Record which counters are checked for the second queue
+    sai->mock_getStats = [&](sai_object_type_t, sai_object_id_t rid,
+                             uint32_t count, const sai_stat_id_t *counterIds, uint64_t *)
+    {
+        if (rid == oids[1])
+        {
+            secondQueueProbeSizes.push_back(count);
+            secondQueueProbedCounters.insert(
+                secondQueueProbedCounters.end(), counterIds, counterIds + count);
+        }
+        return SAI_STATUS_SUCCESS;
+    };
+
+    // Queue 0 caches a two-counter group; queue 1 requests a subset of that group
+    FlexCounter fc("test", sai, "COUNTERS_DB");
+    fc.addCounter(oids[0], oids[0],
+        {{QUEUE_COUNTER_ID_LIST, "SAI_QUEUE_STAT_WRED_ECN_MARKED_BYTES,SAI_QUEUE_STAT_WRED_DROPPED_PACKETS"}});
+    fc.addCounter(oids[1], oids[1],
+        {{QUEUE_COUNTER_ID_LIST, "SAI_QUEUE_STAT_WRED_DROPPED_PACKETS"}});
+
+    // The cached super set is skipped, single counter group is probed twice total
+    EXPECT_EQ(secondQueueProbeSizes, std::vector<uint32_t>({1, 1}));
+    EXPECT_EQ(secondQueueProbedCounters,
+              std::vector<sai_stat_id_t>({SAI_QUEUE_STAT_WRED_DROPPED_PACKETS,
+                                          SAI_QUEUE_STAT_WRED_DROPPED_PACKETS}));
 }
 
 TEST(FlexCounter, dynamicCounterGroups)
