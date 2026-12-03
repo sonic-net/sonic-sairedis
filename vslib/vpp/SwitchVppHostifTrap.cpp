@@ -97,6 +97,14 @@ namespace
             trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6;
     }
 
+    bool isOspfTrap(sai_hostif_trap_type_t trap_type)
+    {
+        SWSS_LOG_ENTER();
+
+        return trap_type == SAI_HOSTIF_TRAP_TYPE_OSPF ||
+            trap_type == SAI_HOSTIF_TRAP_TYPE_OSPFV6;
+    }
+
     bool isSemanticTrap(sai_hostif_trap_type_t trap_type)
     {
         SWSS_LOG_ENTER();
@@ -877,6 +885,11 @@ sai_status_t SwitchVpp::createHostifTrap(
     {
         update_status = vpp_update_dhcp6_trap_action();
     }
+    else if (isOspfTrap(entry.trap_type))
+    {
+        update_status = vpp_update_ospf_trap_action(
+                entry.trap_type == SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+    }
 
     if (update_status != SAI_STATUS_SUCCESS)
     {
@@ -914,6 +927,8 @@ sai_status_t SwitchVpp::removeHostifTrap(
     bool have_trap = false;
     bool is_dhcp = false;
     bool is_dhcp6 = false;
+    bool is_ospf = false;
+    bool is_ospf6 = false;
     vpp_trap_entry_t trap_copy;
     memset(&trap_copy, 0, sizeof(trap_copy));
 
@@ -928,6 +943,8 @@ sai_status_t SwitchVpp::removeHostifTrap(
             trap_copy = it->second;
             is_dhcp = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP;
             is_dhcp6 = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6;
+            is_ospf = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_OSPF;
+            is_ospf6 = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_OSPFV6;
             need_uninstall = it->second.classify_installed;
         }
     }
@@ -955,6 +972,10 @@ sai_status_t SwitchVpp::removeHostifTrap(
     {
         update_status = vpp_update_dhcp6_trap_action();
     }
+    else if (is_ospf || is_ospf6)
+    {
+        update_status = vpp_update_ospf_trap_action(is_ospf6);
+    }
 
     if (update_status != SAI_STATUS_SUCCESS)
     {
@@ -978,7 +999,8 @@ sai_status_t SwitchVpp::removeHostifTrap(
     }
 
     sai_status_t remove_status = remove_internal(SAI_OBJECT_TYPE_HOSTIF_TRAP, serializedObjectId);
-    if (remove_status != SAI_STATUS_SUCCESS && (is_dhcp || is_dhcp6) && have_trap)
+    if (remove_status != SAI_STATUS_SUCCESS &&
+            (is_dhcp || is_dhcp6 || is_ospf || is_ospf6) && have_trap)
     {
         {
             std::lock_guard<std::mutex> lock(m_copp_state_mutex);
@@ -999,9 +1021,13 @@ sai_status_t SwitchVpp::removeHostifTrap(
         {
             vpp_update_dhcp_trap_action();
         }
-        else
+        else if (is_dhcp6)
         {
             vpp_update_dhcp6_trap_action();
+        }
+        else
+        {
+            vpp_update_ospf_trap_action(is_ospf6);
         }
     }
 
@@ -1126,15 +1152,27 @@ sai_status_t SwitchVpp::setHostifTrap(
         }
     };
 
-    bool update_dhcp = attr->id == SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION &&
+    bool update_delivery = attr->id == SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION &&
         (new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP ||
-         new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+         new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6 ||
+         isOspfTrap(new_trap.trap_type));
     sai_status_t update_status = SAI_STATUS_SUCCESS;
 
-    if (update_dhcp)
+    if (update_delivery)
     {
-        update_status = new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP ?
-            vpp_update_dhcp_trap_action() : vpp_update_dhcp6_trap_action();
+        if (new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP)
+        {
+            update_status = vpp_update_dhcp_trap_action();
+        }
+        else if (new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6)
+        {
+            update_status = vpp_update_dhcp6_trap_action();
+        }
+        else
+        {
+            update_status = vpp_update_ospf_trap_action(
+                    new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+        }
         if (update_status != SAI_STATUS_SUCCESS)
         {
             restoreTrap();
@@ -1147,13 +1185,25 @@ sai_status_t SwitchVpp::setHostifTrap(
     if (persist_status != SAI_STATUS_SUCCESS)
     {
         restoreTrap();
-        if (update_dhcp)
+        if (update_delivery)
         {
-            sai_status_t restore_status = old_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP ?
-                vpp_update_dhcp_trap_action() : vpp_update_dhcp6_trap_action();
+            sai_status_t restore_status;
+            if (old_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP)
+            {
+                restore_status = vpp_update_dhcp_trap_action();
+            }
+            else if (old_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6)
+            {
+                restore_status = vpp_update_dhcp6_trap_action();
+            }
+            else
+            {
+                restore_status = vpp_update_ospf_trap_action(
+                        old_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+            }
             if (restore_status != SAI_STATUS_SUCCESS)
             {
-                SWSS_LOG_ERROR("Failed to restore DHCP delivery state for trap %s",
+                SWSS_LOG_ERROR("Failed to restore delivery state for trap %s",
                                serializedObjectId.c_str());
             }
         }
@@ -1235,4 +1285,309 @@ sai_status_t SwitchVpp::vpp_update_dhcp6_trap_action()
     }
 
     return vpp_set_dhcp6_trap_state(active, active && all_copy);
+}
+
+/*
+ * OSPFv2 and OSPFv3 need their link-local multicast groups delivered to
+ * Linux for both TRAP and COPY. Replacement traps can overlap, so each
+ * family stays active until its last installed SAI owner is gone.
+ */
+sai_status_t SwitchVpp::vpp_update_ospf_trap_action(
+        _In_ bool is_ipv6)
+{
+    SWSS_LOG_ENTER();
+
+    const sai_hostif_trap_type_t trap_type = is_ipv6 ?
+        SAI_HOSTIF_TRAP_TYPE_OSPFV6 : SAI_HOSTIF_TRAP_TYPE_OSPF;
+    bool active = false;
+
+    {
+        std::lock_guard<std::mutex> lock(m_copp_state_mutex);
+
+        for (const auto &kv : m_trap_map)
+        {
+            if (kv.second.trap_type == trap_type &&
+                    kv.second.classify_installed && isActiveTrap(kv.second))
+            {
+                active = true;
+                break;
+            }
+        }
+    }
+
+    return vpp_set_ospf_trap_state(is_ipv6, active);
+}
+
+sai_status_t SwitchVpp::vpp_set_ospf_trap_state(
+        _In_ bool is_ipv6,
+        _In_ bool active)
+{
+    SWSS_LOG_ENTER();
+
+    std::map<std::string, uint32_t> desired;
+
+    if (active)
+    {
+        auto rifs = m_objectHash.find(SAI_OBJECT_TYPE_ROUTER_INTERFACE);
+
+        if (rifs != m_objectHash.end())
+        {
+            for (const auto &kv : rifs->second)
+            {
+                auto admin = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                        is_ipv6 ? SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE :
+                                  SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE);
+                if (admin != nullptr && !admin->value.booldata)
+                {
+                    continue;
+                }
+
+                auto vr = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                        SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID);
+                if (vr == nullptr)
+                {
+                    continue;
+                }
+
+                auto table = vrf_objMap.find(vr->value.oid);
+                if (table == vrf_objMap.end() || table->second == nullptr)
+                {
+                    SWSS_LOG_WARN("No VPP table mapping for VRF(%s) of RIF %s",
+                            sai_serialize_object_id(vr->value.oid).c_str(),
+                            kv.first.c_str());
+                    continue;
+                }
+
+                sai_object_id_t rif_oid = SAI_NULL_OBJECT_ID;
+                sai_deserialize_object_id(kv.first, rif_oid);
+                std::string hwif = m_ifaceRegistry.resolveHwIfByRifOid(rif_oid);
+
+                if (hwif.empty())
+                {
+                    SWSS_LOG_DEBUG("No VPP interface resolved for RIF %s", kv.first.c_str());
+                    continue;
+                }
+
+                auto inserted = desired.emplace(hwif, table->second->m_vrf_id);
+                if (!inserted.second && inserted.first->second != table->second->m_vrf_id)
+                {
+                    SWSS_LOG_ERROR("RIFs resolve %s to conflicting VPP tables %u and %u",
+                            hwif.c_str(), inserted.first->second, table->second->m_vrf_id);
+                    return SAI_STATUS_FAILURE;
+                }
+            }
+        }
+    }
+
+    auto &owners = is_ipv6 ? m_ospf6_mroute_ifaces : m_ospf4_mroute_ifaces;
+    std::map<std::string, uint32_t> current;
+
+    for (const auto &table : owners)
+    {
+        for (const auto &hwif : table.second)
+        {
+            auto inserted = current.emplace(hwif, table.first);
+            if (!inserted.second)
+            {
+                SWSS_LOG_ERROR("OSPF route owner %s is recorded in tables %u and %u",
+                        hwif.c_str(), inserted.first->second, table.first);
+                return SAI_STATUS_FAILURE;
+            }
+        }
+    }
+
+    struct Transition
+    {
+        std::string hwif;
+        uint32_t old_table;
+        uint32_t new_table;
+        bool old_receive;
+        bool new_receive;
+    };
+
+    std::vector<Transition> transitions;
+
+    // Establish all newly required paths before removing stale paths.
+    for (const auto &entry : desired)
+    {
+        auto old = current.find(entry.first);
+        if (old == current.end())
+        {
+            transitions.push_back({entry.first, 0, entry.second, false, true});
+        }
+        else if (old->second != entry.second)
+        {
+            SWSS_LOG_ERROR("OSPF route owner %s moved from table %u to %u",
+                    entry.first.c_str(), old->second, entry.second);
+            return SAI_STATUS_FAILURE;
+        }
+    }
+    for (const auto &entry : current)
+    {
+        if (desired.count(entry.first) == 0)
+        {
+            transitions.push_back({entry.first, entry.second, 0, true, false});
+        }
+    }
+
+    std::vector<Transition> applied;
+    for (const auto &transition : transitions)
+    {
+        uint32_t table_id = transition.new_receive ?
+            transition.new_table : transition.old_table;
+        sai_status_t status = vpp_set_ospf_rif_state(
+                transition.hwif, table_id, is_ipv6, transition.new_receive);
+
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            for (auto it = applied.rbegin(); it != applied.rend(); ++it)
+            {
+                uint32_t restore_table = it->old_receive ?
+                    it->old_table : it->new_table;
+                if (vpp_set_ospf_rif_state(it->hwif, restore_table,
+                        is_ipv6, it->old_receive) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to restore OSPFv%d receive state on %s",
+                            is_ipv6 ? 3 : 2, it->hwif.c_str());
+                }
+            }
+            return status;
+        }
+        applied.push_back(transition);
+    }
+
+    if (is_ipv6)
+    {
+        m_ospf6_trap_active = active;
+    }
+    else
+    {
+        m_ospf4_trap_active = active;
+    }
+
+    SWSS_LOG_NOTICE("OSPFv%d multicast receive paths %s",
+            is_ipv6 ? 3 : 2, active ? "enabled" : "disabled");
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::vpp_set_ospf_rif_state(
+        _In_ const std::string &hwif,
+        _In_ uint32_t table_id,
+        _In_ bool is_ipv6,
+        _In_ bool receive)
+{
+    SWSS_LOG_ENTER();
+
+    auto &owners = is_ipv6 ? m_ospf6_mroute_ifaces : m_ospf4_mroute_ifaces;
+    auto owner = owners.end();
+
+    for (auto it = owners.begin(); it != owners.end(); ++it)
+    {
+        if (it->second.count(hwif) != 0)
+        {
+            owner = it;
+            break;
+        }
+    }
+
+    bool present = owner != owners.end();
+
+    if (present == receive)
+    {
+        if (!present || owner->first == table_id)
+        {
+            return SAI_STATUS_SUCCESS;
+        }
+        SWSS_LOG_ERROR("OSPFv%d path on %s is in table %u, not %u",
+                is_ipv6 ? 3 : 2, hwif.c_str(), owner->first, table_id);
+        return SAI_STATUS_FAILURE;
+    }
+
+    uint32_t operation_table = receive ? table_id : owner->first;
+    auto target = owners.find(table_id);
+    size_t owner_count = receive ?
+        (target == owners.end() ? 0 : target->second.size()) : owner->second.size();
+    bool with_local_path = receive ? owner_count == 0 : owner_count == 1;
+    std::vector<size_t> changed;
+
+    for (size_t group_index = 0; group_index < 2; ++group_index)
+    {
+        if (vpp_ospf_mroute(hwif.c_str(), operation_table, is_ipv6,
+                group_index, with_local_path, receive) != 0)
+        {
+            for (auto it = changed.rbegin(); it != changed.rend(); ++it)
+            {
+                if (vpp_ospf_mroute(hwif.c_str(), operation_table, is_ipv6,
+                        *it, with_local_path, !receive) != 0)
+                {
+                    SWSS_LOG_ERROR("Failed to roll back OSPFv%d group %zu on %s",
+                            is_ipv6 ? 3 : 2, *it, hwif.c_str());
+                }
+            }
+            return SAI_STATUS_FAILURE;
+        }
+        changed.push_back(group_index);
+    }
+
+    if (receive)
+    {
+        owners[table_id].insert(hwif);
+    }
+    else
+    {
+        owner->second.erase(hwif);
+        if (owner->second.empty())
+        {
+            owners.erase(owner);
+        }
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+int SwitchVpp::vpp_ospf_mroute(
+        _In_ const char *accept_hwif,
+        _In_ uint32_t table_id,
+        _In_ bool is_ipv6,
+        _In_ size_t group_index,
+        _In_ bool with_local_path,
+        _In_ bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    static const uint8_t ospf4_groups[2][4] = {
+        {224, 0, 0, 5},
+        {224, 0, 0, 6},
+    };
+    static const uint8_t ospf6_groups[2][16] = {
+        {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5},
+        {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6},
+    };
+    static const char *group_names[2][2] = {
+        {"224.0.0.5", "224.0.0.6"},
+        {"ff02::5", "ff02::6"},
+    };
+
+    if (accept_hwif == nullptr || group_index >= 2)
+    {
+        return -1;
+    }
+
+    int ret = is_ipv6 ?
+        ip6_mroute_local_add_del(table_id, ospf6_groups[group_index], 128,
+                accept_hwif, with_local_path, is_add) :
+        ip4_mroute_local_add_del(table_id, ospf4_groups[group_index], 32,
+                accept_hwif, with_local_path, is_add);
+
+    if (ret != 0)
+    {
+        SWSS_LOG_ERROR("Failed to %s %s on %s in IPv%d table %u (ret %d)",
+                is_add ? "add" : "remove",
+                group_names[is_ipv6 ? 1 : 0][group_index], accept_hwif,
+                is_ipv6 ? 6 : 4, table_id, ret);
+        return ret;
+    }
+
+    return 0;
 }
