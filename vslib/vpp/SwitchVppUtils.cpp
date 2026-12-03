@@ -319,3 +319,40 @@ void saivs::sai_ip_prefix_to_vpp_ip_addr(_In_ const sai_ip_prefix_t &prefix, _Ou
     memset(&addr, 0, sizeof(addr));
     sai_ip_address_t_to_vpp_ip_addr_t(ip, addr);
 }
+
+bool saivs::vpp_ip_addr_in_prefix(
+    _In_ const vpp_ip_addr_t &addr,
+    _In_ const vpp_ip_addr_t &prefix,
+    _In_ uint8_t prefix_len)
+{
+    SWSS_LOG_ENTER();
+
+    if (addr.sa_family != prefix.sa_family) {
+        return false;
+    }
+    const uint8_t *a;
+    const uint8_t *p;
+    size_t size;
+    if (addr.sa_family == AF_INET) {
+        a = reinterpret_cast<const uint8_t *>(&addr.addr.ip4.sin_addr);
+        p = reinterpret_cast<const uint8_t *>(&prefix.addr.ip4.sin_addr);
+        size = sizeof(addr.addr.ip4.sin_addr);
+    } else {
+        a = addr.addr.ip6.sin6_addr.s6_addr;
+        p = prefix.addr.ip6.sin6_addr.s6_addr;
+        size = sizeof(addr.addr.ip6.sin6_addr);
+    }
+    if (prefix_len > size * 8) {
+        return false;
+    }
+    size_t bytes = prefix_len / 8;
+    if (memcmp(a, p, bytes) != 0) {
+        return false;
+    }
+    uint8_t bits = prefix_len % 8;
+    if (bits == 0) {
+        return true;
+    }
+    uint8_t mask = static_cast<uint8_t>(0xff << (8 - bits));
+    return ((a[bytes] ^ p[bytes]) & mask) == 0;
+}

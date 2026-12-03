@@ -1190,3 +1190,149 @@ TEST_F(SwitchVppIpIpTest, failedMp2mpTermRemoveKeepsEntry)
     ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, term));
     EXPECT_TRUE(vppMock().subnetDecaps.empty());
 }
+
+TEST_F(SwitchVppIpIpTest, p2mpTermWinsOverMp2mpTermItOverlaps)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t subnetTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel, {decapEcnCopyFromOuter()}));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(subnetTerm, tunnel,
+                "10.1.0.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(2u, adds.size());
+    uint32_t p2mpTunnel = adds[0].id;
+    uint32_t decapTunnel = adds[1].id;
+
+    /* The P2MP term's address, from the MP2MP term's sources, goes to its own tunnel */
+    EXPECT_EQ(std::make_pair(p2mpTunnel, DECAP_COPY_ECN), vppSubnetDecap("10.1.0.32/32", "20.20.20.0/24"));
+    EXPECT_EQ(decapTunnel, vppSubnetDecap("10.1.0.0/24", "20.20.20.0/24").first);
+    EXPECT_EQ(2u, vppMock().subnetDecaps.size());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, subnetTerm));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+    auto dels = vppCallsTo("vpp_ipip_tunnel_del");
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(decapTunnel, dels[0].id);
+}
+
+TEST_F(SwitchVppIpIpTest, p2mpTermCreatedAfterMp2mpTermStillWins)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t subnetTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(subnetTerm, tunnel,
+                "10.1.0.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(2u, adds.size());
+    EXPECT_EQ(adds[1].id, vppSubnetDecap("10.1.0.32/32", "20.20.20.0/24").first);
+
+    /* The overlap goes with the P2MP term; the MP2MP term's entry stays */
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, p2mpTerm));
+    EXPECT_EQ(~0u, vppSubnetDecap("10.1.0.32/32", "20.20.20.0/24").first);
+    EXPECT_EQ(adds[0].id, vppSubnetDecap("10.1.0.0/24", "20.20.20.0/24").first);
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+}
+
+TEST_F(SwitchVppIpIpTest, p2mpTermOutsideMp2mpTermDoesNotOverlap)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t subnetTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(subnetTerm, tunnel,
+                "192.168.0.0", "255.255.248.0", "20.20.20.0", "255.255.255.0"));
+
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+}
+
+TEST_F(SwitchVppIpIpTest, p2pTermOverlapsWhenItsPeerIsAnMp2mpSource)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2pTerm;
+    sai_object_id_t otherSources;
+    sai_object_id_t peerSources;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2pTerm, tunnel));
+    uint32_t p2pTunnel = vppCallsTo("vpp_ipip_tunnel_add")[0].id;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(otherSources, tunnel,
+                "10.1.0.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(peerSources, tunnel,
+                "10.1.0.0", "255.255.0.0", "10.1.0.0", "255.255.255.0"));
+    EXPECT_EQ(p2pTunnel, vppSubnetDecap("10.1.0.32/32", "10.1.0.33/32").first);
+    EXPECT_EQ(3u, vppMock().subnetDecaps.size());
+}
+
+TEST_F(SwitchVppIpIpTest, mp2mpTermsShareTheirOverlap)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t wideTerm;
+    sai_object_id_t narrowTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+    uint32_t p2mpTunnel = vppCallsTo("vpp_ipip_tunnel_add")[0].id;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(wideTerm, tunnel,
+                "10.1.0.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(narrowTerm, tunnel,
+                "10.1.0.32", "255.255.255.224", "20.20.20.0", "255.255.255.0"));
+    EXPECT_EQ(3u, vppMock().subnetDecaps.size());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, wideTerm));
+    EXPECT_EQ(p2mpTunnel, vppSubnetDecap("10.1.0.32/32", "20.20.20.0/24").first);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, narrowTerm));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+}
+
+TEST_F(SwitchVppIpIpTest, failedOverlapFailsMp2mpTerm)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t subnetTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+
+    vppMock().subnetDecapFailures.insert("0 10.1.0.32/32 20.20.20.0/24");
+    EXPECT_EQ(SAI_STATUS_FAILURE, createSubnetTerm(subnetTerm, tunnel,
+                "10.1.0.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    auto dels = vppCallsTo("vpp_ipip_tunnel_del");
+    ASSERT_EQ(2u, adds.size());
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(adds[1].id, dels[0].id);
+}
+
+TEST_F(SwitchVppIpIpTest, failedOverlapFailsP2mpTerm)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t p2mpTerm;
+    sai_object_id_t subnetTerm;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubnetTerm(subnetTerm, tunnel,
+                "10.1.0.0", "255.255.255.0", "20.20.20.0", "255.255.255.0"));
+
+    vppMock().subnetDecapFailures.insert("0 10.1.0.32/32 20.20.20.0/24");
+    EXPECT_EQ(SAI_STATUS_FAILURE, createTerm(p2mpTerm, tunnel, SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP));
+    EXPECT_EQ(1u, vppMock().subnetDecaps.size());
+    auto adds = vppCallsTo("vpp_ipip_tunnel_add");
+    auto dels = vppCallsTo("vpp_ipip_tunnel_del");
+    ASSERT_EQ(2u, adds.size());
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(adds[1].id, dels[0].id);
+
+    /* The MP2MP term's entry is untouched */
+    vppMock().subnetDecapFailures.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, subnetTerm));
+    EXPECT_TRUE(vppMock().subnetDecaps.empty());
+}

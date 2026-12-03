@@ -84,6 +84,11 @@ namespace saivs
 
     void sai_ip_prefix_to_vpp_ip_addr(_In_ const sai_ip_prefix_t &prefix, _Out_ vpp_ip_addr_t &addr);
 
+    bool vpp_ip_addr_in_prefix(
+            _In_ const vpp_ip_addr_t &addr,
+            _In_ const vpp_ip_addr_t &prefix,
+            _In_ uint8_t prefix_len);
+
     // Cache successful startup-state queries only; errors remain retryable.
     sai_status_t sonicExtFeatureEnabled(const char *feature, bool& enabled);
 

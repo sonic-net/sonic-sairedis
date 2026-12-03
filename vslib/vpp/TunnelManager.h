@@ -815,6 +815,42 @@ namespace saivs
             _In_ const IpIpTunnelVPPData &data);
 
         /**
+         * @brief Let a P2P or P2MP term win over an MP2MP term whose prefixes
+         * it overlaps.
+         *
+         * The subnet decap node runs before the IP lookup that takes a
+         * packet to a P2P or P2MP term's tunnel, so the overlap is a subnet
+         * decap entry too: the term's own address, then its peer for P2P or
+         * the MP2MP term's source prefix for P2MP, on the term's tunnel. The
+         * node prefers it, of the longer destination prefix. Entries the same
+         * overlap of several MP2MP terms yields are shared. The steps are
+         * undone if the request fails.
+         */
+        sai_status_t add_subnet_decap_overlap(
+            _In_ sai_object_id_t exact_oid,
+            _In_ const IpIpTunnelVPPData &exact,
+            _In_ sai_object_id_t mp2mp_oid,
+            _In_ const IpIpTunnelVPPData &mp2mp);
+
+        /**
+         * @brief Remove the overlap entries of a P2P, P2MP or MP2MP term (see
+         * add_subnet_decap_overlap()).
+         */
+        sai_status_t remove_subnet_decap_overlaps(_In_ sai_object_id_t term_oid);
+
+        bool has_subnet_decap_terms() const
+        {
+            SWSS_LOG_ENTER();
+
+            for (const auto &term : m_ipip_term_map) {
+                if (term.second.is_subnet_decap) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
          * @brief The VPP IPIP tunnels the encap nexthops of a tunnel use.
          */
         std::set<uint32_t> get_encap_vpp_tunnels(_In_ sai_object_id_t tunnel_oid) const;
@@ -992,6 +1028,22 @@ namespace saivs
 
         // IPIP tunnel ref count map
         std::unordered_map<IpIpTunnelKey, IpIpTunnelRef, IpIpTunnelKeyHash> m_ipip_tunnel_refcount;
+
+        // Subnet decap entry of a P2P or P2MP term overlapping MP2MP terms
+        struct SubnetDecapOverlap {
+            uint32_t vrf_id;
+            vpp_ip_addr_t dst;
+            uint8_t dst_len;
+            vpp_ip_addr_t src;
+            uint8_t src_len;
+            uint32_t sw_if_index;
+            uint8_t flags;
+            uint32_t refcount;
+        };
+        // "vrf dst/len src/len" -> entry
+        std::map<std::string, SubnetDecapOverlap> m_subnet_decap_overlaps;
+        // (P2P or P2MP term, MP2MP term) -> the key of their entry
+        std::map<std::pair<sai_object_id_t, sai_object_id_t>, std::string> m_subnet_decap_overlap_owners;
 
         // VPP IPIP tunnels with loopback packet action DROP. VPP resets the
         // action of a tunnel it deletes.
