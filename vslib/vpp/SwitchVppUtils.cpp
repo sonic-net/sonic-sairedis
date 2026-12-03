@@ -4,6 +4,9 @@
 
 #include "vppxlate/SaiVppXlate.h"
 
+#include <arpa/inet.h>
+
+#include <cstring>
 #include <map>
 #include <string>
 
@@ -248,4 +251,71 @@ bool saivs::sai_ip_address_equal(const sai_ip_address_t &a, const sai_ip_address
         return a.addr.ip4 == b.addr.ip4;
     }
     return memcmp(a.addr.ip6, b.addr.ip6, sizeof(a.addr.ip6)) == 0;
+}
+
+bool saivs::sai_ip_prefix_from_mask(
+    _In_ const sai_ip_address_t &addr,
+    _In_ const sai_ip_address_t &mask,
+    _Out_ sai_ip_prefix_t &prefix)
+{
+    SWSS_LOG_ENTER();
+
+    memset(&prefix, 0, sizeof(prefix));
+    if (addr.addr_family != mask.addr_family) {
+        return false;
+    }
+    prefix.addr_family = addr.addr_family;
+    if (addr.addr_family == SAI_IP_ADDR_FAMILY_IPV4) {
+        uint32_t host = ~ntohl(mask.addr.ip4);
+        if (host & (host + 1)) {
+            return false;
+        }
+        prefix.addr.ip4 = addr.addr.ip4;
+        prefix.mask.ip4 = mask.addr.ip4;
+        return true;
+    }
+    if (addr.addr_family != SAI_IP_ADDR_FAMILY_IPV6) {
+        return false;
+    }
+    bool in_host = false;
+    for (size_t i = 0; i < sizeof(mask.addr.ip6); i++) {
+        uint8_t host = static_cast<uint8_t>(~mask.addr.ip6[i]);
+        if ((in_host && host != 0xff) || (host & (host + 1))) {
+            return false;
+        }
+        in_host = in_host || host != 0;
+    }
+    memcpy(prefix.addr.ip6, addr.addr.ip6, sizeof(prefix.addr.ip6));
+    memcpy(prefix.mask.ip6, mask.addr.ip6, sizeof(prefix.mask.ip6));
+    return true;
+}
+
+uint8_t saivs::sai_ip_prefix_len(_In_ const sai_ip_prefix_t &prefix)
+{
+    SWSS_LOG_ENTER();
+
+    if (prefix.addr_family == SAI_IP_ADDR_FAMILY_IPV4) {
+        return static_cast<uint8_t>(__builtin_popcount(prefix.mask.ip4));
+    }
+    uint8_t len = 0;
+    for (size_t i = 0; i < sizeof(prefix.mask.ip6); i++) {
+        len = static_cast<uint8_t>(len + __builtin_popcount(prefix.mask.ip6[i]));
+    }
+    return len;
+}
+
+void saivs::sai_ip_prefix_to_vpp_ip_addr(_In_ const sai_ip_prefix_t &prefix, _Out_ vpp_ip_addr_t &addr)
+{
+    SWSS_LOG_ENTER();
+
+    sai_ip_address_t ip;
+    memset(&ip, 0, sizeof(ip));
+    ip.addr_family = prefix.addr_family;
+    if (prefix.addr_family == SAI_IP_ADDR_FAMILY_IPV4) {
+        ip.addr.ip4 = prefix.addr.ip4;
+    } else {
+        memcpy(ip.addr.ip6, prefix.addr.ip6, sizeof(ip.addr.ip6));
+    }
+    memset(&addr, 0, sizeof(addr));
+    sai_ip_address_t_to_vpp_ip_addr_t(ip, addr);
 }

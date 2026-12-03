@@ -4613,6 +4613,7 @@ int vpp_sonic_ext_subnet_decap_add_del(bool is_add, uint32_t vrf_id,
 
     S (mp);
     WR (ret);
+    ret = vpp_normalize_ret(ret, !is_add, __func__);
 
     if (ret) {
         SAIVPP_ERROR("%s failed(%d) is_add %d vrf %u dst/%u src/%u sw_if_index %u flags 0x%x",
