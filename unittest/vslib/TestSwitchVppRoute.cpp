@@ -336,7 +336,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedLastOwnerTunnelDeleteRestoresVrfDeca
     auto mapper = addVrfEncapMapper();
     auto tunnel = addVxlanTunnel("192.168.101.13", mapper);
     const sai_mac_t mac1 = {0x02, 0x00, 0x00, 0x00, 0x03, 0x01};
-    auto nh1 = addEncapNextHop(tunnel, "192.168.102.13", mac1);
+    auto nh1 = addEncapNextHop(tunnel, "192.168.102.13", mac1, 4000);
     ASSERT_EQ(1u, vppMock().interfaces.size());
 
     vppMock().vxlanTunnelDelResult = -1;
@@ -359,8 +359,8 @@ TEST_F(SwitchVppSharedVxlanEncapTest, RefcountsVrfDecapAcrossSharedMapperNextHop
 
     const sai_mac_t mac1 = {0x02, 0x00, 0x00, 0x00, 0x02, 0x01};
     const sai_mac_t mac2 = {0x02, 0x00, 0x00, 0x00, 0x02, 0x02};
-    auto nh1 = addEncapNextHop(tunnel, "192.168.102.13", mac1);
-    auto nh2 = addEncapNextHop(tunnel, "192.168.102.13", mac2);
+    auto nh1 = addEncapNextHop(tunnel, "192.168.102.13", mac1, 4000);
+    auto nh2 = addEncapNextHop(tunnel, "192.168.102.13", mac2, 4000);
 
     EXPECT_EQ(1u, vppCallsTo("vpp_vxlan_tunnel_add_del").size());
     EXPECT_EQ(1u, vppMock().interfaceCreates);
@@ -375,6 +375,29 @@ TEST_F(SwitchVppSharedVxlanEncapTest, RefcountsVrfDecapAcrossSharedMapperNextHop
     EXPECT_TRUE(vppMock().interfaces.empty());
     ASSERT_EQ(1u, vppCallsTo("vpp_vxlan_tunnel_add_del").size());
     EXPECT_FALSE(vppCallsTo("vpp_vxlan_tunnel_add_del")[0].flag);
+}
+
+TEST_F(SwitchVppSharedVxlanEncapTest, DistinctRemoteEndpointsShareAVrfDecapBridge)
+{
+    auto mapper = addVrfEncapMapper();
+    auto tunnel = addVxlanTunnel("192.168.101.13", mapper);
+    const sai_mac_t mac = {0x02, 0x00, 0x00, 0x00, 0x05, 0x01};
+    auto nh1 = addEncapNextHop(tunnel, "192.168.102.13", mac, 4000);
+    auto nh2 = addEncapNextHop(tunnel, "192.168.102.14", mac, 4000);
+
+    ASSERT_EQ(2u, vppCallsTo("vpp_vxlan_tunnel_add_del").size());
+    ASSERT_EQ(1u, vppMock().interfaces.size());
+    auto joins = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index");
+    ASSERT_EQ(2u, joins.size());
+    EXPECT_EQ(joins[0].id, joins[1].id);
+    EXPECT_NE(0u, joins[0].sub_id);
+    EXPECT_EQ(joins[0].sub_id, joins[1].sub_id);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh1)));
+    EXPECT_TRUE(vppCallsTo("delete_bvi_interface").empty());
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh2)));
+    EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface").size());
+    EXPECT_TRUE(vppMock().interfaces.empty());
 }
 
 TEST_F(SwitchVppSharedVxlanEncapTest, FailedMacRestoreKeepsSharedVrfDecapForRetry)

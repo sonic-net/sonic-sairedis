@@ -37,10 +37,9 @@ namespace saivs
         u_int32_t bd_id = 0;
         vpp_ip_addr_t bvi_addr;
         bool owns_local_receive = false;
+        uint16_t vxlan_port = 0;
 
-        // Host tap of the linux-cp pair giving the decap BVI a path to the
-        // kernel; empty when the BVI has none.
-        std::string decap_host_if;
+        bool shared_decap = false;
 
         // L2 VXLAN fields
         u_int32_t vni = 0;
@@ -153,7 +152,7 @@ namespace saivs
         /**
          * @brief Set VxLAN port.
          */
-        void set_vxlan_port(const sai_attribute_t* attr);
+        sai_status_t set_vxlan_port(const sai_attribute_t* attr);
 
         /**
          * @brief Create L2 VXLAN tunnel for EVPN.
@@ -343,13 +342,26 @@ namespace saivs
         std::string get_kernel_vrf(
             _In_ sai_object_id_t vr_oid);
 
-        sai_status_t create_decap_host_path(
-            _Inout_ TunnelVPPData& tunnel_data,
-            _In_ const char* hw_bvi_ifname);
+        // Private bridges include the tunnel index. P2MP tunnels and their
+        // wildcard term share the bridge for the local VTEP, VNI and VRF.
+        using VxlanDecapKey = std::tuple<std::string, uint32_t, sai_object_id_t, uint32_t>;
+        struct VxlanDecapBridge {
+            std::shared_ptr<IpVrfInfo> ip_vrf;
+            std::string host_if;
+            uint32_t vni = 0;
+            uint32_t bd_id = 0;
+            size_t tunnel_count = 0;
+            bool has_bvi = false;
+            bool has_bridge_domain = false;
+        };
+        std::map<VxlanDecapKey, VxlanDecapBridge> m_vxlan_decap_bridges;
 
-        void remove_decap_host_path(
-            _Inout_ TunnelVPPData& tunnel_data,
-            _In_ const char* hw_bvi_ifname);
+        static VxlanDecapKey vxlan_decap_key(const TunnelVPPData& tunnel_data, bool shared);
+        sai_status_t create_vxlan_decap_bridge(VxlanDecapBridge& bridge, bool shared);
+        bool remove_vxlan_decap_bridge(VxlanDecapBridge& bridge);
+        sai_status_t create_decap_host_path(VxlanDecapBridge& bridge, const char* hw_bvi_ifname);
+        void remove_decap_host_path(VxlanDecapBridge& bridge, const char* hw_bvi_ifname);
+
         struct VxlanEncapEntry {
             L2TunnelKey key;
             vpp_vxlan_tunnel_t req;
@@ -413,9 +425,13 @@ namespace saivs
         sai_status_t remove_l2_vxlan_tunnel(
             _In_ std::map<L2TunnelKey, L2Tunnel>::iterator it);
 
-        // Map from an L3 VNET decap map-entry (VNI -> Virtual Router) OID to the
-        // VPP decap objects installed for each VXLAN VTEP.
-        std::unordered_map<sai_object_id_t, std::vector<TunnelVPPData>> m_vxlan_decap_term_map;
+        struct VxlanDecapTerm {
+            TunnelVPPData active;
+            // If a port change fails, retain the temporary tunnel for cleanup or retry.
+            TunnelVPPData replacement;
+        };
+        // Map an L3 VNET decap entry (VNI -> Virtual Router) to its term per VTEP.
+        std::unordered_map<sai_object_id_t, std::vector<VxlanDecapTerm>> m_vxlan_decap_term_map;
 
         // Refcount for the VRF0 local-receive route of a secondary VTEP IP,
         // keyed by the VTEP address. Multiple decap terms (different VNIs) can
@@ -443,7 +459,11 @@ namespace saivs
                         _In_ const SaiObject* map_entry_obj);
 
         // Tear down one VTEP decap installed by create_vxlan_decap_term.
-        sai_status_t remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data);
+        sai_status_t remove_vxlan_decap_term(_Inout_ VxlanDecapTerm& term);
+        static vpp_vxlan_tunnel_t vxlan_decap_term_request(const TunnelVPPData& data);
+        sai_status_t program_vxlan_decap_term_tunnel(TunnelVPPData& data);
+        sai_status_t remove_vxlan_decap_term_tunnel(TunnelVPPData& data);
+        sai_status_t update_vxlan_decap_term_port(VxlanDecapTerm& term, uint16_t port);
 
         // Add/remove a VRF0 (underlay) local-receive route for a secondary VTEP
         // IP so outer VXLAN packets to it are punted to vxlan-input.
@@ -465,7 +485,7 @@ namespace saivs
                         _In_ uint32_t vni,
                         _In_ sai_object_id_t vr_oid);
 
-        void remove_nexthop_vxlan_decap_for_map_entry(
+        sai_status_t remove_nexthop_vxlan_decap_for_map_entry(
                         _In_ const std::string& serializedObjectId);
 
         sai_status_t acquire_shared_vxlan_encap(
@@ -523,7 +543,8 @@ namespace saivs
                         _In_  const uint8_t* inner_dst_mac = nullptr);
 
         sai_status_t create_vpp_vxlan_decap(
-                        _Out_ TunnelVPPData& tunnel_data);
+                        _Inout_ TunnelVPPData& tunnel_data,
+                        _In_ bool shared);
 
         sai_status_t remove_vpp_vxlan_decap(
                         _In_ TunnelVPPData& tunnel_data);

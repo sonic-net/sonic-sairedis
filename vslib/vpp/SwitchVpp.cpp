@@ -2850,7 +2850,7 @@ sai_status_t SwitchVpp::set_dispatch(
                 }
             case SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT:
                 {
-                    m_tunnel_mgr.set_vxlan_port(attr);
+                    CHECK_STATUS(m_tunnel_mgr.set_vxlan_port(attr));
                     break;
                 }
             case SAI_SWITCH_ATTR_NAT_ENABLE:
@@ -3873,7 +3873,8 @@ sai_status_t SwitchVpp::set_acl_capabilities()
     m_egress_acl_action_list = {
         SAI_ACL_ACTION_TYPE_PACKET_ACTION,
         SAI_ACL_ACTION_TYPE_COUNTER,
-        SAI_ACL_ACTION_TYPE_MIRROR_EGRESS
+        SAI_ACL_ACTION_TYPE_MIRROR_EGRESS,
+        SAI_ACL_ACTION_TYPE_SET_INNER_SRC_MAC
     };
 
     sai_attribute_t attr;

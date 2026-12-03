@@ -406,7 +406,7 @@ int __wrap_l2fib_flush_bd(uint32_t bd_id)
 /*
  * L2 VXLAN tunnels: name is the sw_if_index, id the bridge domain, sub_id the
  * split horizon group, flag enable. vpp_vxlan_tunnel_add_del: id is the VNI,
- * sub_id the sw_if_index a create hands out.
+ * sub_id the sw_if_index a create hands out, and name the local UDP port.
  */
 int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uint32_t *sw_if_index)
 {
@@ -416,7 +416,8 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
     char dst[INET6_ADDRSTRLEN];
     vpp_ip_addr_t_to_string(&tunnel->src_address, src, sizeof(src));
     vpp_ip_addr_t_to_string(&tunnel->dst_address, dst, sizeof(dst));
-    std::string key = std::string(src) + "|" + dst + "|" + std::to_string(tunnel->vni);
+    const auto port = std::to_string(tunnel->src_port);
+    std::string key = std::string(src) + "|" + dst + "|" + std::to_string(tunnel->vni) + "|" + port;
 
     if (is_add)
     {
@@ -438,7 +439,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
         vppMock().activeVxlanTunnels.erase(key);
     }
 
-    vppMock().calls.push_back({"vpp_vxlan_tunnel_add_del", "", tunnel->vni, is_add ? *sw_if_index : 0, is_add});
+    vppMock().calls.push_back({"vpp_vxlan_tunnel_add_del", port, tunnel->vni, is_add ? *sw_if_index : 0, is_add});
     return 0;
 }
 
@@ -4537,15 +4538,95 @@ TEST_F(SwitchVppTunnelNexthop, DecapTermOfAVirtualRouterWithNoRouterInterfaceRou
     EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnels[0].sub_id));
 }
 
-TEST_F(SwitchVppTunnelNexthop, NexthopDecapBvisRouteInBothAddressFamilies)
+TEST_F(SwitchVppTunnelNexthop, LateVxlanPortChangeMovesTheExistingReceiveTerm)
+{
+    vppMock().rejectDuplicateVxlanTunnels = true;
+    sai_object_id_t decapEntry = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &decapEntry));
+    const auto initial = vppCallsTo("vpp_vxlan_tunnel_add_del");
+    ASSERT_EQ(1u, initial.size());
+    EXPECT_EQ("4789", initial[0].name);
+    const auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(1u, bvis.size());
+
+    sai_attribute_t port{};
+    port.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    port.value.u16 = 13330;
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &port));
+
+    const auto changed = vppCallsTo("vpp_vxlan_tunnel_add_del");
+    ASSERT_EQ(2u, changed.size());
+    EXPECT_EQ(2000u, changed[0].id);
+    EXPECT_EQ("13330", changed[0].name);
+    EXPECT_TRUE(changed[0].flag);
+    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(changed[0].sub_id));
+    EXPECT_EQ("4789", changed[1].name);
+    EXPECT_FALSE(changed[1].flag);
+    const auto joins = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index", std::to_string(changed[0].sub_id));
+    ASSERT_EQ(1u, joins.size());
+    EXPECT_EQ(bvis[0].id, joins[0].id);
+    EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
+    EXPECT_TRUE(vppCallsTo("delete_bvi_interface").empty());
+
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
+    const auto removed = vppCallsTo("vpp_vxlan_tunnel_add_del");
+    ASSERT_EQ(1u, removed.size());
+    EXPECT_EQ("13330", removed[0].name);
+    EXPECT_FALSE(removed[0].flag);
+    EXPECT_TRUE(vppMock().activeVxlanTunnels.empty());
+}
+
+TEST_F(SwitchVppTunnelNexthop, FailedVxlanPortChangeCanBeRetried)
+{
+    vppMock().rejectDuplicateVxlanTunnels = true;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+    sai_attribute_t port{};
+    port.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    port.value.u16 = 13330;
+    const auto switchId = sai_serialize_object_id(m_switchId);
+
+    vppMock().vxlanTunnelDelResult = -1;
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(SAI_OBJECT_TYPE_SWITCH, switchId, &port));
+    EXPECT_EQ(2u, vppMock().activeVxlanTunnels.size());
+
+    vppMock().vxlanTunnelDelResult = 0;
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, switchId, &port));
+    const auto calls = vppCallsTo("vpp_vxlan_tunnel_add_del");
+    ASSERT_EQ(1u, calls.size());
+    EXPECT_EQ("4789", calls[0].name);
+    EXPECT_FALSE(calls[0].flag);
+    EXPECT_EQ(1u, vppMock().activeVxlanTunnels.size());
+
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, switchId, &port));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+}
+
+TEST_F(SwitchVppTunnelNexthop, NexthopWithoutVniProgramsOnlyTheVrfsUsedByRoutes)
 {
     sai_object_id_t nh;
-
-    // without a VNI of its own the next hop gets a tunnel per mapped VNI
     ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(0, nh));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+    EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
+
+    createIpv4Route(m_vrA, "192.0.2.0", "255.255.255.0", nh);
+    auto tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
+    ASSERT_EQ(1u, tunnels.size());
+    EXPECT_EQ(1000u, tunnels[0].id);
+
+    createIpv4Route(m_vrA, "192.0.3.0", "255.255.255.0", nh);
+    EXPECT_EQ(1u, vppCallsTo("vpp_vxlan_tunnel_add_del").size());
+
+    createIpv4Route(m_vrB, "192.0.2.0", "255.255.255.0", nh);
+    tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
+    ASSERT_EQ(2u, tunnels.size());
+    EXPECT_EQ(2000u, tunnels[1].id);
 
     auto bvis = vppCallsTo("create_bvi_interface");
-
     ASSERT_EQ(2u, bvis.size());
 
     for (auto& created: bvis)
@@ -4755,10 +4836,9 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
 
     auto bvis = vppCallsTo("create_bvi_interface");
 
-    ASSERT_EQ(2u, bvis.size());
+    ASSERT_EQ(1u, bvis.size());
 
-    std::string nhBvi = "bvi" + std::to_string(bvis[0].id);
-    std::string termBvi = "bvi" + std::to_string(bvis[1].id);
+    std::string bvi = "bvi" + std::to_string(bvis[0].id);
     uint32_t table = tableOf(m_vrB);
 
     for (const auto& created : bvis)
@@ -4776,6 +4856,7 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
 
     ASSERT_EQ(1u, bridged.size());
     EXPECT_EQ(bvis[0].id, bridged[0].id);
+    EXPECT_NE(0u, bridged[0].sub_id);
     EXPECT_TRUE(bridged[0].flag);
 
     vppMock().calls.clear();
@@ -4788,14 +4869,13 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
     vppMock().calls.clear();
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
-    EXPECT_TRUE(vppCallsTo("delete_bvi_interface", nhBvi).empty());
-    EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface", termBvi).size());
+    EXPECT_TRUE(vppCallsTo("delete_bvi_interface", bvi).empty());
     EXPECT_TRUE(g_vxlanTunnelDecapAny.at(recreated_sw_if));
 
     vppMock().calls.clear();
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(encapEntry)));
-    EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface", nhBvi).size());
+    EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface", bvi).size());
 
     uint32_t reverted_sw_if = 0;
 

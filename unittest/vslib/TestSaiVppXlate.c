@@ -83,11 +83,25 @@ int __wrap_vl_socket_client_read(int wait)
         reply.retval = htonl((uint32_t)reply_status);
         reply.sw_if_index = htonl(139);
         vl_api_create_subif_reply_t_handler(&reply);
-    } else {
-        assert(ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF);
+    } else if (ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF) {
         vl_api_delete_subif_reply_t reply = {0};
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_delete_subif_reply_t_handler(&reply);
+    } else if (ntohs(request->_vl_msg_id) == l2_msg_id_base + VL_API_BVI_CREATE) {
+        vl_api_bvi_create_t *create = request_message;
+        vl_api_bvi_create_reply_t reply = {0};
+        reply.context = create->context;
+        reply.retval = (i32) htonl((uint32_t)reply_status);
+        reply.sw_if_index = htonl(149);
+        vl_api_bvi_create_reply_t_handler(&reply);
+    } else {
+        assert(ntohs(request->_vl_msg_id) == l2_msg_id_base + VL_API_BVI_DELETE);
+        vl_api_bvi_delete_t *del = request_message;
+        assert(ntohl(del->sw_if_index) == 149);
+        vl_api_bvi_delete_reply_t reply = {0};
+        reply.context = del->context;
+        reply.retval = (i32) htonl((uint32_t)reply_status);
+        vl_api_bvi_delete_reply_t_handler(&reply);
     }
     free(request_message);
     request_message = NULL;
@@ -108,7 +122,7 @@ void saivpp_log_error(const char *func, const char *fmt, ...)
     va_end(args);
 }
 
-static int test_subinterface_cache(void)
+static int test_interface_cache(void)
 {
     socket_client_main_t socket = {0};
     socket.socket_enable = 1;
@@ -150,12 +164,32 @@ static int test_subinterface_cache(void)
     assert(get_swif_idx(&vat_main, "bobm16.50") == (u32)~0);
     assert(count_unlocked_cache_locks() == 2);
 
+    l2_msg_id_base = 1000;
+    uint8_t mac[6] = {0x02, 0, 0, 0, 0, 1};
+    assert(create_bvi_interface(mac, 4096) == -5);
+    assert(get_swif_idx(&vat_main, "bvi4096") == UINT32_MAX);
+
+    reply_status = 0;
+    assert(create_bvi_interface(mac, 4096) == 0);
+    assert(get_swif_idx(&vat_main, "bvi4096") == 149);
+    assert(strcmp((char *)hash_get(interface_name_by_sw_index, 149)[0], "bvi4096") == 0);
+
+    reply_status = -5;
+    assert(delete_bvi_interface("bvi4096") == -5);
+    assert(get_swif_idx(&vat_main, "bvi4096") == 149);
+
+    reply_status = 0;
+    assert(delete_bvi_interface("bvi4096") == 0);
+    assert(get_swif_idx(&vat_main, "bvi4096") == UINT32_MAX);
+    assert(hash_get(interface_name_by_sw_index, 149) == NULL);
+    assert(count_unlocked_cache_locks() == 2);
+
     check_cache_locks = 0;
     hash_free(vat_main.sw_if_index_by_interface_name);
     hash_free(interface_name_by_sw_index);
     vec_free(parent);
     if (unlocked_cache_updates) {
-        fprintf(stderr, "%u of %u subinterface cache updates were not protected by both locks\n",
+        fprintf(stderr, "%u of %u interface cache updates were not protected by both locks\n",
                 unlocked_cache_updates, cache_updates);
         return 10;
     }
@@ -301,5 +335,5 @@ int main(void)
     if (!vat_main.result_ready || vat_main.retval)
         return 15;
 
-    return test_subinterface_cache();
+    return test_interface_cache();
 }
