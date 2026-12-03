@@ -264,6 +264,11 @@ struct VppMock
     std::set<std::pair<std::string, int>> encapTtlFailures;
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
+    // When true, vpp_vxlan_tunnel_add_del rejects duplicate (source, destination, VNI) adds
+    bool rejectDuplicateVxlanTunnels = false;
+    std::set<std::string> activeVxlanTunnels;
+    int vxlanTunnelDelResult = 0;
+    int nbrAddDelResult = 0;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
