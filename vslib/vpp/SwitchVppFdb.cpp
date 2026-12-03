@@ -2619,14 +2619,51 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
 
     if (attr_v4 != NULL)
     {
-        sai_attribute_t cur;
-        cur.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
-        bool was_up = (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_obj_id, 1, &cur) != SAI_STATUS_SUCCESS) ||
-                      cur.value.booldata;
+        sai_attribute_t previous_attr{};
+        previous_attr.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+        bool previous = get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_obj_id,
+                1, &previous_attr) != SAI_STATUS_SUCCESS || previous_attr.value.booldata;
+        bool desired = attr_v4->value.booldata;
+        bool ospf_changed = previous != desired && m_ospf4_trap_active;
+        uint32_t table_id = 0;
 
-        CHECK_STATUS(vpp_set_bvi_admin_state(hwif_name, attr_v4, was_up));
+        if (ospf_changed)
+        {
+            if (!vpp_ospf_rif_table(rif_obj_id, table_id))
+            {
+                return SAI_STATUS_FAILURE;
+            }
+            CHECK_STATUS(vpp_set_ospf_rif_state(
+                    hwif_name, table_id, false, desired));
+        }
 
-        set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_v4);
+        sai_status_t v4_status = vpp_set_bvi_admin_state(hwif_name, attr_v4, previous);
+        bool admin_state_applied = v4_status == SAI_STATUS_SUCCESS;
+        if (admin_state_applied)
+        {
+            v4_status = set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_v4);
+        }
+
+        if (v4_status != SAI_STATUS_SUCCESS)
+        {
+            if (admin_state_applied && previous != desired)
+            {
+                sai_attribute_t restore_attr{};
+                restore_attr.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+                restore_attr.value.booldata = previous;
+                if (vpp_set_bvi_admin_state(
+                        hwif_name, &restore_attr, desired) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to restore the IPv4 admin state on %s", hwif_name);
+                }
+            }
+            if (ospf_changed && vpp_set_ospf_rif_state(
+                    hwif_name, table_id, false, previous) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore OSPFv2 receive state on %s", hwif_name);
+            }
+            return v4_status;
+        }
     }
 
     // Apply the loopback (hairpin) packet action on the BVI, so a VLAN RIF is
@@ -2650,6 +2687,13 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
         bool desired = attr_v6->value.booldata;
         bool receive = desired && m_dhcp6_trap_active && m_dhcp6_trap_copy;
         bool ownership_changed = previous != desired;
+        bool ospf_changed = ownership_changed && m_ospf6_trap_active;
+        uint32_t ospf_table = 0;
+
+        if (ospf_changed && !vpp_ospf_rif_table(rif_obj_id, ospf_table))
+        {
+            return SAI_STATUS_FAILURE;
+        }
 
         if (ownership_changed && desired)
         {
@@ -2666,9 +2710,30 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
             return SAI_STATUS_FAILURE;
         }
 
+        if (ospf_changed && vpp_set_ospf_rif_state(
+                hwif_name, ospf_table, true, desired) != SAI_STATUS_SUCCESS)
+        {
+            if (vpp_dhcp6_mroute(hwif_name,
+                    previous && m_dhcp6_trap_active && m_dhcp6_trap_copy) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif_name);
+            }
+            if (ownership_changed && desired &&
+                    vpp_rif_ip6_enable_disable(hwif_name, false) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif_name);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+
         if (ownership_changed && !desired &&
                 vpp_rif_ip6_enable_disable(hwif_name, false) != SAI_STATUS_SUCCESS)
         {
+            if (ospf_changed && vpp_set_ospf_rif_state(
+                    hwif_name, ospf_table, true, previous) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore OSPFv3 receive state on %s", hwif_name);
+            }
             if (previous && m_dhcp6_trap_active && m_dhcp6_trap_copy &&
                     vpp_dhcp6_mroute(hwif_name, true) != 0)
             {
@@ -2708,6 +2773,11 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
                     previous && m_dhcp6_trap_active && m_dhcp6_trap_copy) != 0)
             {
                 SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif_name);
+            }
+            if (ospf_changed && vpp_set_ospf_rif_state(
+                    hwif_name, ospf_table, true, previous) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore OSPFv3 receive state on %s", hwif_name);
             }
             return persist_status;
         }
@@ -2807,6 +2877,8 @@ sai_status_t SwitchVpp::vpp_delete_bvi_interface(
     const char *hw_ifname;
     snprintf(hw_bviifname, sizeof(hw_bviifname), "bvi%u",vlan_id);
     hw_ifname = hw_bviifname;
+
+    CHECK_STATUS(vpp_remove_ospf_rif_routes(hw_ifname));
 
     if (vpp_dhcp6_mroute(hw_ifname, false) != 0)
     {
