@@ -3,6 +3,7 @@
 #include "vpp/SwitchVpp.h"
 #include "vpp/vppxlate/SaiIntfStats.h"
 #include "vpp/vppxlate/SaiAclStats.h"
+#include "vpp/vppxlate/SaiRouteStats.h"
 
 #include <array>
 #include <chrono>
@@ -27,7 +28,7 @@ struct VppRouteCall
     bool isAdd;
     bool isMultipath;
     uint32_t nextHopCount;
-    std::string nextHop;
+    std::vector<std::string> nextHops;
 };
 
 /**
@@ -167,6 +168,12 @@ struct VppMock
     // Results returned by ip_route_add_del(), consumed in call order.
     std::vector<int> ipRouteResults;
     std::vector<VppRouteCall> routeCalls;
+    // Run by ip_route_add_del_get_stats(), e.g. to count packets while a route
+    // is being updated.
+    std::function<void()> routeHook;
+    // Route counters per stats index, for vpp_route_stats_query() and
+    // vpp_route_stats_dump_all().
+    std::map<uint32_t, vpp_route_stats_t> routeStats;
     // Active FIB next hop sw_if_index list per (table, prefix)
     std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
 
