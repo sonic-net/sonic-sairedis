@@ -2201,14 +2201,15 @@ namespace saivs
             bool remote_fdb_forget(
                     _In_ const std::string &serializedObjectId);
 
-            // Program the remote FDB entries of a VLAN that are not in VPP
-            // yet, after one of its L2 tunnels is created.
+            // Sync every FDB entry of a VLAN, after one of its L2 tunnels is
+            // created.
             void remote_fdb_resync(
                     _In_ uint16_t vlan_id);
 
             // Delete the remote FDB entries on an L2 tunnel that is about to
             // be removed. The SAI entries stay, and are programmed again if
-            // their tunnel comes back.
+            // their tunnel comes back. One whose delete fails stays cached,
+            // so a later sync or delete still reaches the entry VPP keeps.
             bool remote_fdb_drop_tunnel(
                     _In_ uint32_t sw_if_index);
 
