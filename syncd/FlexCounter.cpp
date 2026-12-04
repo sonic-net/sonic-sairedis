@@ -4645,12 +4645,20 @@ std::shared_ptr<BaseCounterContext> FlexCounter::createCounterContext(
     }
     else if (context_name == COUNTER_TYPE_ICMP_ECHO_SESSION)
     {
-        // Native FlexCounter path for ICMP echo session stats, used when the
-        // platform does not support SAI selective counters for ICMP echo.
+        // Native FlexCounter polling path for ICMP echo session stats: syncd polls
+        // the SAI_OBJECT_TYPE_ICMP_ECHO_SESSION object directly via get_stats(_ext).
+        // orchagent (sonic-swss #4613) selects this path by writing
+        // ICMP_ECHO_SESSION_COUNTER_ID_LIST when the platform does not support the
+        // preferred "selective counter" model (dedicated SAI counter objects attached
+        // to the session); when it does, those counter objects are polled instead and
+        // this context is never created.
         auto context = std::make_shared<CounterContext<sai_icmp_echo_session_stat_t>>(
                 context_name, instance, SAI_OBJECT_TYPE_ICMP_ECHO_SESSION, m_vendorSai.get(), m_statsMode);
         context->always_check_supported_counters = true;
-        context->use_sai_stats_ext = true;
+        // Prefer sai_get_stats_ext, but allow platforms whose SAI does not implement it
+        // for ICMP echo sessions to fall back to sai_get_stats via sai.profile
+        // (SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0), mirroring the switch context.
+        context->use_sai_stats_ext = m_vendorSai->isIcmpEchoStatsExtSupported();
         return context;
     }
     else if (context_name == ATTR_TYPE_OTN_ATTENUATOR_ATTR)

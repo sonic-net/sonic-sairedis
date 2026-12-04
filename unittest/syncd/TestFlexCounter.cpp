@@ -2807,11 +2807,13 @@ TEST_F(FlexCounterTcpFallback, tcpFallbackWhenNoUnixSocket)
 }
 
 /*
- * ICMP echo session counters use the native FlexCounter path with
- * use_sai_stats_ext=true and always_check_supported_counters=true. The context
- * is exercised when the platform does not support SAI selective counters for
- * ICMP echo. The following tests exercise the supported / unsupported / clear
- * paths exclusively via getStatsExt (clearStats must never be called).
+ * ICMP echo session counters use the native FlexCounter path (syncd polls the
+ * ICMP echo session object directly) with use_sai_stats_ext=true and
+ * always_check_supported_counters=true. orchagent selects this path when the
+ * platform does not support the selective counter model. The following tests
+ * drive the supported / unsupported / clear paths exclusively via getStatsExt
+ * (clearStats must never be called); queryStatsCapability is mocked to fail to
+ * exercise the getSupportedCounters fallback.
  */
 TEST(FlexCounter, addRemoveCounterForIcmpEchoSession)
 {
