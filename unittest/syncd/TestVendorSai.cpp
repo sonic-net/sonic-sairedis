@@ -1850,6 +1850,26 @@ static sai_service_method_table_t test_services_no_switch_stats_ext = {
     profile_get_next_value
 };
 
+static const char* profile_get_value_no_icmp_echo_stats_ext(
+        _In_ sai_switch_profile_id_t profile_id,
+        _In_ const char* variable)
+{
+    SWSS_LOG_ENTER();
+
+    if (variable == NULL)
+        return NULL;
+
+    if (std::string(variable) == "SAI_STATS_EXT_ICMP_ECHO_SUPPORTED")
+        return "0";
+
+    return nullptr;
+}
+
+static sai_service_method_table_t test_services_no_icmp_echo_stats_ext = {
+    profile_get_value_no_icmp_echo_stats_ext,
+    profile_get_next_value
+};
+
 static const char* profile_get_value_no_st_capability(
         _In_ sai_switch_profile_id_t profile_id,
         _In_ const char* variable)
@@ -1886,6 +1906,24 @@ TEST(VendorSai, isSwitchStatsExtDisabledViaProfile)
     VendorSai sai;
     sai.apiInitialize(0, &test_services_no_switch_stats_ext);
     EXPECT_FALSE(sai.isSwitchStatsExtSupported());
+}
+
+TEST(VendorSai, isIcmpEchoStatsExtSupportedDefault)
+{
+    // isIcmpEchoStatsExtSupported() defaults to true when
+    // SAI_STATS_EXT_ICMP_ECHO_SUPPORTED key is absent from sai.profile
+    VendorSai sai;
+    sai.apiInitialize(0, &test_services);
+    EXPECT_TRUE(sai.isIcmpEchoStatsExtSupported());
+}
+
+TEST(VendorSai, isIcmpEchoStatsExtDisabledViaProfile)
+{
+    // SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0 in sai.profile disables
+    // sai_get_stats_ext for ICMP echo session objects, falling back to sai_get_stats
+    VendorSai sai;
+    sai.apiInitialize(0, &test_services_no_icmp_echo_stats_ext);
+    EXPECT_FALSE(sai.isIcmpEchoStatsExtSupported());
 }
 
 TEST(VendorSai, statsStCapabilityProfileKeyProcessed)
