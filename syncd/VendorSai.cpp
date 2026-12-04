@@ -189,8 +189,8 @@ sai_status_t VendorSai::apiInitialize(
     // falling back to sai_get_stats/sai_clear_stats.
     if (m_service_method_table.profile_get_value != nullptr)
     {
-        const char *icmpExtVal = m_service_method_table.profile_get_value(
-                0, "SAI_STATS_EXT_ICMP_ECHO_SUPPORTED");
+        const char *icmpExtVal = m_service_method_table.profile_get_value(0, "SAI_STATS_EXT_ICMP_ECHO_SUPPORTED");
+
         if (icmpExtVal != nullptr && std::string(icmpExtVal) == "0")
         {
             SWSS_LOG_NOTICE("SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0 in sai.profile,"
