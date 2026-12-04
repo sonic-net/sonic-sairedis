@@ -12,7 +12,7 @@
       "SAI/meta/saimetadatatest.c, generated but not compiled by this Make reference"
     ],
     "expected_exclusions_within_make_inventory": [],
-    "source_ownership": "Every reviewed main non-exec label/source pair must occur exactly once; a separate comparison checks the 365 unique Make sources.",
+    "source_ownership": "Every reviewed main non-exec label/source pair must occur exactly once; a separate comparison checks the 367 unique Make sources.",
     "target": "//:canonical_outputs"
   },
   "expected_generated_sources": [
@@ -182,6 +182,7 @@
       "syncd/NotificationHandler.cpp",
       "syncd/NotificationProcessor.cpp",
       "syncd/NotificationQueue.cpp",
+      "syncd/PollCycleGuard.cpp",
       "syncd/PortMap.cpp",
       "syncd/PortMapParser.cpp",
       "syncd/PortStateChangeHandler.cpp",
@@ -199,6 +200,7 @@
       "syncd/SwitchNotifications.cpp",
       "syncd/Syncd.cpp",
       "syncd/TimerWatchdog.cpp",
+      "syncd/UpdateLock.cpp",
       "syncd/VendorSai.cpp",
       "syncd/VidManager.cpp",
       "syncd/VirtualOidTranslator.cpp",
@@ -587,6 +589,7 @@
     "syncd/NotificationHandler.cpp",
     "syncd/NotificationProcessor.cpp",
     "syncd/NotificationQueue.cpp",
+    "syncd/PollCycleGuard.cpp",
     "syncd/PortMap.cpp",
     "syncd/PortMapParser.cpp",
     "syncd/PortStateChangeHandler.cpp",
@@ -606,6 +609,7 @@
     "syncd/SwitchNotifications.cpp",
     "syncd/Syncd.cpp",
     "syncd/TimerWatchdog.cpp",
+    "syncd/UpdateLock.cpp",
     "syncd/VendorSai.cpp",
     "syncd/VidManager.cpp",
     "syncd/VirtualOidTranslator.cpp",
@@ -875,7 +879,7 @@
       "saidump/Makefile.am": "73ef37408c951d51608d7759d1c9508868d4cfe4bebdbc01696d5bc31570b4e5",
       "saiplayer/Makefile.am": "df4811c28b163fa70615e3ab1f096fd04bc90d3d588a614470ab7321af8b99af",
       "saisdkdump/Makefile.am": "b2938b364b013ee86dc663e31a52529806107431b54b4cfac844c4ac482f08ea",
-      "syncd/Makefile.am": "7c9ef05266a3c03dc3924edeb6e734bdb980d9e39bd71de5103c63a18b1ae35a",
+      "syncd/Makefile.am": "e2103a87a9d71c627bb47560d192657db480eaa984823f97fcc6410b30ec7c94",
       "syncd/tests/Makefile.am": "9e535a80c8ae42131dfd6a4dcd5b793f55d29343e96ac143fa4c080bf4774a09",
       "tests/Makefile.am": "a59313a152cbde6be182b237806a7f027bde647a24f1a18b33c198caf3b2d2ba",
       "unittest/Makefile.am": "182ab7caafa6aa0152dc656f6cd71ae1db8c878c6bf8126e3235be7cbe24eaa7",
@@ -890,7 +894,7 @@
     }
   },
   "ownership_review": {
-    "method": "Derived the candidate from saved valid main non-exec aquery rows, then checked each pair against current cc_* srcs declarations, default source branches, generated-label mappings, and corresponding Make source variables.",
+    "method": "The saved source-owner artifact describes the baseline. The current contract adds two Syncd helpers reviewed against Make and Bazel declarations; no new compiler-action or aquery measurement is claimed.",
     "notes": [
       {
         "compiled_by": "//saidump:libsaidump",
@@ -1049,9 +1053,9 @@
       },
       "//syncd:libsyncd": {
         "build_file": "syncd/BUILD.bazel",
-        "expected_pair_count": 47,
+        "expected_pair_count": 49,
         "make_source_variable": "libSyncd_a_SOURCES",
-        "make_unique_source_count": 47,
+        "make_unique_source_count": 49,
         "makefile": "syncd/Makefile.am"
       },
       "//syncd:libsyncd_request_shutdown": {
@@ -1196,7 +1200,7 @@
       "saidump/BUILD.bazel": "d9308b2d8a8599c282e6c5834c3b996e06d0e3bda53dc2da129de323ffbd5454",
       "saiplayer/BUILD.bazel": "1a25cef00f66fe3424c734cee06efc22a9406b1a9492fa2c9c219ad42156409c",
       "saisdkdump/BUILD.bazel": "e20bf9390e2f590a9c4b7eea48a2930c67e38818a9ce8fb657a7ae7a933ee85f",
-      "syncd/BUILD.bazel": "ea0fd2476b9d955d24ef35b3e8f66f802a708ce5e9ec821fc26196227eea87cd",
+      "syncd/BUILD.bazel": "5c92a84428f27fa9274fd424a208e7aff6c7512cdb0db2295e1cea7a01bf543e",
       "syncd/tests/BUILD.bazel": "d507b4f0b4197ee32ccd48b292b3482d5e644b5b4fe3c3a5a6bdaa8aace9abdd",
       "tests/BUILD.bazel": "6d6635693050891fea997ac435fcb48ffca0446356b1a42bd41f3fc76ad875bc",
       "unittest/lib/BUILD.bazel": "845cb3ea61d59645c8f84842b7f85e45c5536979f6a840bf83dee10477ad5fbb",
@@ -1208,7 +1212,7 @@
       "unittest/vslib/BUILD.bazel": "4f89c1a3f8370202a62ea3f9be6ed909c06bf9db494c0b430cd142083aa71579",
       "vslib/BUILD.bazel": "4636a39cc050f4e1ece183488d2311f362c3a92f0b8e3d931413b676aecce05e"
     },
-    "reviewed_pairs_sha256": "9121ba108a5b699e7ce1c8c0d4ea5a5d5188f6130197bd9b1306c4fc2541e258",
+    "reviewed_pairs_sha256": "caaa8f4718294e9d9bfb91b3f740e352171bfa7d893367403b305dfc9cb9a7c1",
     "safe_rows_artifact_name": "sairedis-bazel-source-owners.json",
     "safe_rows_sha256": "8d66ee69df52415cc2f8eb3d460c586a959a8c5f91d2cc209be8e47fa4ba497d",
     "scope_exclusions": [
@@ -1223,16 +1227,22 @@
     "external/sai+/meta/saiserialize.c": "SAI/meta/saiserialize.c"
   },
   "reference": {
-    "artifact_kind": "Measured Make compiler-action source summary",
-    "artifact_name": "sairedis-make-source-summary.json",
-    "compiler_action_count": 374,
-    "configuration_probe_actions": 35,
-    "distinct_source_count": 365,
-    "evidence_url": "https://gist.github.com/securely1g/a0401a3ae7f432bc3ff66db1eaa151c0/b2e1baf91f1b703283627706a271a52bfbda2439",
+    "artifact_kind": "Reviewed source contract extending the measured baseline",
+    "baseline_measured_reference": {
+      "artifact_kind": "Measured Make compiler-action source summary",
+      "artifact_name": "sairedis-make-source-summary.json",
+      "compiler_action_count": 374,
+      "configuration_probe_actions": 35,
+      "distinct_source_count": 365,
+      "evidence_url": "https://gist.github.com/securely1g/a0401a3ae7f432bc3ff66db1eaa151c0/b2e1baf91f1b703283627706a271a52bfbda2439",
+      "label_count": 39,
+      "label_source_pair_count": 373,
+      "sha256": "996f84e12189eff724a4b1ec006a3a029018eed77700515fba53fa11e1a2c18c",
+      "source_commit": "c41b95c073a9deed76eae780c2cb8d25e11cb893"
+    },
+    "distinct_source_count": 367,
     "label_count": 39,
-    "label_source_pair_count": 373,
-    "sha256": "996f84e12189eff724a4b1ec006a3a029018eed77700515fba53fa11e1a2c18c",
-    "source_commit": "c41b95c073a9deed76eae780c2cb8d25e11cb893"
+    "label_source_pair_count": 375
   },
   "schema_version": 2
 }
