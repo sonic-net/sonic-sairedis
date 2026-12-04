@@ -3589,7 +3589,8 @@ TEST(FlexCounter, failedPollsCountAndCleanUp)
         for (uint32_t i = 0; i < number_of_counters; i++)
         {
             counters[i] = (i + 1) * 100;
-              return SAI_STATUS_SUCCESS;
+        }
+        return SAI_STATUS_SUCCESS;
     };
 
     sai->mock_bulkGetStats = [](sai_object_id_t, sai_object_type_t, uint32_t,
