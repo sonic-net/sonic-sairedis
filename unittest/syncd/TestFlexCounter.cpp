@@ -1,5 +1,7 @@
 #include "FlexCounter.h"
 #include "FlexCounterManager.h"
+#include "DisabledRedisClient.h"
+#include "VirtualOidTranslator.h"
 #include "VendorSaiOptions.h"
 #include "sai_serialize.h"
 #include "MockableSaiInterface.h"
@@ -5583,6 +5585,7 @@ namespace
             }
             gate.read(rid, 1, false);
         };
+        const auto portVid = generateOids(1, SAI_OBJECT_TYPE_PORT).front();
         const auto portRid = static_cast<sai_object_id_t>(0x10000000000f);
         std::atomic<uint32_t> replacementCalls{0};
         vendor->mock_queryStatsCapability = [=](sai_object_id_t, sai_object_type_t,
@@ -5643,8 +5646,8 @@ namespace
             {
                 if (attrs[0].id == SAI_PORT_SERDES_ATTR_PORT_ID)
                 {
-                    attrs[0].value.oid = portRid;
-                    return SAI_STATUS_SUCCESS;
+                    ADD_FAILURE() << "Unexpected PORT_SERDES PORT_ID GET";
+                    return SAI_STATUS_FAILURE;
                 }
                 if (attrs[0].id == SAI_PORT_SERDES_ATTR_TX_FIR_COUNT)
                 {
@@ -5654,6 +5657,7 @@ namespace
             }
             if (serdes && objectType == SAI_OBJECT_TYPE_PORT && attrs[0].id == SAI_PORT_ATTR_HW_LANE_LIST)
             {
+                EXPECT_EQ(rid, portRid);
                 attrs[0].value.u32list.count = 1;
                 return SAI_STATUS_BUFFER_OVERFLOW;
             }
@@ -5697,12 +5701,16 @@ namespace
         swss::Table mapping(&db, "COUNTERS_PORT_SERDES_ID_TO_PORT_ID_MAP");
         table.del(toOid(vid));
         table.del(toOid(otherVid));
+        std::shared_ptr<VirtualOidTranslator> translator;
         if (serdes)
         {
-            mapping.set("", {{toOid(vid), toOid(portRid)}, {toOid(otherVid), toOid(portRid)}});
+            translator = std::make_shared<VirtualOidTranslator>(
+                    std::make_shared<DisabledRedisClient>(), nullptr, vendor);
+            translator->insertRidAndVid(portRid, portVid);
+            mapping.set("", {{toOid(vid), toOid(portVid)}, {toOid(otherVid), toOid(portVid)}});
         }
         test_syncd::mockVidManagerObjectTypeQuery(type);
-        FlexCounter fc("specialized_replacement", vendor, "COUNTERS_DB");
+        FlexCounter fc("specialized_replacement", vendor, "COUNTERS_DB", false, translator);
         fc.addCounterPlugin({{POLL_INTERVAL_FIELD, "60000"}, {STATS_MODE_FIELD, STATS_MODE_READ},
                 {FLEX_COUNTER_STATUS_FIELD, "disable"}});
         const std::vector<swss::FieldValueTuple> values = {{
@@ -5800,7 +5808,7 @@ namespace
         table.del("TIME_STAMP");
         if (serdes)
         {
-            table.del(toOid(portRid));
+            table.del(toOid(portVid));
             mapping.del("");
         }
     }
