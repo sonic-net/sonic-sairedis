@@ -10,6 +10,7 @@
 #include "TunnelManager.h"
 #include "SwitchVppNexthop.h"
 #include "SwitchVppAcl.h"
+#include "VppAclInterfacePolicy.h"
 #include "SwitchVppPbh.h"
 #include "SwitchVppTrim.h"
 #include "SwitchVppPolicer.h"
@@ -18,6 +19,7 @@
 #include "CRMTracker.h"
 #include "PortConfigMap.h"
 #include "VppInterfaceRegistry.h"
+#include "VppTransaction.h"
 
 #include "vppxlate/SaiVppXlate.h"
 #include "vppxlate/SaiRouteStats.h"
@@ -34,6 +36,7 @@
 #include <queue>
 #include <set>
 #include <string>
+#include <tuple>
 
 #define BFD_MUTEX std::lock_guard<std::mutex> lock(bfdMapMutex);
 
@@ -126,6 +129,97 @@ namespace saivs
             virtual sai_status_t refresh_port_oper_speed(
                     _In_ sai_object_id_t port_id) override;
 
+        protected:
+
+            virtual sai_status_t queryDebugCounterCapability(
+                    _In_ sai_attr_id_t attr_id,
+                    _Inout_ sai_s32_list_t *enum_values_capability) override;
+
+            virtual sai_status_t queryPortStatsCapability(
+                    _Inout_ sai_stat_capability_list_t *stats_capability) override;
+
+        private: // debug (configurable drop) counters, SwitchVppDebugCounter.cpp
+
+            struct VppDebugCounter
+            {
+                uint32_t index;
+
+                int32_t type;
+
+                // Stats segment leaf names under /sonic-ext/drop-reason/.
+                std::set<std::string> reasons;
+
+                // Raw VPP count per reason and sw_if_index when the reason was
+                // added or the counter last cleared, so that each reason counts
+                // only its drops since.
+                std::map<std::string, std::map<uint32_t, uint64_t>> base;
+
+                // Per sw_if_index, what reasons since removed had counted, so
+                // that removing a reason does not lower the count.
+                std::map<uint32_t, uint64_t> removed;
+            };
+
+            sai_status_t debugCounterCreate(
+                    _In_ sai_object_id_t object_id,
+                    _In_ sai_object_id_t switch_id,
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
+            sai_status_t debugCounterSet(
+                    _In_ sai_object_id_t object_id,
+                    _In_ const std::string &serializedObjectId,
+                    _In_ const sai_attribute_t *attr);
+
+            sai_status_t debugCounterRemove(
+                    _In_ sai_object_id_t object_id);
+
+            void refreshDropReasonStats(
+                    _In_ bool force);
+
+            uint64_t dropReasonRawCount(
+                    _In_ const std::string &reason,
+                    _In_ uint32_t sw_if_index) const;
+
+            uint64_t debugCounterReasonValue(
+                    _Inout_ VppDebugCounter &counter,
+                    _In_ const std::string &reason,
+                    _In_ uint32_t sw_if_index);
+
+            uint64_t debugCounterValue(
+                    _Inout_ VppDebugCounter &counter,
+                    _In_ uint32_t sw_if_index);
+
+            std::set<uint32_t> debugCounterIndices(
+                    _In_ const VppDebugCounter &counter,
+                    _In_ const std::string &reason) const;
+
+            void rebaseDebugCounter(
+                    _Inout_ VppDebugCounter &counter);
+
+            void setDebugCounterReasons(
+                    _Inout_ VppDebugCounter &counter,
+                    _In_ const std::set<std::string> &reasons);
+
+            void addPortDebugCounterStats(
+                    _In_ const std::string &if_name,
+                    _Inout_ std::map<sai_stat_id_t, uint64_t> &stats);
+
+            void setSwitchDebugCounterStats(
+                    _In_ sai_object_id_t switch_id);
+
+            void clearDebugCounterStats(
+                    _In_ sai_object_type_t object_type,
+                    _In_ sai_object_id_t object_id,
+                    _In_ uint32_t number_of_counters,
+                    _In_ const sai_stat_id_t *counter_ids);
+
+            std::map<sai_object_id_t, VppDebugCounter> m_debugCounters;
+
+            // reason -> sw_if_index -> drops, summed over VPP threads.
+            std::map<std::string, std::map<uint32_t, uint64_t>> m_dropReasonStats;
+            std::chrono::steady_clock::time_point m_dropReasonStatsTime;
+            bool m_dropReasonStatsValid = false;
+
         private: // from vpp VirtualSwitchSaiInterface
 
             void setPortStats(
@@ -172,31 +266,46 @@ namespace saivs
                     _In_ const std::string &serializedObjectId,
                     _In_ const sai_attribute_t* attr);
 
-            // Only resources acquired by this CREATE may be unwound on failure.
+            /* Set SAI_TUNNEL_ATTR_ENCAP_TTL_VAL, the outer TTL of the pipe
+             * model, of an IPINIP tunnel, and apply it to the VPP IPIP tunnels
+             * of the tunnel's encap nexthops. The attribute keeps its previous
+             * value if VPP does not take the new one, and a value a VPP tunnel
+             * the tunnel shares with another one can't take is not supported.
+             * A SET of SAI_TUNNEL_ATTR_ENCAP_TTL_MODE is only taken for the
+             * model the tunnel has. */
+            sai_status_t setTunnelEncapTtl(
+                    _In_ const std::string &serializedObjectId,
+                    _In_ const sai_attribute_t* attr);
+
+            /* SAI_STATUS_NOT_SUPPORTED for an encap TTL of 0, which the
+             * sonic-ext plugin takes as none. */
+            static sai_status_t validateEncapTtl(
+                    _In_ const std::string &serializedObjectId,
+                    _In_ uint8_t ttl);
+
+            bool isIpInIpTunnel(
+                    _In_ const std::string &serializedObjectId);
+
+            /* Store a tunnel attribute and apply it to the VPP IPIP tunnels
+             * of the tunnel's encap nexthops with apply. If that fails, the
+             * previous value is stored again and applied. */
+            sai_status_t setTunnelAttrOfVppTunnels(
+                    _In_ const std::string &serializedObjectId,
+                    _In_ const sai_attribute_t* attr,
+                    _In_ const std::function<sai_status_t(sai_object_id_t)>& apply);
+
+            /*
+             * What a RIF CREATE programs on. The undo actions of its steps are
+             * in the request's transaction: only an interface the CREATE made
+             * itself is deleted, and settings it changed on an existing one are
+             * restored.
+             */
             struct RifCreateState
             {
                 std::string hwif;
-                std::string parent;
-                std::string tap;
-                uint32_t vlan = 0;
-                uint32_t previous_vrf = 0;
-                vpp_interface_state_t previous_state{};
-                bool previous_mpls = false;
-                bool bvi = false;
                 bool interface_created = false;
-                bool lcp_created = false;
-                bool bridge_attached = false;
-                bool loopback_applied = false;
-                bool vrf_changed = false;
-                bool mtu_changed = false;
-                bool mpls_changed = false;
-                bool admin_changed = false;
-                bool ip6_enabled = false;
                 bool resync_children = false;
             };
-
-            sai_status_t rollbackRifCreate(
-                    _In_ const RifCreateState& state);
 
             sai_status_t vpp_register_router_interface(
                     _In_ sai_object_id_t rif_oid,
@@ -380,6 +489,25 @@ namespace saivs
                     _In_ const std::string &serializedObjectId,
                     _In_ uint32_t attr_count,
                     _Out_ sai_attribute_t *attr_list) override;
+
+        private:
+
+            // Bodies of create/remove/set, run inside the request's transaction
+            sai_status_t create_dispatch(
+                    _In_ sai_object_type_t object_type,
+                    _In_ const std::string &serializedObjectId,
+                    _In_ sai_object_id_t switch_id,
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
+            sai_status_t remove_dispatch(
+                    _In_ sai_object_type_t object_type,
+                    _In_ const std::string &serializedObjectId);
+
+            sai_status_t set_dispatch(
+                    _In_ sai_object_type_t objectType,
+                    _In_ const std::string &serializedObjectId,
+                    _In_ const sai_attribute_t* attr);
 
         protected:
 
@@ -609,6 +737,11 @@ namespace saivs
                     _In_ sai_object_id_t rif_obj_id,
                     _In_ uint32_t attr_count,
                     _In_ const sai_attribute_t *attr_list);
+
+            sai_status_t vpp_set_bvi_admin_state(
+                    _In_ const char *hwif_name,
+                    _In_ const sai_attribute_t *attr_admin,
+                    _In_ bool was_up);
 
             sai_status_t createLag(
                     _In_ sai_object_id_t object_id,
@@ -955,8 +1088,21 @@ namespace saivs
                     _In_ const std::string& sub_hwif,
                     _In_ bool is_up);
 
-            void vpp_resync_sub_interface_admin_state(
+            /*
+             * Applies the deferred admin ups of a parent's sub-interfaces and
+             * takes them off m_sub_if_admin_up_pending. Returns each one with
+             * whether VPP took the admin up, so a caller that undoes its own
+             * parent admin up can defer them again (deferSubInterfaceAdminUp).
+             */
+            std::vector<std::pair<std::string, bool>> vpp_resync_sub_interface_admin_state(
                     _In_ const std::string& parent_hwif);
+
+            /*
+             * Records the undo of a resync in the active transaction: back to
+             * admin down and back on m_sub_if_admin_up_pending.
+             */
+            void deferSubInterfaceAdminUp(
+                    _In_ const std::vector<std::pair<std::string, bool>>& applied);
 
             // set ethernet interface mtu including L2 header
             sai_status_t vpp_set_port_mtu (
@@ -1141,12 +1287,11 @@ namespace saivs
             // and, via getPortsWithAclTable(), a reverse (table -> ports)
             // lookup for anything that needs to map ports to ACL tables (the
             // ip2me hook today, egress features tomorrow).
-            struct PortAclTables
-            {
-                std::set<sai_object_id_t> ingress;
-                std::set<sai_object_id_t> egress;
-            };
+            using PortAclTables = VppAclInterfacePolicy;
             std::map<std::string, PortAclTables> m_port_acl_tables;
+            // Successful ACL API calls may precede a failed tunterm bind.
+            // Retain that outstanding operation so an identical retry repairs it.
+            std::map<std::tuple<std::string, sai_object_id_t, bool>, bool> m_acl_tunterm_pending;
 
             // ip2me (receive-DPO check before ACL) tracking.
             //
@@ -1176,6 +1321,10 @@ namespace saivs
             bool m_routeStatsCacheValid = false;
             std::mutex m_routeStatsCacheMutex;
             std::map<sai_object_id_t, sai_object_id_t> m_sflow_port_to_samplepacket;
+            // TAM object bound to the switch for drop monitoring, and the policer
+            // carrying SONiC's drop_monitor_limit, see sflowDropMonitorPolicer()
+            sai_object_id_t m_sflow_drop_tam = SAI_NULL_OBJECT_ID;
+            sai_object_id_t m_sflow_drop_policer = SAI_NULL_OBJECT_ID;
 
             uint32_t m_acl_default_swindex = 0;
             bool m_acl_default_created = false;
@@ -1227,6 +1376,13 @@ namespace saivs
             std::map<sai_object_id_t, vpp_trap_group_entry_t> m_trap_group_map;
             std::map<sai_object_id_t, vpp_trap_entry_t> m_trap_map;
 
+            // The provider exposes one physical row per semantic trap type.
+            // Remember which SAI owner most recently programmed that row so a
+            // failed overlapping create/set/remove can restore the exact
+            // pre-operation policer rather than whichever map entry is visited
+            // first. Protected by m_copp_state_mutex.
+            std::map<sai_hostif_trap_type_t, sai_object_id_t> m_semantic_trap_binding_owner;
+
             sai_status_t createHostifTrapGroup(
                     _In_ sai_object_id_t object_id,
                     _In_ sai_object_id_t switch_id,
@@ -1271,19 +1427,66 @@ namespace saivs
                     _In_ sai_object_id_t trap_oid,
                     _In_ const vpp_trap_entry_t &trap);
 
+            // Reconciles the singleton provider row used by NEIGHBOR_MISS or
+            // by one DHCP address family.  The candidate trap is included for
+            // create/update and excluded for remove/deactivation.
+            sai_status_t programSemanticTrapBinding(
+                    _In_ sai_object_id_t trap_oid,
+                    _In_ const vpp_trap_entry_t &trap,
+                    _In_ bool include_trap);
+
+            sai_status_t applySemanticTrapBinding(
+                    _In_ sai_hostif_trap_type_t trap_type,
+                    _In_ sai_object_id_t owner_oid,
+                    _In_ sai_object_id_t policer_oid,
+                    _In_ bool active);
+
+            sai_object_id_t semanticTrapBindingOwner(
+                    _In_ sai_hostif_trap_type_t trap_type);
+
+            sai_status_t restoreSemanticTrapBinding(
+                    _In_ sai_hostif_trap_type_t trap_type,
+                    _In_ sai_object_id_t owner_oid);
+
         protected: // CoPP: SAI_HOSTIF_TRAP_TYPE_DHCP packet action
 
-            // True while every DHCP hostif trap has SAI_PACKET_ACTION_COPY
-            // (and there is at least one), which floods DHCPv4 client
-            // broadcasts in their VLAN and copies them to the CPU. Otherwise
-            // they are trapped, as before. See SwitchVppFdb.cpp.
+            // An active DHCPv4 trap makes 255.255.255.255 a local receive on
+            // routed interfaces. COPY additionally floods VLAN members;
+            // TRAP terminates at the member classifier.
+            bool m_dhcp_trap_active = false;
             bool m_dhcp_trap_copy = false;
 
-            // Re-derives m_dhcp_trap_copy from m_trap_map and applies it.
-            void vpp_update_dhcp_trap_action();
+            // Re-derives active/COPY state from m_trap_map and applies it.
+            sai_status_t vpp_update_dhcp_trap_action();
 
-            void vpp_set_dhcp_trap_copy(
+            sai_status_t vpp_set_dhcp_trap_state(
+                    _In_ bool active,
                     _In_ bool copy);
+
+        protected: // Control-plane policing: DHCPv6 packet action
+
+            // An active DHCPv6 trap makes ff02::1:2 a local receive on routed
+            // RIFs. COPY additionally floods VLAN members and installs the
+            // receive on their BVI; TRAP terminates at the member classifier.
+            bool m_dhcp6_trap_active = false;
+            bool m_dhcp6_trap_copy = false;
+
+            // Re-derives active/COPY state from m_trap_map and applies it.
+            sai_status_t vpp_update_dhcp6_trap_action();
+
+            sai_status_t vpp_set_dhcp6_trap_state(
+                    _In_ bool active,
+                    _In_ bool copy);
+
+            // Adds or removes the ff02::1:2 route accepting on one RIF and
+            // forwarding to local, in that interface's IPv6 table.
+            int vpp_dhcp6_mroute(
+                    _In_ const char *accept_hwif,
+                    _In_ bool is_add);
+
+            // Confirmed Accept paths by IPv6 MFIB table. The first owner also
+            // installs the shared local Forward path and the last removes it.
+            std::map<uint32_t, std::set<std::string>> m_dhcp6_mroute_ifaces;
 
 
         protected: // VPP
@@ -1578,10 +1781,76 @@ namespace saivs
                     _In_ bool is_input,
                     _In_ bool is_bind);
 
+            sai_status_t aclSetPortTableGroup(
+                    _In_ sai_object_type_t object_type,
+                    _In_ sai_object_id_t port_oid,
+                    _In_ sai_attr_id_t attr_id,
+                    _In_ sai_object_id_t group_oid,
+                    _In_ bool is_input);
+
             sai_status_t aclBindUnbindPorts(
                     _In_ sai_object_id_t tbl_grp_oid,
                     _In_ sai_object_id_t tbl_oid,
                     _In_ bool is_bind);
+
+            sai_status_t aclBindInterfaceTable(
+                    _In_ const std::string &hwif_name,
+                    _In_ sai_object_id_t tbl_oid,
+                    _In_ bool is_input,
+                    _In_ bool is_bind);
+
+            sai_status_t aclApplyInterfacePolicy(
+                    _In_ const std::string &hwif_name,
+                    _In_ const PortAclTables &desired,
+                    _In_ bool change_input = true,
+                    _In_ bool change_output = true);
+
+            sai_status_t aclReadInterfacePolicy(
+                    _In_ const std::string &hwif_name);
+
+            // Port/LAG ACLs cover the parent and its bridged children.
+            // Routed sub-ports keep their own RIF policy.
+            std::vector<std::string> resolveAclInterfaces(
+                    _In_ sai_object_id_t port_oid) const;
+
+            sai_status_t aclReconcileGroupPbh(
+                    _In_ sai_object_id_t port_oid,
+                    _In_ sai_object_id_t group_oid,
+                    _In_ const std::set<sai_object_id_t> &desired);
+
+            sai_status_t aclReconcileInterfacePbh(
+                    _In_ sai_object_id_t port_oid,
+                    _In_ sai_object_id_t group_oid,
+                    _In_ const std::string &hwif_name,
+                    _In_ const std::set<sai_object_id_t> &desired);
+
+            sai_status_t aclRestorePbhRegularPolicy(
+                    _In_ sai_object_id_t port_oid,
+                    _In_ sai_object_id_t group_oid,
+                    _In_ bool is_input);
+
+            void aclRecordInterfacePolicy(
+                    _In_ const std::string &hwif_name,
+                    _In_ const PortAclTables &policy);
+
+            sai_status_t aclBindInterfaceDefault(
+                    _In_ const std::string &hwif_name,
+                    _In_ bool is_input,
+                    _In_ bool is_bind);
+
+            sai_status_t aclInheritInterfacePolicy(
+                    _In_ const std::string &parent_hwif,
+                    _In_ const std::string &child_hwif);
+
+            sai_status_t aclRemoveInterfacePolicy(
+                    _In_ const std::string &hwif_name);
+
+            sai_status_t aclRemoveInterfacePbh(
+                    _In_ const std::string &hwif_name);
+
+            // Called only after VPP has successfully deleted the interface.
+            void aclForgetInterfacePolicy(
+                    _In_ const std::string &hwif_name);
 
             /*
              * Generic port <-> ACL-table binding bookkeeping (both
@@ -1636,6 +1905,29 @@ namespace saivs
             sai_status_t sflowSamplingRateSet(
                     _In_ uint32_t rate);
 
+            sai_status_t sflowDropMonitoringSet(
+                    _In_ bool enable);
+
+            bool sflowIsDropMonitorTam(
+                    _In_ sai_object_id_t tam_id);
+
+            sai_object_id_t sflowDropMonitorPolicer(
+                    _In_ sai_object_id_t tam_id);
+
+            sai_status_t sflowDropPolicerApply(
+                    _In_ sai_object_id_t policer);
+
+            sai_status_t sflowDropMonitorChainSet(
+                    _In_ sai_object_type_t object_type,
+                    _In_ sai_attr_id_t attr_id);
+
+            // Enum values capability provider for sFlow drop monitoring, see
+            // queryAttrEnumValuesCapability().
+            static bool getSflowEnumValuesCapability(
+                    _In_ sai_object_type_t object_type,
+                    _In_ sai_attr_id_t attr_id,
+                    _Inout_ std::vector<sai_int32_t> &values);
+
             sai_status_t sflowHostifTrapSamplePacketCreate(
                      _In_ sai_object_id_t object_id,
                      _In_ sai_object_id_t switch_id,
@@ -1675,7 +1967,7 @@ namespace saivs
                     _Out_ uint32_t *num_rules);
 
             /*
-             * VPP interface name of a PORT, on the port create/update path.
+             * VPP interface name of a PORT, resolving its identity when needed.
              *
              * Registry first, falling back to the hardware lane list, which is
              * also what registers the port: create_ports() makes ports with no
@@ -1686,9 +1978,9 @@ namespace saivs
              * attribute list -- during a set, the new lane list is in attr_list
              * and not yet in the object store.
              *
-             * Everywhere else the interface is necessarily already known, and
-             * the plain index lookup, VppInterfaceRegistry::resolveHwIfName(),
-             * is what should be used.
+             * Default VLAN member removal can also need this fallback before
+             * its port is registered. Paths that require an existing record
+             * use VppInterfaceRegistry::resolveHwIfName().
              */
             bool vppGetHwIfNameForPort (
                     _In_ sai_object_id_t object_id,
@@ -2114,6 +2406,20 @@ namespace saivs
             sai_status_t bindMirrorPort(
                     _In_ sai_object_id_t portId,
                     _In_ const sai_attribute_t* attr);
+        private:
+
+            // A failed list replacement can commit one direction. Do not use
+            // an unverified opposite-direction snapshot until readback succeeds.
+            std::set<std::string> m_acl_interface_state_unknown;
+            // Successful PBH attachments, per owner and interface (including
+            // bridged VLAN children), are independent of regular ACL lists.
+            // Retain rejected/partial updates here until cleanup succeeds.
+            std::map<std::pair<sai_object_id_t, sai_object_id_t>,
+                std::map<std::string, std::set<sai_object_id_t>>> m_acl_group_pbh_tables;
+            // PBH-only groups leave independently installed regular policy
+            // intact. Retain its rollback intent if restoration also fails.
+            std::map<std::tuple<sai_object_id_t, sai_object_id_t, bool>,
+                std::map<std::string, PortAclTables>> m_acl_pbh_regular_restore;
 
         private: // VPP NAT
 

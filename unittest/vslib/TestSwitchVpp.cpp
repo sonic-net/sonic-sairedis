@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <set>
+#include <tuple>
 #include <vector>
 #include <unistd.h>
 
@@ -103,11 +104,20 @@ namespace
         return MISS;
     }
 
-    // IPv4 API routes VPP holds: (table, prefix) -> next hop type
+    // IPv4 API routes VPP holds: (table, prefix) -> next hop type. Tests can
+    // inject a sequence of API failures before route state is changed.
     std::map<std::pair<uint32_t, std::string>, int> g_ip4Routes;
+    std::vector<int> g_ip4RouteResults;
 
     // the IP2ME address set: the destinations the IP2ME policer meters on the punt path
     std::set<std::string> g_ip2meAddrs;
+
+    // IPv6 multicast routes VPP holds. Accept paths are keyed by interface;
+    // the shared local Forward path is keyed only by table and group. Tests can
+    // inject a sequence of API results before state is changed.
+    std::set<std::tuple<uint32_t, std::string, std::string>> g_ip6LocalMroutes;
+    std::set<std::pair<uint32_t, std::string>> g_ip6LocalForwardMroutes;
+    std::vector<int> g_ip6MrouteResults;
 
     uint32_t g_nextSwIfIndex = 100;
     int g_l2fibByIndexDelResult = 0;
@@ -258,6 +268,26 @@ int __wrap_ip_route_add_del(vpp_ip_route_t *route, bool is_add)
 
     vppMock().calls.push_back({"ip_route_add_del", prefix, route->vrf_id, 0, is_add});
 
+    if (!vppMock().ipRouteResults.empty())
+    {
+        int result = vppMock().ipRouteResults.front();
+        vppMock().ipRouteResults.erase(vppMock().ipRouteResults.begin());
+        if (result != 0)
+        {
+            return result;
+        }
+    }
+
+    if (!g_ip4RouteResults.empty())
+    {
+        int result = g_ip4RouteResults.front();
+        g_ip4RouteResults.erase(g_ip4RouteResults.begin());
+        if (result != 0)
+        {
+            return result;
+        }
+    }
+
     // VPP has no table to add the route to, or no route to delete (table 0 always exists)
     if (route->vrf_id != 0 && vppMock().vrfTables.count(route->vrf_id) == 0)
     {
@@ -273,6 +303,51 @@ int __wrap_ip_route_add_del(vpp_ip_route_t *route, bool is_add)
     }
 
     return g_ip4Routes.erase(key) == 1 ? 0 : -1;
+}
+
+int __wrap_ip6_mroute_local_add_del(uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
+                                    const char *accept_hwif, bool with_local_path, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    if (!g_ip6MrouteResults.empty())
+    {
+        int result = g_ip6MrouteResults.front();
+        g_ip6MrouteResults.erase(g_ip6MrouteResults.begin());
+        if (result != 0)
+        {
+            return result;
+        }
+    }
+
+    char addr[INET6_ADDRSTRLEN];
+
+    inet_ntop(AF_INET6, grp, addr, sizeof(addr));
+
+    const std::string prefix = std::string(addr) + "/" + std::to_string(grp_len);
+    auto key = std::make_tuple(table_id, prefix, std::string(accept_hwif));
+    auto forward = std::make_pair(table_id, prefix);
+
+    if (is_add)
+    {
+        g_ip6LocalMroutes.insert(key);
+        if (with_local_path)
+        {
+            g_ip6LocalForwardMroutes.insert(forward);
+        }
+        return 0;
+    }
+
+    // VPP fails the removal of paths that are not there.
+    if (g_ip6LocalMroutes.erase(key) != 1)
+    {
+        return -1;
+    }
+    if (with_local_path)
+    {
+        g_ip6LocalForwardMroutes.erase(forward);
+    }
+    return 0;
 }
 
 int __wrap_vpp_sonic_ext_copp_ip2me_addr_add_del(uint32_t addr, bool is_add)
@@ -522,6 +597,61 @@ class SwitchVppSubIfAdminState : public ::testing::Test
             return member;
         }
 
+        void prepareUnregisteredPort()
+        {
+            SWSS_LOG_ENTER();
+
+            ASSERT_EQ(1u, m_sw->m_ifaceRegistry.remove(PORT_HWIF));
+            uint32_t lane = 4;
+            sai_attribute_t attr = {};
+            attr.id = SAI_PORT_ATTR_HW_LANE_LIST;
+            attr.value.u32list.count = 1;
+            attr.value.u32list.list = &lane;
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set_internal(SAI_OBJECT_TYPE_PORT,
+                        sai_serialize_object_id(m_port), &attr));
+
+            m_sw->m_portConfigMap = std::make_shared<PortConfigMap>();
+            ASSERT_TRUE(m_sw->m_portConfigMap->add({lane}, "Ethernet4"));
+            m_sw->m_ifaceRegistry.m_osIfToHwIf["Ethernet4"] = PORT_HWIF;
+            m_sw->m_ifaceRegistry.m_ifMapLoaded = true;
+        }
+
+        sai_object_id_t addDefaultUntaggedMember()
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t vlan = {};
+            vlan.id = SAI_VLAN_ATTR_VLAN_ID;
+            vlan.value.u16 = 1;
+            EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->set_internal(SAI_OBJECT_TYPE_VLAN,
+                        sai_serialize_object_id(m_vlan), &vlan));
+
+            auto member = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN_MEMBER, m_switchId);
+            sai_attribute_t attrs[3] = {};
+            attrs[0].id = SAI_VLAN_MEMBER_ATTR_VLAN_ID;
+            attrs[0].value.oid = m_vlan;
+            attrs[1].id = SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID;
+            attrs[1].value.oid = m_bridgePort;
+            attrs[2].id = SAI_VLAN_MEMBER_ATTR_VLAN_TAGGING_MODE;
+            attrs[2].value.s32 = SAI_VLAN_TAGGING_MODE_UNTAGGED;
+            // Factory VLAN members are created in SAI before VPP programming.
+            EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_VLAN_MEMBER,
+                        sai_serialize_object_id(member), m_switchId, 3, attrs));
+            return member;
+        }
+
+        void expectDefaultMemberRetained(sai_object_id_t member)
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_EQ(1u, m_sw->m_objectHash[SAI_OBJECT_TYPE_VLAN_MEMBER].count(
+                        sai_serialize_object_id(member)));
+            EXPECT_EQ(nullptr, m_sw->m_ifaceRegistry.findByOid(m_port));
+            EXPECT_EQ((std::set<std::string>{PORT_HWIF}), vppMock().bridgePorts);
+            EXPECT_TRUE(vppMock().calls.empty());
+            EXPECT_TRUE(vppMock().aclListCalls.empty());
+        }
+
         // orchagent sets SAI_PORT_ATTR_ADMIN_STATE
         void setPortAdminState(
                 sai_object_id_t port,
@@ -544,6 +674,46 @@ class SwitchVppSubIfAdminState : public ::testing::Test
             SWSS_LOG_ENTER();
 
             EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->vpp_set_interface_state(m_port, SUB_PORT_VLAN_ID, is_up));
+        }
+
+        void installMemberAclPolicy()
+        {
+            SWSS_LOG_ENTER();
+
+            auto ingress = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ACL_TABLE, m_switchId);
+            auto egress = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ACL_TABLE, m_switchId);
+            m_sw->m_acl_swindex_map[ingress] = 100;
+            m_sw->m_acl_swindex_map[egress] = 101;
+            m_sw->m_acl_default_created = true;
+            m_sw->m_acl_default_swindex = 102;
+            SwitchVpp::PortAclTables policy;
+            policy.updateTable(ingress, true, true);
+            policy.updateTable(egress, false, true);
+            policy.ingressDefault = policy.egressDefault = true;
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->aclApplyInterfacePolicy(MEMBER_HWIF, policy));
+            vppMock().aclListCalls.clear();
+            vppMock().aclListAdminUp.clear();
+        }
+
+        void expectMemberAclPolicy(bool present)
+        {
+            SWSS_LOG_ENTER();
+
+            const auto &actual = vppMock().aclLists.at(MEMBER_HWIF);
+            EXPECT_EQ(present ? (std::vector<uint32_t>{100, 102}) : std::vector<uint32_t>{},
+                    actual.ingress);
+            EXPECT_EQ(present ? (std::vector<uint32_t>{101, 102}) : std::vector<uint32_t>{},
+                    actual.egress);
+        }
+
+        void expectMemberRetained(sai_object_id_t member)
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_EQ(1u, m_sw->m_objectHash[SAI_OBJECT_TYPE_VLAN_MEMBER].count(
+                        sai_serialize_object_id(member)));
+            EXPECT_NE(nullptr, m_sw->m_ifaceRegistry.findByHwif(MEMBER_HWIF));
+            EXPECT_TRUE(vppMock().callsTo("delete_sub_interface", PORT_HWIF).empty());
         }
 
         static constexpr uint16_t VLAN_ID = 100;
@@ -574,6 +744,66 @@ constexpr const char *SwitchVppSubIfAdminState::OTHER_PORT_HWIF;
 constexpr const char *SwitchVppSubIfAdminState::MEMBER_HWIF;
 constexpr const char *SwitchVppSubIfAdminState::OTHER_MEMBER_HWIF;
 constexpr const char *SwitchVppSubIfAdminState::SUB_PORT_HWIF;
+
+TEST_F(SwitchVppSubIfAdminState, DefaultMemberRemovalResolvesPortFromStoredLanes)
+{
+    prepareUnregisteredPort();
+    auto member = addDefaultUntaggedMember();
+    ASSERT_EQ(nullptr, m_sw->m_ifaceRegistry.findByOid(m_port));
+    EXPECT_TRUE(vppMock().bridgePorts.empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->removeVlanMember(member));
+
+    EXPECT_EQ(0u, m_sw->m_objectHash[SAI_OBJECT_TYPE_VLAN_MEMBER].count(
+                sai_serialize_object_id(member)));
+    EXPECT_EQ(PORT_HWIF, m_sw->m_ifaceRegistry.resolveHwIfName(m_port, 0));
+    EXPECT_EQ("Ethernet4", m_sw->m_ifaceRegistry.resolveOsIf(m_port));
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+}
+
+TEST_F(SwitchVppSubIfAdminState, DefaultMemberRemovalRejectsUnmappedLanes)
+{
+    prepareUnregisteredPort();
+    m_sw->m_portConfigMap = std::make_shared<PortConfigMap>();
+    auto member = addDefaultUntaggedMember();
+    vppMock().bridgePorts.insert(PORT_HWIF);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectDefaultMemberRetained(member);
+}
+
+TEST_F(SwitchVppSubIfAdminState, DefaultMemberRemovalRejectsMissingVppPort)
+{
+    prepareUnregisteredPort();
+    auto member = addDefaultUntaggedMember();
+    vppMock().missingInterfaces.insert(PORT_HWIF);
+    vppMock().bridgePorts.insert(PORT_HWIF);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectDefaultMemberRetained(member);
+}
+
+TEST_F(SwitchVppSubIfAdminState, DefaultMemberRemovalRejectsUnregisteredLag)
+{
+    prepareUnregisteredPort();
+    auto lag = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_LAG, m_switchId);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_LAG,
+                sai_serialize_object_id(lag), m_switchId, 0, nullptr));
+    sai_attribute_t attr = {};
+    attr.id = SAI_BRIDGE_PORT_ATTR_PORT_ID;
+    attr.value.oid = lag;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set_internal(SAI_OBJECT_TYPE_BRIDGE_PORT,
+                sai_serialize_object_id(m_bridgePort), &attr));
+    auto member = addDefaultUntaggedMember();
+    vppMock().bridgePorts.insert(PORT_HWIF);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectDefaultMemberRetained(member);
+    EXPECT_EQ(nullptr, m_sw->m_ifaceRegistry.findByOid(lag));
+}
 
 /*
  * A tagged member added while its port is still admin down: VPP refuses the
@@ -647,6 +877,181 @@ TEST_F(SwitchVppSubIfAdminState, TaggedMemberRemovedBeforeThePortComesUpIsNotSet
 
     EXPECT_TRUE(vppMock().isAdminUp(PORT_HWIF));
     EXPECT_TRUE(vppMock().callsTo("interface_set_state", MEMBER_HWIF).empty());
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberAclRemovalRestoresPolicyBeforeAdminUp)
+{
+    setPortAdminState(m_port, true);
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    // Model a lost reply after both ACL lists were cleared, then a successful restore.
+    vppMock().aclListResults = {{-1, true}, {0, false}};
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_TRUE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_EQ(0u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    ASSERT_EQ(2u, vppMock().aclListCalls.size());
+    EXPECT_TRUE(vppMock().aclListCalls.front().ingress.empty());
+    EXPECT_TRUE(vppMock().aclListCalls.front().egress.empty());
+    EXPECT_EQ((std::vector<bool>{false, false}), vppMock().aclListAdminUp);
+}
+
+TEST_F(SwitchVppSubIfAdminState, RejectedMemberAclRemovalRestoresAdminWithoutRebinding)
+{
+    setPortAdminState(m_port, true);
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    vppMock().aclListResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_TRUE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_EQ(1u, vppMock().aclListCalls.size());
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberAclRemovalPreservesDeferredActivation)
+{
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    vppMock().aclListResults = {{-1, true}, {0, false}};
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_EQ(1u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    EXPECT_EQ((std::vector<bool>{false, false}), vppMock().aclListAdminUp);
+    setPortAdminState(m_port, true);
+    EXPECT_TRUE(vppMock().isAdminUp(MEMBER_HWIF));
+    expectMemberAclPolicy(true);
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberAclRollbackCancelsDeferredActivation)
+{
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    vppMock().aclListResults = {{-1, true}, {-1, false}};
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(false);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_EQ(0u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    setPortAdminState(m_port, true);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+    expectMemberAclPolicy(false);
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberAclRemovalPreservesExplicitAdminDown)
+{
+    setPortAdminState(m_port, true);
+    auto member = addTaggedMember(m_bridgePort);
+    ASSERT_EQ(0, m_sw->vpp_set_sub_interface_state(MEMBER_HWIF, false));
+    installMemberAclPolicy();
+    vppMock().aclListResults = {{-1, true}, {0, false}};
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_EQ(0u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberAclRollbackNeverActivatesUnverifiedPolicy)
+{
+    setPortAdminState(m_port, true);
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    vppMock().aclListResults = {{-1, true}, {-1, false}};
+    vppMock().aclListReadResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(false);
+    EXPECT_EQ(1u, m_sw->m_acl_interface_state_unknown.count(MEMBER_HWIF));
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_EQ(0u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    setPortAdminState(m_port, false);
+    setPortAdminState(m_port, true);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberAdminDownPreservesPolicyAndPendingActivation)
+{
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    vppMock().adminResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+    EXPECT_EQ(1u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    setPortAdminState(m_port, true);
+    EXPECT_TRUE(vppMock().isAdminUp(MEMBER_HWIF));
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedMemberStateReadDoesNotChangePolicyOrAdmin)
+{
+    setPortAdminState(m_port, true);
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    vppMock().calls.clear();
+    vppMock().settingsResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_TRUE(vppMock().isAdminUp(MEMBER_HWIF));
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+    EXPECT_TRUE(vppMock().callsTo("interface_set_state", MEMBER_HWIF).empty());
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedUnknownMemberPolicyReadCancelsDeferredActivation)
+{
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    m_sw->m_acl_interface_state_unknown.insert(MEMBER_HWIF);
+    vppMock().aclListReadResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+    EXPECT_EQ(1u, m_sw->m_acl_interface_state_unknown.count(MEMBER_HWIF));
+    EXPECT_EQ(0u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    setPortAdminState(m_port, true);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
+}
+
+TEST_F(SwitchVppSubIfAdminState, FailedUnknownMemberAdminReadCancelsDeferredActivation)
+{
+    auto member = addTaggedMember(m_bridgePort);
+    installMemberAclPolicy();
+    m_sw->m_acl_interface_state_unknown.insert(MEMBER_HWIF);
+    vppMock().settingsResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->removeVlanMember(member));
+
+    expectMemberRetained(member);
+    expectMemberAclPolicy(true);
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+    EXPECT_EQ(1u, m_sw->m_acl_interface_state_unknown.count(MEMBER_HWIF));
+    EXPECT_EQ(0u, m_sw->m_sub_if_admin_up_pending.count(MEMBER_HWIF));
+    setPortAdminState(m_port, true);
+    EXPECT_FALSE(vppMock().isAdminUp(MEMBER_HWIF));
 }
 
 /*
@@ -740,6 +1145,11 @@ class SwitchVppL2TrapLearn : public SwitchVppSubIfAdminState
             bool tagged = u16(16) != 0;
             std::string member = tagged ? "tagged " : "untagged ";
 
+            if (u16(0) == 0x3333 && u16(2) == 0x0001 && u16(4) == 0x0002)
+            {
+                return member + "DHCPv6";
+            }
+
             if (u16(0) == 0x3333)
             {
                 return member + "IPv6 multicast";
@@ -818,6 +1228,10 @@ class SwitchVppL2TrapLearn : public SwitchVppSubIfAdminState
                 vppMock().enabledFeatures = features;
                 vppMock().nodeNexts = nodes;
 
+                // This fixture verifies where active trap sessions point. A
+                // DHCPv6 session exists only while a DHCPv6 TRAP is active.
+                EXPECT_EQ(SAI_STATUS_SUCCESS,
+                        m_sw->vpp_set_dhcp6_trap_state(true, false));
                 addTaggedMember(m_bridgePort);
 
                 auto nexts = puntNexts();
@@ -845,9 +1259,11 @@ class SwitchVppL2TrapLearn : public SwitchVppSubIfAdminState
         // IPv6 multicast has a session in each of its two tables
         const Nexts NEXTS_WITHOUT_TRAP_LEARN = {
             {"untagged DHCPv4", {PUNT}},
+            {"untagged DHCPv6", {PUNT}},
             {"untagged ARP", {PUNT}},
             {"untagged IPv6 multicast", {PUNT}},
             {"tagged DHCPv4", {TRAP_FIXUP}},
+            {"tagged DHCPv6", {TRAP_FIXUP}},
             {"tagged ARP", {TRAP_FIXUP}},
             {"tagged IPv6 multicast", {TRAP_FIXUP, TRAP_FIXUP}},
             {"LLDP", {PUNT}},
@@ -859,9 +1275,11 @@ TEST_F(SwitchVppL2TrapLearn, TrapsGoToTrapLearnWhenItIsOn)
 {
     expectPuntNexts(FEATURES, NODES, {
         {"untagged DHCPv4", {TRAP_LEARN}},
+        {"untagged DHCPv6", {TRAP_LEARN}},
         {"untagged ARP", {TRAP_LEARN}},
         {"untagged IPv6 multicast", {TRAP_LEARN}},
         {"tagged DHCPv4", {TRAP_LEARN}},
+        {"tagged DHCPv6", {TRAP_LEARN}},
         {"tagged ARP", {TRAP_LEARN}},
         {"tagged IPv6 multicast", {TRAP_LEARN, TRAP_LEARN}},
         {"LLDP", {PUNT}},
@@ -894,6 +1312,7 @@ TEST_F(SwitchVppL2TrapLearn, TrapsDoNotGoToTrapLearnWithoutTrapFixup)
 {
     expectPuntNexts({"l2-trap-learn", "l2-vlan-filter"}, NODES, {
         {"untagged DHCPv4", {PUNT}},
+        {"untagged DHCPv6", {PUNT}},
         {"untagged ARP", {PUNT}},
         {"untagged IPv6 multicast", {PUNT}},
         {"LLDP", {PUNT}},
@@ -1529,7 +1948,7 @@ class SwitchVppDhcpTrap : public ::testing::Test
                     m_sw->create_internal(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), m_switchId, 1, &sattr));
 
             vppMock().reset();
-            vppMock().enabledFeatures = {"l2-trap-fixup", "l2-vlan-filter"};
+            vppMock().enabledFeatures = {"copp", "l2-trap-fixup", "l2-vlan-filter"};
             vppMock().nodeNexts = {
                 {"linux-cp-punt", PUNT},
                 {"sonic-ext-l2-trap-fixup", TRAP_FIXUP},
@@ -1537,7 +1956,11 @@ class SwitchVppDhcpTrap : public ::testing::Test
             };
             g_l2Tables.clear();
             g_ip4Routes.clear();
+            g_ip4RouteResults.clear();
             g_ip2meAddrs.clear();
+            g_ip6LocalMroutes.clear();
+            g_ip6LocalForwardMroutes.clear();
+            g_ip6MrouteResults.clear();
         }
 
         void TearDown() override
@@ -1548,23 +1971,84 @@ class SwitchVppDhcpTrap : public ::testing::Test
         }
 
         sai_object_id_t createTrap(
-                sai_packet_action_t action)
+                sai_packet_action_t action,
+                sai_hostif_trap_type_t trap_type = SAI_HOSTIF_TRAP_TYPE_DHCP,
+                sai_object_id_t trap_group = SAI_NULL_OBJECT_ID)
         {
             SWSS_LOG_ENTER();
 
             auto oid = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP, m_switchId);
 
-            sai_attribute_t attrs[2];
+            sai_attribute_t attrs[3];
 
             attrs[0].id = SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE;
-            attrs[0].value.s32 = SAI_HOSTIF_TRAP_TYPE_DHCP;
+            attrs[0].value.s32 = trap_type;
             attrs[1].id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
             attrs[1].value.s32 = action;
+            attrs[2].id = SAI_HOSTIF_TRAP_ATTR_TRAP_GROUP;
+            attrs[2].value.oid = trap_group;
 
             EXPECT_EQ(SAI_STATUS_SUCCESS,
-                    m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(oid), m_switchId, 2, attrs));
+                    m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(oid), m_switchId,
+                            trap_group == SAI_NULL_OBJECT_ID ? 2 : 3, attrs));
 
             return oid;
+        }
+
+        sai_object_id_t createTrapGroup(
+                sai_object_id_t policer)
+        {
+            SWSS_LOG_ENTER();
+
+            auto group = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP_GROUP, m_switchId);
+            sai_attribute_t attr;
+            attr.id = SAI_HOSTIF_TRAP_GROUP_ATTR_POLICER;
+            attr.value.oid = policer;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP_GROUP,
+                            sai_serialize_object_id(group), m_switchId, 1, &attr));
+            return group;
+        }
+
+        void setTrapGroup(
+                sai_object_id_t trap,
+                sai_object_id_t group)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t attr;
+            attr.id = SAI_HOSTIF_TRAP_ATTR_TRAP_GROUP;
+            attr.value.oid = group;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP,
+                            sai_serialize_object_id(trap), &attr));
+        }
+
+        sai_object_id_t addRoutedRif(
+                const char *hwif,
+                uint32_t table_id)
+        {
+            SWSS_LOG_ENTER();
+
+            auto port = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_PORT, m_switchId);
+            EXPECT_NE(nullptr, m_sw->m_ifaceRegistry.addPhysicalPort(hwif, hwif, port));
+            vppMock().interfaceVrfs[hwif] = vppMock().interfaceVrfs6[hwif] = table_id;
+
+            auto rif = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
+            sai_attribute_t attrs[3];
+            attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+            attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_PORT;
+            attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_PORT_ID;
+            attrs[1].value.oid = port;
+            attrs[2].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+            attrs[2].value.booldata = true;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+                            sai_serialize_object_id(rif), m_switchId, 3, attrs));
+            return rif;
         }
 
         void setTrapAction(
@@ -1633,13 +2117,14 @@ class SwitchVppDhcpTrap : public ::testing::Test
             addMember("bobm1", true);
         }
 
-        void createBvi()
+        void createBvi(
+                bool admin_v6 = true)
         {
             SWSS_LOG_ENTER();
 
             m_rif = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
 
-            sai_attribute_t attrs[4];
+            sai_attribute_t attrs[5];
 
             attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
             attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_VLAN;
@@ -1649,12 +2134,14 @@ class SwitchVppDhcpTrap : public ::testing::Test
             memcpy(attrs[2].value.mac, BVI_MAC, sizeof(sai_mac_t));
             attrs[3].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
             attrs[3].value.oid = m_defaultVr;
+            attrs[4].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+            attrs[4].value.booldata = admin_v6;
 
             SwitchVpp::RifCreateState state;
 
             ASSERT_EQ(SAI_STATUS_SUCCESS,
-                    m_sw->create_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(m_rif), m_switchId, 4, attrs));
-            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->vpp_create_bvi_interface(4, attrs, state));
+                    m_sw->create_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(m_rif), m_switchId, 5, attrs));
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->vpp_create_bvi_interface(5, attrs, state));
         }
 
         static std::vector<uint8_t> ip4Udp(
@@ -1733,9 +2220,11 @@ class SwitchVppDhcpTrap : public ::testing::Test
             }
 
             bool ip4 = !tagged && frame[12] == 0x08 && frame[13] == 0x00;
+            bool ip6 = !tagged && frame[12] == 0x86 && frame[13] == 0xdd;
 
-            // an untagged IPv4 frame selects the ip4 slot, any tagged frame the other slot
-            return classify(ip4 ? it->second[0] : it->second[2], frame);
+            // an untagged IPv4 or IPv6 frame selects the ip4 or ip6 slot, any
+            // tagged frame the other slot
+            return classify(ip4 ? it->second[0] : ip6 ? it->second[1] : it->second[2], frame);
         }
 
         // whether table vrf_id receives a limited broadcast, rather than dropping it
@@ -1776,15 +2265,17 @@ class SwitchVppDhcpTrap : public ::testing::Test
             return TRAP_FIXUP;
         }
 
-        // TRAP: punted on both members, so the BVI never sees it, and limited
-        // broadcasts on L3 tables stay at VPP's default drop
-        void expectTrap()
+        // TRAP: punted on both members. An active trap also receives limited
+        // broadcasts that arrive on a routed interface; without a trap VPP's
+        // default drop remains.
+        void expectTrap(
+                bool routed_receive = true)
         {
             SWSS_LOG_ENTER();
 
             EXPECT_EQ(memberPunt(), onMember("bobm0", false, dhcpOnWire(false)));
             EXPECT_EQ(tagFixup(), onMember("bobm1.100", true, dhcpOnWire(true)));
-            EXPECT_FALSE(receivesLimitedBroadcast(0));
+            EXPECT_EQ(routed_receive, receivesLimitedBroadcast(0));
         }
 
         // COPY: flooded on both members, and the BVI's copy received, under the IP2ME policer
@@ -1841,7 +2332,7 @@ TEST_F(SwitchVppDhcpTrap, NoDhcpTrapDefaultsToTrap)
     addMembers();
     createBvi();
 
-    expectTrap();
+    expectTrap(false);
 }
 
 TEST_F(SwitchVppDhcpTrap, SetAttributeSwitchesBetweenTrapAndCopyOnExistingMembersAndBvi)
@@ -1868,10 +2359,10 @@ TEST_F(SwitchVppDhcpTrap, OtherActionsKeepTheTrapBehavior)
     createBvi();
 
     setTrapAction(trap, SAI_PACKET_ACTION_FORWARD);
-    expectTrap();
+    expectTrap(false);
 
     setTrapAction(trap, SAI_PACKET_ACTION_DROP);
-    expectTrap();
+    expectTrap(false);
 }
 
 TEST_F(SwitchVppDhcpTrap, RemovingTheCopyTrapRevertsToTrap)
@@ -1882,7 +2373,118 @@ TEST_F(SwitchVppDhcpTrap, RemovingTheCopyTrapRevertsToTrap)
     expectCopy();
 
     removeTrap(trap);
-    expectTrap();
+    expectTrap(false);
+}
+
+TEST_F(SwitchVppDhcpTrap, SemanticBindingFollowsCreateSetAndRemove)
+{
+    auto policer = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_POLICER, m_switchId);
+    auto group = createTrapGroup(policer);
+    auto trap = createTrap(SAI_PACKET_ACTION_TRAP);
+
+    ASSERT_EQ(1u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_EQ("", vppMock().coppDhcpBindCalls.back().policerName);
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls.back().isIpv6);
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isBind);
+
+    setTrapGroup(trap, group);
+
+    ASSERT_EQ(2u, vppMock().coppDhcpBindCalls.size());
+    char expected_name[64];
+    snprintf(expected_name, sizeof(expected_name), "copp-policer-0x%lx",
+            (unsigned long)policer);
+    EXPECT_EQ(expected_name, vppMock().coppDhcpBindCalls.back().policerName);
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isBind);
+
+    setTrapAction(trap, SAI_PACKET_ACTION_DROP);
+    ASSERT_EQ(3u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls.back().isBind);
+
+    setTrapAction(trap, SAI_PACKET_ACTION_COPY);
+    ASSERT_EQ(4u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isBind);
+
+    removeTrap(trap);
+    ASSERT_EQ(5u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls.back().isBind);
+}
+
+TEST_F(SwitchVppDhcpTrap, DhcpSemanticBindingsAreIndependentByFamily)
+{
+    auto dhcp4 = createTrap(SAI_PACKET_ACTION_TRAP);
+    auto dhcp6 = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+
+    ASSERT_EQ(2u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls[0].isIpv6);
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls[1].isIpv6);
+
+    removeTrap(dhcp4);
+    ASSERT_EQ(3u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls.back().isIpv6);
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls.back().isBind);
+
+    removeTrap(dhcp6);
+    ASSERT_EQ(4u, vppMock().coppDhcpBindCalls.size());
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isIpv6);
+    EXPECT_FALSE(vppMock().coppDhcpBindCalls.back().isBind);
+}
+
+TEST(SwitchVpp, DisabledCoppKeepsDhcpDeliveryWithoutProgrammingSemanticRows)
+{
+    // sonicExtFeatureEnabled() caches startup state process-wide. Re-exec this
+    // case so it observes a clean cache with control-plane policing absent.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        auto sc = std::make_shared<SwitchConfig>(0, "");
+        sc->m_saiSwitchType = SAI_SWITCH_TYPE_NPU;
+        sc->m_switchType = SAI_VS_SWITCH_TYPE_VPP;
+        sc->m_bootType = SAI_VS_BOOT_TYPE_COLD;
+        sc->m_useTapDevice = false;
+        sc->m_laneMap = LaneMap::getDefaultLaneMap(0);
+        sc->m_eventQueue = std::make_shared<EventQueue>(std::make_shared<Signal>());
+        auto scc = std::make_shared<SwitchConfigContainer>();
+        scc->insert(sc);
+        auto mgr = std::make_shared<RealObjectIdManager>(0, scc);
+        const sai_object_id_t switch_id = 0x2100000000;
+        auto sw = std::make_shared<SwitchVpp>(switch_id, mgr, sc);
+
+        vppMock().reset();
+        vppMock().enabledFeatures.insert("l2-trap-fixup");
+        vppMock().enabledFeatures.insert("l2-vlan-filter");
+        const auto trap = mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP, switch_id);
+        sai_attribute_t attrs[2]{};
+        attrs[0].id = SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE;
+        attrs[0].value.s32 = SAI_HOSTIF_TRAP_TYPE_DHCP;
+        attrs[1].id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+        attrs[1].value.s32 = SAI_PACKET_ACTION_TRAP;
+
+        const auto status = sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP,
+                sai_serialize_object_id(trap), switch_id, 2, attrs);
+        _exit(status == SAI_STATUS_SUCCESS && sw->m_dhcp_trap_active &&
+                sw->m_trap_map.count(trap) == 1 &&
+                sw->m_semantic_trap_binding_owner.at(SAI_HOSTIF_TRAP_TYPE_DHCP) == trap &&
+                vppMock().queriedFeature == "copp" &&
+                vppMock().coppDhcpBindCalls.empty() ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(SwitchVppDhcpTrap, NeighborMissUsesItsSemanticBinding)
+{
+    auto policer = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_POLICER, m_switchId);
+    auto group = createTrapGroup(policer);
+    auto trap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_NEIGHBOR_MISS);
+
+    ASSERT_EQ(1u, vppMock().coppNeighborMissBindCalls.size());
+    EXPECT_EQ("", vppMock().coppNeighborMissBindCalls.back().policerName);
+    EXPECT_TRUE(vppMock().coppNeighborMissBindCalls.back().isBind);
+
+    setTrapGroup(trap, group);
+    ASSERT_EQ(2u, vppMock().coppNeighborMissBindCalls.size());
+    EXPECT_TRUE(vppMock().coppNeighborMissBindCalls.back().isBind);
+
+    removeTrap(trap);
+    ASSERT_EQ(3u, vppMock().coppNeighborMissBindCalls.size());
+    EXPECT_FALSE(vppMock().coppNeighborMissBindCalls.back().isBind);
 }
 
 TEST_F(SwitchVppDhcpTrap, ReplacementCopyTrapWinsOnlyOnceTheOldTrapIsGone)
@@ -1915,17 +2517,105 @@ TEST_F(SwitchVppDhcpTrap, CopyLeavesTheOtherPuntsAlone)
 }
 
 /*
- * The local 255.255.255.255/32 route is installed only while the DHCP trap
- * action is COPY: under TRAP (or without a DHCP trap) a client broadcast is
- * punted at the VLAN member and routed ports keep VPP's default drop on
- * 255.255.255.255/32, while 255.255.255.255 stays in the IP2ME address set once
- * any VRF table is set up.
+ * The local 255.255.255.255/32 route is installed while the DHCP trap is
+ * active so routed ingress reaches the CPU under either TRAP or COPY. The
+ * VLAN-member classifier still distinguishes TRAP from COPY delivery.
  */
-TEST_F(SwitchVppDhcpTrap, TheBviTableReceivesLimitedBroadcastsOnlyUnderCopy)
+TEST_F(SwitchVppDhcpTrap, RouteFailuresRollBackTrapCreateSetAndRemove)
+{
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+
+    auto trap = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP, m_switchId);
+    sai_attribute_t attrs[2]{};
+    attrs[0].id = SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE;
+    attrs[0].value.s32 = SAI_HOSTIF_TRAP_TYPE_DHCP;
+    attrs[1].id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    attrs[1].value.s32 = SAI_PACKET_ACTION_TRAP;
+
+    g_ip4RouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap),
+                    m_switchId, 2, attrs));
+    EXPECT_FALSE(m_sw->m_dhcp_trap_active);
+    EXPECT_FALSE(receivesLimitedBroadcast(0));
+    EXPECT_EQ(0u, m_sw->m_trap_map.count(trap));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap),
+                    m_switchId, 2, attrs));
+    EXPECT_TRUE(m_sw->m_dhcp_trap_active);
+    EXPECT_TRUE(receivesLimitedBroadcast(0));
+
+    sai_attribute_t action{};
+    action.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    action.value.s32 = SAI_PACKET_ACTION_DROP;
+    g_ip4RouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    EXPECT_TRUE(m_sw->m_dhcp_trap_active);
+    EXPECT_TRUE(receivesLimitedBroadcast(0));
+
+    sai_attribute_t stored{};
+    stored.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->get(SAI_OBJECT_TYPE_HOSTIF_TRAP, trap, 1, &stored));
+    EXPECT_EQ(SAI_PACKET_ACTION_TRAP, stored.value.s32);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    EXPECT_FALSE(m_sw->m_dhcp_trap_active);
+    EXPECT_FALSE(receivesLimitedBroadcast(0));
+
+    action.value.s32 = SAI_PACKET_ACTION_TRAP;
+    g_ip4RouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    EXPECT_FALSE(m_sw->m_dhcp_trap_active);
+    EXPECT_FALSE(receivesLimitedBroadcast(0));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    EXPECT_TRUE(m_sw->m_dhcp_trap_active);
+    EXPECT_TRUE(receivesLimitedBroadcast(0));
+
+    g_ip4RouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->remove(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap)));
+    EXPECT_EQ(1u, m_sw->m_trap_map.count(trap));
+    EXPECT_TRUE(m_sw->m_dhcp_trap_active);
+    EXPECT_TRUE(receivesLimitedBroadcast(0));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->remove(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap)));
+    EXPECT_FALSE(m_sw->m_dhcp_trap_active);
+    EXPECT_FALSE(receivesLimitedBroadcast(0));
+}
+
+TEST_F(SwitchVppDhcpTrap, FailedVrfRouteIsNotCachedAndCanRetry)
+{
+    createTrap(SAI_PACKET_ACTION_TRAP);
+    auto vrf = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, m_switchId);
+
+    g_ip4RouteResults = {-1};
+    EXPECT_EQ(-1, m_sw->vpp_add_ip_vrf(vrf, VRF_TABLE));
+    EXPECT_EQ(0u, m_sw->vrf_objMap.count(vrf));
+    // ip_vrf_add() may have created the table or found it already present.
+    // The failed caller must not delete shared table state it does not own.
+    EXPECT_EQ(1u, vppMock().vrfTables.count(VRF_TABLE));
+    EXPECT_FALSE(receivesLimitedBroadcast(VRF_TABLE));
+
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(vrf, VRF_TABLE));
+    EXPECT_EQ(1u, m_sw->vrf_objMap.count(vrf));
+    EXPECT_TRUE(receivesLimitedBroadcast(VRF_TABLE));
+}
+
+TEST_F(SwitchVppDhcpTrap, ActiveTrapReceivesRoutedLimitedBroadcasts)
 {
     auto trap = createTrap(SAI_PACKET_ACTION_TRAP);
     addMembers();
 
+    // No IPv4 table has been registered yet, so the route is installed when
+    // the BVI/RIF creates that table below.
     EXPECT_FALSE(receivesLimitedBroadcast(0));
     EXPECT_FALSE(policesLimitedBroadcast());
 
@@ -1937,13 +2627,18 @@ TEST_F(SwitchVppDhcpTrap, TheBviTableReceivesLimitedBroadcastsOnlyUnderCopy)
     setTrapAction(trap, SAI_PACKET_ACTION_COPY);
     expectCopy();
 
-    // the route stays with the table, not the BVI, while COPY is active
+    // the route stays with the table, not the BVI, while the trap is active
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->vpp_delete_bvi_interface(m_rif));
 
     EXPECT_TRUE(receivesLimitedBroadcast(0));
     EXPECT_TRUE(policesLimitedBroadcast());
 
     setTrapAction(trap, SAI_PACKET_ACTION_TRAP);
+
+    EXPECT_TRUE(receivesLimitedBroadcast(0));
+    EXPECT_TRUE(policesLimitedBroadcast());
+
+    setTrapAction(trap, SAI_PACKET_ACTION_DROP);
 
     EXPECT_FALSE(receivesLimitedBroadcast(0));
     EXPECT_TRUE(policesLimitedBroadcast());
@@ -1953,14 +2648,14 @@ TEST_F(SwitchVppDhcpTrap, AVrfTableReceivesLimitedBroadcastsUntilItIsRemoved)
 {
     auto vrf = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, m_switchId);
 
-    // without a COPY DHCP trap, a VRF table keeps VPP's default drop while
-    // 255.255.255.255 is registered in the IP2ME address set
+    // Without an active DHCP trap, a VRF table keeps VPP's default drop while
+    // 255.255.255.255 is registered in the IP2ME address set.
     ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(vrf, VRF_TABLE));
     EXPECT_FALSE(receivesLimitedBroadcast(VRF_TABLE));
     EXPECT_TRUE(policesLimitedBroadcast());
     ASSERT_EQ(0, m_sw->vpp_del_ip_vrf(vrf));
 
-    createTrap(SAI_PACKET_ACTION_COPY);
+    createTrap(SAI_PACKET_ACTION_TRAP);
 
     ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(vrf, VRF_TABLE));
 
@@ -1993,11 +2688,11 @@ TEST_F(SwitchVppDhcpTrap, AVrfTableReceivesLimitedBroadcastsUntilItIsRemoved)
 
 /*
  * Table 0 outlives every VRF object, so removing one leaves its route in
- * place while COPY is active.
+ * place while the DHCP trap is active.
  */
 TEST_F(SwitchVppDhcpTrap, TheDefaultTableKeepsItsRouteWhenAVrfObjectGoesAway)
 {
-    createTrap(SAI_PACKET_ACTION_COPY);
+    createTrap(SAI_PACKET_ACTION_TRAP);
 
     ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
 
@@ -2006,6 +2701,386 @@ TEST_F(SwitchVppDhcpTrap, TheDefaultTableKeepsItsRouteWhenAVrfObjectGoesAway)
     ASSERT_EQ(0, m_sw->vpp_del_ip_vrf(m_defaultVr));
 
     EXPECT_TRUE(receivesLimitedBroadcast(0));
+}
+
+/*
+ * SAI_HOSTIF_TRAP_TYPE_DHCPV6 packet action, on the same VLAN. Each test asks
+ * what VPP would do with a DHCPv6 client message, sent to ff02::1:2, on a
+ * member (punted by the l2 input classifier, or let through to the flood) and
+ * with the BVI's flood copy (received, if the BVI's IPv6 table has ff02::1:2
+ * accepting on the BVI and forwarding to local, or dropped).
+ */
+class SwitchVppDhcp6Trap : public SwitchVppDhcpTrap
+{
+    protected:
+
+        // an IPv6 UDP packet as it arrives on a member, to group 33:33:<mac_tail>
+        static std::vector<uint8_t> ip6UdpOnWire(
+                bool tagged,
+                const std::array<uint8_t, 4>& mac_tail,
+                uint16_t dport)
+        {
+            SWSS_LOG_ENTER();
+
+            std::vector<uint8_t> f = {0x33, 0x33, mac_tail[0], mac_tail[1], mac_tail[2], mac_tail[3],
+                                      0x02, 0, 0, 0, 0, 0x01};
+
+            if (tagged)
+            {
+                f.insert(f.end(), {0x81, 0x00, 0x00, (uint8_t)VLAN_ID});
+            }
+
+            f.insert(f.end(), {0x86, 0xdd});
+
+            std::vector<uint8_t> ip(48, 0);
+
+            ip[0] = 0x60;                                   // IPv6
+            ip[5] = 8;                                      // payload length
+            ip[6] = 17;                                     // UDP
+            ip[7] = 1;                                      // hop limit
+            ip[8] = 0xfe; ip[9] = 0x80; ip[23] = 0x01;      // source fe80::1
+            ip[24] = 0xff; ip[25] = 0x02;                   // destination ff02::<mac_tail>
+            memcpy(&ip[36], mac_tail.data(), mac_tail.size());
+            ip[40] = (uint8_t)(546 >> 8);                   // sport 546
+            ip[41] = (uint8_t)(546 & 0xff);
+            ip[42] = (uint8_t)(dport >> 8);
+            ip[43] = (uint8_t)(dport & 0xff);
+
+            f.insert(f.end(), ip.begin(), ip.end());
+
+            return f;
+        }
+
+        // a DHCPv6 client message (SOLICIT, REQUEST, ...) to ff02::1:2
+        static std::vector<uint8_t> dhcp6OnWire(
+                bool tagged)
+        {
+            SWSS_LOG_ENTER();
+
+            return ip6UdpOnWire(tagged, {0x00, 0x01, 0x00, 0x02}, 547);
+        }
+
+        // whether the BVI's flood copy of a DHCPv6 client message is received,
+        // in IPv6 table table_id
+        static bool bviReceivesDhcp6(
+                uint32_t table_id = 0)
+        {
+            SWSS_LOG_ENTER();
+
+            return g_ip6LocalMroutes.count(std::make_tuple(table_id, std::string("ff02::1:2/128"),
+                                                           std::string("bvi100"))) == 1;
+        }
+
+        static bool hasDhcp6LocalForward(
+                uint32_t table_id = 0)
+        {
+            SWSS_LOG_ENTER();
+
+            return g_ip6LocalForwardMroutes.count(
+                    std::make_pair(table_id, std::string("ff02::1:2/128"))) == 1;
+        }
+
+        // TRAP: punted on both members, so the BVI never sees it and needs no route
+        void expectTrap6()
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_EQ(memberPunt(), onMember("bobm0", false, dhcp6OnWire(false)));
+            EXPECT_EQ(tagFixup(), onMember("bobm1.100", true, dhcp6OnWire(true)));
+            EXPECT_TRUE(g_ip6LocalMroutes.empty());
+        }
+
+        // COPY: flooded on both members, and the BVI's copy received
+        void expectCopy6()
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_EQ(MISS, onMember("bobm0", false, dhcp6OnWire(false)));
+            EXPECT_EQ(MISS, onMember("bobm1.100", true, dhcp6OnWire(true)));
+            EXPECT_TRUE(bviReceivesDhcp6());
+        }
+
+        // No trap: normal bridge flooding, without a BVI receive route.
+        void expectNoTrap6()
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_EQ(MISS, onMember("bobm0", false, dhcp6OnWire(false)));
+            EXPECT_EQ(MISS, onMember("bobm1.100", true, dhcp6OnWire(true)));
+            EXPECT_TRUE(g_ip6LocalMroutes.empty());
+        }
+};
+
+TEST_F(SwitchVppDhcp6Trap, TrapPuntsOnTheMembersWithNoRoute)
+{
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+
+    expectTrap6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, NoDhcp6TrapFloodsWithoutBviReceive)
+{
+    addMembers();
+    createBvi();
+
+    expectNoTrap6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, CopyBeforeAnyMemberFloodsAndTheBviCopyIsReceived)
+{
+    createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+
+    expectCopy6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, SetAttributeSwitchesBetweenTrapAndCopyOnExistingMembersAndBvi)
+{
+    auto trap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+    expectTrap6();
+
+    setTrapAction(trap, SAI_PACKET_ACTION_COPY);
+    expectCopy6();
+
+    setTrapAction(trap, SAI_PACKET_ACTION_TRAP);
+    expectTrap6();
+
+    setTrapAction(trap, SAI_PACKET_ACTION_COPY);
+    expectCopy6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, InactiveActionsRestoreDefaultFlooding)
+{
+    auto trap = createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+
+    setTrapAction(trap, SAI_PACKET_ACTION_FORWARD);
+    expectNoTrap6();
+
+    setTrapAction(trap, SAI_PACKET_ACTION_DROP);
+    expectNoTrap6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, RemovingTheCopyTrapRestoresDefaultFlooding)
+{
+    auto trap = createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+    expectCopy6();
+
+    removeTrap(trap);
+    expectNoTrap6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, ReplacementCopyTrapWinsOnlyOnceTheOldTrapIsGone)
+{
+    auto oldTrap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+
+    createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    expectTrap6();
+
+    removeTrap(oldTrap);
+    expectCopy6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, BviGetsTheRouteInItsIpv6TableAndLosesItWhenDeleted)
+{
+    createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+
+    // the BVI's IPv6 table, whatever its router interface's VRF
+    vppMock().interfaceVrfs6["bvi100"] = 7;
+
+    createBvi();
+
+    EXPECT_TRUE(bviReceivesDhcp6(7));
+    EXPECT_EQ(1u, g_ip6LocalMroutes.size());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->vpp_delete_bvi_interface(m_rif));
+
+    EXPECT_TRUE(g_ip6LocalMroutes.empty());
+}
+
+TEST_F(SwitchVppDhcp6Trap, RoutedReceivePersistsAcrossTrapCopyTransitions)
+{
+    // Share table 0 with the BVI so the route keeps its local Forward path
+    // while individual Accept interfaces come and go.
+    addRoutedRif("Ethernet42", 0);
+    auto trap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+
+    EXPECT_EQ(1u, g_ip6LocalMroutes.count(
+            std::make_tuple(0u, std::string("ff02::1:2/128"), std::string("Ethernet42"))));
+    EXPECT_TRUE(hasDhcp6LocalForward());
+
+    createBvi();
+    EXPECT_FALSE(bviReceivesDhcp6());
+    EXPECT_TRUE(hasDhcp6LocalForward());
+
+    setTrapAction(trap, SAI_PACKET_ACTION_COPY);
+    EXPECT_TRUE(bviReceivesDhcp6());
+    EXPECT_TRUE(hasDhcp6LocalForward());
+    EXPECT_EQ(1u, g_ip6LocalMroutes.count(
+            std::make_tuple(0u, std::string("ff02::1:2/128"), std::string("Ethernet42"))));
+
+    setTrapAction(trap, SAI_PACKET_ACTION_TRAP);
+    EXPECT_FALSE(bviReceivesDhcp6());
+    EXPECT_TRUE(hasDhcp6LocalForward());
+    EXPECT_EQ(1u, g_ip6LocalMroutes.count(
+            std::make_tuple(0u, std::string("ff02::1:2/128"), std::string("Ethernet42"))));
+
+    removeTrap(trap);
+    EXPECT_TRUE(g_ip6LocalMroutes.empty());
+    EXPECT_TRUE(g_ip6LocalForwardMroutes.empty());
+}
+
+TEST_F(SwitchVppDhcp6Trap, ReceiveRouteFailuresRollBackCreateSetAndRemove)
+{
+    addMembers();
+    createBvi();
+
+    auto trap = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP, m_switchId);
+    sai_attribute_t attrs[2];
+    attrs[0].id = SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE;
+    attrs[0].value.s32 = SAI_HOSTIF_TRAP_TYPE_DHCPV6;
+    attrs[1].id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    attrs[1].value.s32 = SAI_PACKET_ACTION_COPY;
+
+    g_ip6MrouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap),
+                    m_switchId, 2, attrs));
+    EXPECT_EQ(0u, m_sw->m_trap_map.count(trap));
+    auto stored_traps = m_sw->m_objectHash.find(SAI_OBJECT_TYPE_HOSTIF_TRAP);
+    EXPECT_TRUE(stored_traps == m_sw->m_objectHash.end() ||
+            stored_traps->second.count(sai_serialize_object_id(trap)) == 0);
+    expectNoTrap6();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap),
+                    m_switchId, 2, attrs));
+    expectCopy6();
+
+    sai_attribute_t action{};
+    action.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    action.value.s32 = SAI_PACKET_ACTION_TRAP;
+    g_ip6MrouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    expectCopy6();
+
+    sai_attribute_t stored{};
+    stored.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->get(SAI_OBJECT_TYPE_HOSTIF_TRAP, trap, 1, &stored));
+    EXPECT_EQ(SAI_PACKET_ACTION_COPY, stored.value.s32);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    expectTrap6();
+
+    action.value.s32 = SAI_PACKET_ACTION_COPY;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    expectCopy6();
+
+    g_ip6MrouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->remove(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap)));
+    EXPECT_EQ(1u, m_sw->m_trap_map.count(trap));
+    expectCopy6();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->remove(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap)));
+    expectNoTrap6();
+}
+
+TEST_F(SwitchVppDhcp6Trap, FailedOverlappingTransitionsRestoreThePreviousPolicer)
+{
+    addMembers();
+    createBvi();
+
+    const auto policerA = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_POLICER, m_switchId);
+    const auto policerB = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_POLICER, m_switchId);
+    const auto groupA = createTrapGroup(policerA);
+    const auto groupB = createTrapGroup(policerB);
+    const auto oldTrap = createTrap(
+            SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_DHCPV6, groupA);
+    const auto replacement = createTrap(
+            SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6, groupB);
+
+    char expectedB[64];
+    snprintf(expectedB, sizeof(expectedB), "copp-policer-0x%lx",
+            (unsigned long)policerB);
+    ASSERT_FALSE(vppMock().coppDhcpBindCalls.empty());
+    EXPECT_EQ(expectedB, vppMock().coppDhcpBindCalls.back().policerName);
+    EXPECT_EQ(replacement,
+            m_sw->m_semantic_trap_binding_owner.at(SAI_HOSTIF_TRAP_TYPE_DHCPV6));
+
+    // Removing the old TRAP would expose COPY and add the BVI receive route.
+    // If that route update fails, the provider row must remain owned by the
+    // replacement trap and policer B, not be rebound to the old policer A.
+    g_ip6MrouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->remove(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(oldTrap)));
+    ASSERT_FALSE(vppMock().coppDhcpBindCalls.empty());
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isBind);
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isIpv6);
+    EXPECT_EQ(expectedB, vppMock().coppDhcpBindCalls.back().policerName);
+    EXPECT_EQ(replacement,
+            m_sw->m_semantic_trap_binding_owner.at(SAI_HOSTIF_TRAP_TYPE_DHCPV6));
+
+    // The same invariant holds when deactivating the old owner through SET.
+    sai_attribute_t action{};
+    action.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    action.value.s32 = SAI_PACKET_ACTION_DROP;
+    g_ip6MrouteResults = {-1};
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->set(SAI_OBJECT_TYPE_HOSTIF_TRAP,
+                    sai_serialize_object_id(oldTrap), &action));
+    ASSERT_FALSE(vppMock().coppDhcpBindCalls.empty());
+    EXPECT_TRUE(vppMock().coppDhcpBindCalls.back().isBind);
+    EXPECT_EQ(expectedB, vppMock().coppDhcpBindCalls.back().policerName);
+    EXPECT_EQ(replacement,
+            m_sw->m_semantic_trap_binding_owner.at(SAI_HOSTIF_TRAP_TYPE_DHCPV6));
+}
+
+TEST_F(SwitchVppDhcp6Trap, AdminDownBviDoesNotReceiveDhcp6Copy)
+{
+    createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi(false);
+
+    EXPECT_FALSE(bviReceivesDhcp6());
+}
+
+TEST_F(SwitchVppDhcp6Trap, OnlyDhcp6IsPuntedAmongIpv6Multicast)
+{
+    addMembers();
+
+    // all-nodes multicast is flooded as before
+    EXPECT_EQ(MISS, onMember("bobm0", false, ip6UdpOnWire(false, {0x00, 0x00, 0x00, 0x01}, 547)));
+    EXPECT_EQ(MISS, onMember("bobm1.100", true, ip6UdpOnWire(true, {0x00, 0x00, 0x00, 0x01}, 547)));
+}
+
+TEST_F(SwitchVppDhcp6Trap, Dhcp6AndDhcp4ActionsAreIndependent)
+{
+    createTrap(SAI_PACKET_ACTION_TRAP);
+    createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+    addMembers();
+    createBvi();
+
+    expectCopy6();
+    expectTrap();
+
+    // broadcast ARP is still punted on the tagged member, whose chain ends in the DHCPv6 table
+    EXPECT_EQ(tagFixup(), onMember("bobm1.100", true, arpOnWire(true)));
 }
 
 /*

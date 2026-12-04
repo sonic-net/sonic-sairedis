@@ -36,6 +36,10 @@ using namespace saivs;
  *     this).  When the DHCP trap's action is SAI_PACKET_ACTION_COPY
  *     the broadcast is flooded instead and the CPU gets the BVI's copy;
  *     see s_dhcp_member_sessions.
+ *   - DHCPv6 client multicast (dst 33:33:00:01:00:02): trapped the same
+ *     way, or flooded with the BVI's copy delivered through an
+ *     ff02::1:2 route when the DHCPv6 trap's action is
+ *     SAI_PACKET_ACTION_COPY; see s_dhcp6_member_sessions.
  *
  * LLDP needs the classifier to work around a VPP behavior: link-local
  * multicast frames (DA in 01:80:c2:00:00:00..0F) are flooded by the BD
@@ -99,7 +103,7 @@ using namespace saivs;
  *
  *   Untagged member  (wire ethertype is the inner protocol):
  *     IP4 slot   <- untag_ip4_table   (DHCPv4 broadcast match)
- *     IP6 slot   <- untag_ip6mc_table (33:33 DA prefix), else ~0
+ *     IP6 slot   <- untag_dhcp6_table (DHCPv6 client multicast DA)
  *     OTHER slot <- untag_other_table (LLDP match)
  *     No chain between them: DHCPv4 only ever reaches the IP4 slot,
  *     IPv6 only the IP6 slot, LLDP only OTHER.  The ARP and IPv6
@@ -111,15 +115,19 @@ using namespace saivs;
  *     OTHER slot <- tag_dhcp_table (DHCPv4 over .1Q match)
  *                       |  on miss
  *                       v
+ *                   tag_dhcp6_table (DHCPv6 over .1Q match)
+ *                       |  on miss
+ *                       v
  *                   continue normal L2 path
  *     (LLDP is never tagged, so no tagged-LLDP table is needed.)
  *
  *   With flood suppression configured, the punting variants take over.
  *   Untagged, each simply owns its own slot:
  *     ARP   -> OTHER slot <- untag_arp_table -> untag_other_table
- *     IPv6  -> IP6 slot   <- untag_ip6mc_table
+ *     IPv6  -> IP6 slot   <- untag_ip6mc_table (replaces untag_dhcp6_table)
  *   Tagged, everything shares the OTHER slot, so the head of the
- *   miss-chain encodes the combination:
+ *   miss-chain encodes the combination (tag_dhcp_table always chains on
+ *   to tag_dhcp6_table):
  *     both     -> tag_ip6mc_table      -> tag_arp_table -> tag_dhcp_table
  *     IPv6only -> tag_ip6mc_only_table ->                  tag_dhcp_table
  *     ARP only -> tag_arp_table        ->                  tag_dhcp_table
@@ -127,13 +135,13 @@ using namespace saivs;
  *
  * Hit-next graph slots out of l2-input-classify, resolved once via
  * vpp_add_node_next():
- *   - linux-cp-punt          : LLDP, untagged DHCPv4, untagged ARP and
- *     untagged IPv6 multicast
- *   - sonic-ext-l2-trap-fixup: tagged DHCPv4, tagged ARP and tagged IPv6
- *     multicast (rewrites VLIB_RX from bridged sub-if to parent phys
+ *   - linux-cp-punt          : LLDP, untagged DHCPv4/DHCPv6, untagged ARP
+ *     and untagged IPv6 multicast
+ *   - sonic-ext-l2-trap-fixup: tagged DHCPv4/DHCPv6, tagged ARP and tagged
+ *     IPv6 multicast (rewrites VLIB_RX from bridged sub-if to parent phys
  *     before handing to linux-cp-punt, because a bridged sub-if has no
  *     LCP pair).
- *   - sonic-ext-l2-trap-learn: DHCPv4, ARP and IPv6 multicast, tagged and
+ *   - sonic-ext-l2-trap-learn: DHCPv4, DHCPv6, ARP and IPv6 multicast, tagged and
  *     untagged, in place of the two above when the l2-trap-learn feature
  *     is on.  A trapped frame never reaches l2-learn, so its source MAC
  *     is never learned, while an ASIC learns the source MAC of the frames
@@ -165,6 +173,7 @@ static uint32_t s_untag_other_table = ~0;     /* LLDP by ethertype */
 static uint32_t s_untag_ip4_table   = ~0;     /* DHCPv4 client broadcast */
 static uint32_t s_untag_arp_table   = ~0;     /* broadcast ARP (bcast flood NONE) */
 static uint32_t s_untag_ip6mc_table = ~0;     /* IPv6 multicast, IP6 slot (mcast flood NONE) */
+static uint32_t s_untag_dhcp6_table = ~0;     /* DHCPv6 client multicast, IP6 slot otherwise */
 
 /* Tagged member table: outer ethertype is 0x8100, so EVERY tagged
  * frame (including IPv4-inside-VLAN) lands in the other slot.  LLDP is
@@ -177,7 +186,8 @@ static uint32_t s_untag_ip6mc_table = ~0;     /* IPv6 multicast, IP6 slot (mcast
  * so the IPv6-multicast head exists in two variants -- one that chains
  * through the ARP table and one that skips it -- to cover all four
  * on/off combinations. */
-static uint32_t s_tag_dhcp_table  = ~0;       /* DHCPv4 broadcast over .1Q */
+static uint32_t s_tag_dhcp6_table = ~0;       /* DHCPv6 client multicast over .1Q, chain tail */
+static uint32_t s_tag_dhcp_table  = ~0;       /* DHCPv4 broadcast over .1Q -> s_tag_dhcp6_table */
 static uint32_t s_tag_arp_table   = ~0;       /* broadcast ARP over .1Q -> s_tag_dhcp_table */
 static uint32_t s_tag_ip6mc_table = ~0;       /* IPv6 mcast over .1Q -> s_tag_arp_table */
 static uint32_t s_tag_ip6mc_only_table = ~0;  /* IPv6 mcast over .1Q -> s_tag_dhcp_table */
@@ -297,6 +307,113 @@ static void l2_punt_dhcp_sessions_set(bool present)
 
     SWSS_LOG_NOTICE("l2_punt_dhcp_sessions_set: DHCPv4 member sessions %s",
                     present ? "installed (trap)" : "removed (copy)");
+}
+
+/*
+ * SAI_HOSTIF_TRAP_TYPE_DHCPV6 packet action.
+ *
+ * Every DHCPv6 client message is sent to All_DHCP_Relay_Agents_and_Servers,
+ * ff02::1:2, so it is matched on the destination MAC alone,
+ * 33:33:00:01:00:02 (RFC 2464).  Neither the IPv6 nor the UDP header is
+ * matched, so IPv6 extension headers do not cause a miss.  Anything else
+ * sent to that MAC is trapped along with it: Relay-Forward from another
+ * relay on the link, MLDv1 reports for ff02::1:2, and the other groups
+ * ending in 0001:0002.
+ *
+ * As for DHCPv4, the member sessions emulate SAI_PACKET_ACTION_TRAP and are
+ * removed for SAI_PACKET_ACTION_COPY.  The client multicast then floods,
+ * and the CPU gets the BVI's copy through the ff02::1:2 route that
+ * vpp_dhcp6_mroute() installs on every BVI while the action is COPY.
+ */
+static bool     s_dhcp6_member_sessions = false; /* DHCPv6 sessions present in the member tables */
+
+static const uint8_t s_dhcp6_mac[6] = { 0x33, 0x33, 0x00, 0x01, 0x00, 0x02 };
+
+/* Untagged member: see s_untag_dhcp6_table.  The ethertype is implied by
+ * the IP6 slot. */
+static void dhcp6_untag_match(uint8_t m[16])
+{
+    memset(m, 0, 16);
+    memcpy(m, s_dhcp6_mac, sizeof(s_dhcp6_mac));
+}
+
+/* Tagged member: the same over .1Q, see s_tag_dhcp6_table. */
+static void dhcp6_tag_match(uint8_t m[32])
+{
+    memset(m, 0, 32);
+    memcpy(m, s_dhcp6_mac, sizeof(s_dhcp6_mac));
+    m[16] = 0x86; m[17] = 0xDD;
+}
+
+/*
+ * Adds or removes the member DHCPv6 sessions so that they are present
+ * exactly when the DHCPv6 trap action is not COPY.  Like
+ * l2_punt_dhcp_sessions_set(), it does nothing before the member tables
+ * exist.
+ */
+static int l2_punt_dhcp6_sessions_set(bool present)
+{
+    SWSS_LOG_ENTER();
+
+    if (!s_l2_punt_classify_inited || present == s_dhcp6_member_sessions)
+        return 0;
+
+    bool untag_changed = false;
+
+    if (s_untag_dhcp6_table != ~0u) {
+        uint32_t untag_next = s_trap_learn_next_index != ~0u
+            ? s_trap_learn_next_index : s_punt_next_index;
+        uint8_t m[16];
+        dhcp6_untag_match(m);
+        int ret = present ?
+            vpp_classify_session_add(s_untag_dhcp6_table, untag_next,
+                                     m, 16, 0, 0, SAIVS_CLASSIFY_ACTION_NONE) :
+            vpp_classify_session_del(s_untag_dhcp6_table, m, 16);
+        if (ret != 0) {
+            SWSS_LOG_ERROR("Failed to %s the untagged DHCPv6 member session: %d",
+                           present ? "add" : "remove", ret);
+            return ret;
+        }
+        untag_changed = true;
+    }
+
+    if (s_tag_dhcp6_table != ~0u) {
+        uint32_t tag_next = s_trap_learn_next_index != ~0u
+            ? s_trap_learn_next_index : s_trap_fixup_next_index;
+        uint8_t m[32];
+        dhcp6_tag_match(m);
+        int ret = present ?
+            vpp_classify_session_add(s_tag_dhcp6_table, tag_next,
+                                     m, 32, 0, 0, SAIVS_CLASSIFY_ACTION_NONE) :
+            vpp_classify_session_del(s_tag_dhcp6_table, m, 32);
+        if (ret != 0) {
+            SWSS_LOG_ERROR("Failed to %s the tagged DHCPv6 member session: %d",
+                           present ? "add" : "remove", ret);
+
+            if (untag_changed) {
+                uint32_t untag_next = s_trap_learn_next_index != ~0u
+                    ? s_trap_learn_next_index : s_punt_next_index;
+                uint8_t untag_match[16];
+                dhcp6_untag_match(untag_match);
+                int rollback = present ?
+                    vpp_classify_session_del(s_untag_dhcp6_table, untag_match, 16) :
+                    vpp_classify_session_add(s_untag_dhcp6_table, untag_next,
+                            untag_match, 16, 0, 0, SAIVS_CLASSIFY_ACTION_NONE);
+                if (rollback != 0) {
+                    SWSS_LOG_ERROR("Failed to roll back the untagged DHCPv6 member session: %d",
+                                   rollback);
+                }
+            }
+            return ret;
+        }
+    }
+
+    s_dhcp6_member_sessions = present;
+
+    SWSS_LOG_NOTICE("l2_punt_dhcp6_sessions_set: DHCPv6 member sessions %s",
+                    present ? "installed (trap)" : "removed (copy)");
+
+    return 0;
 }
 
 /* Called only from the single SAI processing thread; the s_* globals need no locking. */
@@ -573,6 +690,59 @@ static int l2_punt_classify_init()
         }
     }
 
+    /* --- Untagged IP6-slot table: DHCPv6 client multicast ---
+     *
+     * Bound to the IP6 slot of members whose VLAN does not punt all IPv6
+     * multicast; s_untag_ip6mc_table punts DHCPv6 along with the rest of
+     * 33:33.  Match is the destination MAC 33:33:00:01:00:02 (bytes 0..5),
+     * see dhcp6_untag_match().  No chain on miss: other IPv6 traffic
+     * continues on the L2 path.
+     *
+     * The session is added by l2_punt_dhcp6_sessions_set(), only while the
+     * DHCPv6 trap action is not COPY.
+     */
+    {
+        uint8_t mask[16] = {0};
+        mask[0] = mask[1] = mask[2] = mask[3] = mask[4] = mask[5] = 0xFF;
+
+        if (vpp_classify_table_create(
+                8 /*nbuckets*/, 4*1024 /*memory_size: 1 session*/,
+                0 /*skip*/, 1 /*match_n_vectors*/,
+                ~0 /*next_table=none*/,
+                ~0 /*miss_next=continue*/,
+                mask, 16, &s_untag_dhcp6_table) != 0) {
+            SWSS_LOG_ERROR("l2_punt_classify_init: untag_dhcp6 table create failed");
+            s_untag_dhcp6_table = ~0;
+        }
+    }
+
+    /* --- Tagged DHCPv6-over-.1Q table, the tail of the tagged chain ---
+     *
+     * Match span: 0..17 -> skip=0, match=2 (32-byte vector).
+     *   bytes  0..5  -> dst MAC = 33:33:00:01:00:02
+     *   bytes 16..17 -> inner ethertype = 0x86DD (IPv6)
+     *
+     * Created before s_tag_dhcp_table, which chains to it on miss, so every
+     * tagged chain head ends here.  hit_next is sonic-ext-l2-trap-fixup (or
+     * sonic-ext-l2-trap-learn) for the usual reason: a bridged sub-if has no
+     * LCP pair.  The session is added by l2_punt_dhcp6_sessions_set().
+     */
+    if (s_trap_fixup_next_index != ~0u) {
+        uint8_t mask[32] = {0};
+        mask[0] = mask[1] = mask[2] = mask[3] = mask[4] = mask[5] = 0xFF;
+        mask[16] = 0xFF; mask[17] = 0xFF;
+
+        if (vpp_classify_table_create(
+                8 /*nbuckets*/, 4*1024 /*memory_size: 1 session*/,
+                0 /*skip*/, 2 /*match_n_vectors*/,
+                ~0 /*next_table=none*/,
+                ~0 /*miss_next=continue*/,
+                mask, 32, &s_tag_dhcp6_table) != 0) {
+            SWSS_LOG_ERROR("l2_punt_classify_init: tag_dhcp6 table create failed");
+            s_tag_dhcp6_table = ~0;
+        }
+    }
+
     /* --- Tagged DHCP table.  Frame at l2-input-classify on a tagged
      *     sub-if still carries the outer 802.1Q tag (VTR pop has not
      *     yet run), so all post-L2 offsets shift by +4.
@@ -595,7 +765,8 @@ static int l2_punt_classify_init()
      *
      * As for the untagged table, the session (dhcp_tag_match()) is added
      * by l2_punt_dhcp_sessions_set().  The table itself is created either
-     * way, because the ARP and IPv6-multicast tables chain to it.
+     * way, because the ARP and IPv6-multicast tables chain to it.  On miss
+     * it chains to s_tag_dhcp6_table.
      */
     if (s_trap_fixup_next_index != ~0u) {
         uint8_t mask[48] = {0};
@@ -607,7 +778,8 @@ static int l2_punt_classify_init()
         if (vpp_classify_table_create(
                 8, 4*1024 /*memory_size: 1 session*/,
                 0 /*skip*/, 3 /*match_n_vectors*/,
-                ~0 /*next_table*/, ~0 /*miss_next*/,
+                s_tag_dhcp6_table /*next_table: chain to DHCPv6 on miss*/,
+                ~0 /*miss_next*/,
                 mask, 48, &s_tag_dhcp_table) != 0) {
             SWSS_LOG_ERROR("l2_punt_classify_init: tag_dhcp table create failed");
             s_tag_dhcp_table = ~0;
@@ -716,11 +888,12 @@ static int l2_punt_classify_init()
     s_l2_punt_classify_inited = true;
     SWSS_LOG_NOTICE("L2 punt classify tables initialized: "
                     "untag_ip4=%u untag_other=%u untag_arp=%u untag_ip6mc=%u "
+                    "untag_dhcp6=%u tag_dhcp6=%u "
                     "tag_dhcp=%u tag_arp=%u tag_ip6mc=%u tag_ip6mc_only=%u "
                     "punt_next=%u trap_fixup_next=%u trap_learn_next=%u "
                     "vlan_filter_next=%u",
                     s_untag_ip4_table, s_untag_other_table, s_untag_arp_table,
-                    s_untag_ip6mc_table,
+                    s_untag_ip6mc_table, s_untag_dhcp6_table, s_tag_dhcp6_table,
                     s_tag_dhcp_table, s_tag_arp_table, s_tag_ip6mc_table,
                     s_tag_ip6mc_only_table,
                     s_punt_next_index, s_trap_fixup_next_index, s_trap_learn_next_index,
@@ -742,13 +915,15 @@ static int l2_punt_classify_init()
  * s_untag_arp_table and s_untag_ip6mc_table comments in
  * l2_punt_classify_init().
  *
- * punt_dhcp is switch-wide rather than per VLAN: it is false while the
- * SAI_HOSTIF_TRAP_TYPE_DHCP action is COPY.  It is applied to the shared
- * DHCP tables, not by picking a table here, so every member's chain stays
- * as it is.
+ * punt_dhcp and punt_dhcp6 are switch-wide rather than per VLAN: they are
+ * false while the SAI_HOSTIF_TRAP_TYPE_DHCP and SAI_HOSTIF_TRAP_TYPE_DHCPV6
+ * actions, respectively, are COPY.  They are applied to the shared DHCP
+ * tables, not by picking a table here, so every member's chain stays as it
+ * is.
  */
 static int l2_punt_classify_apply(const char *hwif_name, bool is_tagged,
-                                  bool punt_arp, bool punt_ip6mc, bool punt_dhcp)
+                                  bool punt_arp, bool punt_ip6mc, bool punt_dhcp,
+                                  bool punt_dhcp6)
 {
     SWSS_LOG_ENTER();
     if (l2_punt_classify_init() != 0) {
@@ -757,15 +932,19 @@ static int l2_punt_classify_apply(const char *hwif_name, bool is_tagged,
     }
 
     l2_punt_dhcp_sessions_set(punt_dhcp);
+    l2_punt_dhcp6_sessions_set(punt_dhcp6);
 
     /* Tagged frames carry outer ethertype 0x8100, so they all land in the
      * OTHER slot and every tagged punt has to share one miss-chain.
      * Untagged frames carry the inner ethertype on the wire, so DHCPv4
      * (0x0800) lands in the IP4 slot, IPv6 (0x86DD) in the IP6 slot and
      * LLDP (0x88CC) in the OTHER slot -- three separate slots, so the
-     * untagged punts do not interact at all. */
+     * untagged punts do not interact at all.  The IP6 slot holds the
+     * DHCPv6 table unless all IPv6 multicast, DHCPv6 included, is punted. */
     uint32_t ip4_tbl = is_tagged ? (uint32_t)~0u : s_untag_ip4_table;
-    uint32_t ip6_tbl = (!is_tagged && punt_ip6mc) ? s_untag_ip6mc_table : (uint32_t)~0u;
+    uint32_t ip6_tbl = is_tagged ? (uint32_t)~0u
+        : (punt_ip6mc && s_untag_ip6mc_table != ~0u) ? s_untag_ip6mc_table
+        : s_untag_dhcp6_table;
     uint32_t other_tbl;
 
     bool arp_ok   = false;
@@ -802,7 +981,7 @@ static int l2_punt_classify_apply(const char *hwif_name, bool is_tagged,
         } else {
             other_tbl = s_untag_other_table;
         }
-        ip6mc_ok = (ip6_tbl != ~0u);
+        ip6mc_ok = (ip6_tbl != ~0u && ip6_tbl == s_untag_ip6mc_table);
     }
 
     if (punt_arp && !arp_ok) {
@@ -840,43 +1019,344 @@ static int l2_punt_classify_remove(const char *hwif_name)
 }
 
 /*
- * Switches DHCPv4 client broadcasts between TRAP (punt, no flood) and COPY
- * (flood, and the CPU gets the BVI's copy).  See the s_dhcp_member_sessions
- * comment.
+ * Switches DHCPv4 client broadcasts between absent, TRAP (punt, no flood),
+ * and COPY (flood, and the CPU gets the BVI's copy). An active trap also
+ * makes 255.255.255.255 a local receive for DHCP arriving on a routed port.
  */
-void SwitchVpp::vpp_set_dhcp_trap_copy(
+sai_status_t SwitchVpp::vpp_set_dhcp_trap_state(
+        _In_ bool active,
         _In_ bool copy)
 {
     SWSS_LOG_ENTER();
 
-    if (copy == m_dhcp_trap_copy)
+    const bool active_changed = active != m_dhcp_trap_active;
+    const bool copy_changed = copy != m_dhcp_trap_copy;
+
+    if (!active_changed && !copy_changed)
     {
-        return;
+        return SAI_STATUS_SUCCESS;
     }
 
-    m_dhcp_trap_copy = copy;
-
-    SWSS_LOG_NOTICE("DHCP hostif trap action %s: DHCPv4 client broadcasts are %s",
-            copy ? "COPY" : "TRAP",
-            copy ? "flooded in their VLAN and copied to the CPU"
-                 : "trapped to the CPU and not flooded");
-
-    l2_punt_dhcp_sessions_set(!copy);
-
-    std::set<uint32_t> vrfs;
-
-    for (const auto &kv : vrf_objMap)
+    if (active_changed)
     {
-        if (kv.second)
+        std::set<uint32_t> vrfs;
+        std::vector<uint32_t> applied;
+
+        for (const auto &kv : vrf_objMap)
         {
-            vrfs.insert(kv.second->m_vrf_id);
+            if (kv.second)
+            {
+                vrfs.insert(kv.second->m_vrf_id);
+            }
+        }
+
+        for (uint32_t vrf_id : vrfs)
+        {
+            if (vpp_ip4_limited_broadcast_receive(vrf_id, active) != 0)
+            {
+                for (auto it = applied.rbegin(); it != applied.rend(); ++it)
+                {
+                    if (vpp_ip4_limited_broadcast_receive(*it, m_dhcp_trap_active) != 0)
+                    {
+                        SWSS_LOG_ERROR("Failed to restore DHCPv4 receive state in VRF %u", *it);
+                    }
+                }
+                return SAI_STATUS_FAILURE;
+            }
+            applied.push_back(vrf_id);
         }
     }
 
-    for (uint32_t vrf_id : vrfs)
+    if (copy_changed)
     {
-        vpp_ip4_limited_broadcast_receive(vrf_id, copy);
+        l2_punt_dhcp_sessions_set(!copy);
     }
+
+    m_dhcp_trap_active = active;
+    m_dhcp_trap_copy = copy;
+
+    SWSS_LOG_NOTICE("DHCP hostif trap state %s: DHCPv4 client broadcasts are %s",
+            active ? (copy ? "COPY" : "TRAP") : "absent",
+            active ? (copy ? "flooded in their VLAN and copied to the CPU"
+                           : "trapped on VLAN members and received on routed RIFs")
+                   : "not received on routed RIFs");
+
+    return SAI_STATUS_SUCCESS;
+}
+
+/*
+ * Switches DHCPv6 client multicast between TRAP (punt at the VLAN member, no
+ * flood) and COPY (flood, and the CPU gets the BVI's copy through the
+ * ff02::1:2 route on every BVI).  See the s_dhcp6_member_sessions comment.
+ */
+sai_status_t SwitchVpp::vpp_set_dhcp6_trap_state(
+        _In_ bool active,
+        _In_ bool copy)
+{
+    SWSS_LOG_ENTER();
+
+    if (active == m_dhcp6_trap_active && copy == m_dhcp6_trap_copy)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    struct RouteTransition
+    {
+        std::string hwif;
+        bool old_receive;
+        bool new_receive;
+    };
+
+    std::vector<RouteTransition> transitions;
+
+    auto routePresent = [this](const std::string &hwif) {
+        for (const auto &table : m_dhcp6_mroute_ifaces)
+        {
+            if (table.second.count(hwif) != 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto rifs = m_objectHash.find(SAI_OBJECT_TYPE_ROUTER_INTERFACE);
+
+    if (rifs != m_objectHash.end())
+    {
+        for (auto &kv : rifs->second)
+        {
+            auto type = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first, SAI_ROUTER_INTERFACE_ATTR_TYPE);
+            if (type == nullptr)
+            {
+                continue;
+            }
+
+            auto admin_v6 = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                    SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE);
+            bool receive = active &&
+                (admin_v6 == nullptr || admin_v6->value.booldata);
+            std::string hwif;
+
+            if (type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_VLAN)
+            {
+                auto vlan = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                        SAI_ROUTER_INTERFACE_ATTR_VLAN_ID);
+                if (vlan == nullptr)
+                {
+                    continue;
+                }
+                auto vid = stored_attr(SAI_OBJECT_TYPE_VLAN,
+                        sai_serialize_object_id(vlan->value.oid),
+                        SAI_VLAN_ATTR_VLAN_ID);
+                if (vid == nullptr)
+                {
+                    continue;
+                }
+                hwif = VppVlanInterface::hwifNameFor(vid->value.u16);
+                receive = receive && copy;
+            }
+            else if (type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_PORT ||
+                     type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_SUB_PORT)
+            {
+                auto port = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                        SAI_ROUTER_INTERFACE_ATTR_PORT_ID);
+                if (port == nullptr)
+                {
+                    continue;
+                }
+                uint16_t vlan_id = 0;
+                if (type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_SUB_PORT)
+                {
+                    auto vlan = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                            SAI_ROUTER_INTERFACE_ATTR_OUTER_VLAN_ID);
+                    if (vlan == nullptr)
+                    {
+                        continue;
+                    }
+                    vlan_id = vlan->value.u16;
+                }
+                hwif = m_ifaceRegistry.resolveHwIfName(port->value.oid, vlan_id);
+            }
+
+            if (!hwif.empty())
+            {
+                bool old_receive = routePresent(hwif);
+                if (old_receive != receive)
+                {
+                    transitions.push_back({hwif, old_receive, receive});
+                }
+            }
+        }
+    }
+
+    const bool old_sessions = s_dhcp6_member_sessions;
+    // With no DHCPv6 trap, preserve normal bridge flooding without punting a
+    // member copy to the CPU. Member classifier sessions emulate TRAP only.
+    const bool new_sessions = active && !copy;
+    bool sessions_changed = false;
+    std::vector<RouteTransition> applied;
+
+    auto rollbackRoutes = [this, &applied]() {
+        for (auto it = applied.rbegin(); it != applied.rend(); ++it)
+        {
+            if (vpp_dhcp6_mroute(it->hwif.c_str(), it->old_receive) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s",
+                               it->hwif.c_str());
+            }
+        }
+    };
+
+    auto applyRoutes = [this, &transitions, &applied]() {
+        for (const auto &transition : transitions)
+        {
+            if (vpp_dhcp6_mroute(transition.hwif.c_str(), transition.new_receive) != 0)
+            {
+                return false;
+            }
+            applied.push_back(transition);
+        }
+        return true;
+    };
+
+    /* Entering COPY must establish every receive path before member trapping
+     * is removed. All other transitions install the member trap first and
+     * then remove or add receive paths. Either order is rolled back on error. */
+    const bool routes_first = copy && !m_dhcp6_trap_copy;
+
+    if (routes_first)
+    {
+        if (!applyRoutes())
+        {
+            rollbackRoutes();
+            return SAI_STATUS_FAILURE;
+        }
+
+        if (old_sessions != new_sessions)
+        {
+            if (l2_punt_dhcp6_sessions_set(new_sessions) != 0)
+            {
+                rollbackRoutes();
+                return SAI_STATUS_FAILURE;
+            }
+            sessions_changed = true;
+        }
+    }
+    else
+    {
+        if (old_sessions != new_sessions)
+        {
+            if (l2_punt_dhcp6_sessions_set(new_sessions) != 0)
+            {
+                return SAI_STATUS_FAILURE;
+            }
+            sessions_changed = true;
+        }
+
+        if (!applyRoutes())
+        {
+            rollbackRoutes();
+            if (sessions_changed && l2_punt_dhcp6_sessions_set(old_sessions) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to restore DHCPv6 member sessions");
+            }
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    m_dhcp6_trap_active = active;
+    m_dhcp6_trap_copy = copy;
+
+    SWSS_LOG_NOTICE("DHCPv6 hostif trap state %s: DHCPv6 client multicast is %s",
+            active ? (copy ? "COPY" : "TRAP") : "absent",
+            active ? (copy ? "flooded in its VLAN and copied to the CPU"
+                           : "trapped on VLAN members and received on routed RIFs")
+                   : "not received on routed RIFs");
+
+    return SAI_STATUS_SUCCESS;
+}
+
+/*
+ * The route goes in the accepting interface's own IPv6 table. In particular,
+ * a BVI is bound to its router interface's VRF for IPv4 only.
+ */
+int SwitchVpp::vpp_dhcp6_mroute(
+        _In_ const char *accept_hwif,
+        _In_ bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    static const uint8_t all_dhcp_relay_agents_and_servers[16] = {
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x02 };
+
+    uint32_t table_id = 0;
+    auto table = m_dhcp6_mroute_ifaces.end();
+
+    if (!is_add)
+    {
+        for (auto it = m_dhcp6_mroute_ifaces.begin();
+                it != m_dhcp6_mroute_ifaces.end(); ++it)
+        {
+            if (it->second.count(accept_hwif) != 0)
+            {
+                table = it;
+                table_id = it->first;
+                break;
+            }
+        }
+        if (table == m_dhcp6_mroute_ifaces.end())
+        {
+            return 0;
+        }
+    }
+    else if (get_interface_vrf(accept_hwif, true, &table_id) != 0)
+    {
+        SWSS_LOG_ERROR("Failed to get the IPv6 table of %s", accept_hwif);
+        return -1;
+    }
+
+    if (is_add)
+    {
+        table = m_dhcp6_mroute_ifaces.find(table_id);
+    }
+    bool present = table != m_dhcp6_mroute_ifaces.end() &&
+        table->second.count(accept_hwif) != 0;
+    if (present == is_add)
+    {
+        return 0;
+    }
+
+    size_t owners = table == m_dhcp6_mroute_ifaces.end() ? 0 : table->second.size();
+    bool with_local_path = is_add ? owners == 0 : owners == 1;
+    int ret = ip6_mroute_local_add_del(table_id, all_dhcp_relay_agents_and_servers, 128,
+                                       accept_hwif, with_local_path, is_add);
+
+    if (ret != 0)
+    {
+        SWSS_LOG_ERROR("Failed to %s ff02::1:2/128 on %s in IPv6 table %u (ret %d)",
+                is_add ? "add" : "remove", accept_hwif, table_id, ret);
+    }
+    else
+    {
+        if (is_add)
+        {
+            m_dhcp6_mroute_ifaces[table_id].insert(accept_hwif);
+        }
+        else
+        {
+            table->second.erase(accept_hwif);
+            if (table->second.empty())
+            {
+                m_dhcp6_mroute_ifaces.erase(table);
+            }
+        }
+
+        SWSS_LOG_NOTICE("%s ff02::1:2/128 accepting on %s and forwarding to local in IPv6 table %u",
+                is_add ? "Added" : "Removed", accept_hwif, table_id);
+    }
+
+    return ret;
 }
 
 /**
@@ -932,7 +1412,12 @@ sai_status_t SwitchVpp::createVlanMember(
 
     CHECK_STATUS(create_internal(SAI_OBJECT_TYPE_VLAN_MEMBER, sid, switch_id, attr_count, attr_list));
 
-    return vpp_create_vlan_member(attr_count, attr_list);
+    sai_status_t status = vpp_create_vlan_member(attr_count, attr_list);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        remove_internal(SAI_OBJECT_TYPE_VLAN_MEMBER, sid);
+    }
+    return status;
 
 }
 
@@ -1109,22 +1594,46 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
         snprintf(host_subifname, sizeof(host_subifname), "%s.%u", hwifname, vlan_id);
 
         /* lcp-auto-subint creates the host tap automatically */
-        create_sub_interface(hwifname, vlan_id, vlan_id);
+        if (create_vlan_sub_interface(hwifname, vlan_id, vlan_id) != 0)
+        {
+            return SAI_STATUS_FAILURE;
+        }
 
         {
             auto parent_rec = m_ifaceRegistry.findByHwif(hwifname);
 
-            if (parent_rec)
+            if (!parent_rec || !m_ifaceRegistry.addSubInterface(parent_rec, vlan_id,
+                    static_cast<uint16_t>(vlan_id)))
             {
-                m_ifaceRegistry.addSubInterface(parent_rec, vlan_id,
-                        static_cast<uint16_t>(vlan_id));
+                delete_sub_interface(hwifname, vlan_id);
+                return SAI_STATUS_FAILURE;
             }
         }
 
         hw_ifname = host_subifname;
 
-        //Create bridge and set the l2 port
-        set_sw_interface_l2_bridge(hw_ifname,bridge_id, true, VPP_API_PORT_TYPE_NORMAL);
+        // Keep the member down until its forwarding and inherited ACL policy
+        // are ready. A failed bind must not expose an unfiltered VLAN member.
+        auto rollback_member = [&]() {
+            m_sub_if_admin_up_pending.erase(hw_ifname);
+            interface_set_state(hw_ifname, false);
+            aclRemoveInterfacePolicy(hw_ifname);
+            aclRemoveInterfacePbh(hw_ifname);
+            set_sw_interface_l2_bridge(hw_ifname, bridge_id, false, VPP_API_PORT_TYPE_NORMAL);
+            swif_bdid_untrack(hw_ifname);
+            if (delete_sub_interface(hwifname, vlan_id) == 0)
+            {
+                aclForgetInterfacePolicy(hw_ifname);
+                m_ifaceRegistry.remove(hw_ifname);
+                m_sub_if_admin_up_pending.erase(hw_ifname);
+            }
+        };
+
+        if (set_sw_interface_l2_bridge(hw_ifname, bridge_id, true, VPP_API_PORT_TYPE_NORMAL) != 0)
+        {
+            rollback_member();
+            return SAI_STATUS_FAILURE;
+        }
 
         swif_bdid_track(hw_ifname, bridge_id);
 
@@ -1138,10 +1647,21 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
             vpp_vlan_type_t push_dot1q = VLAN_DOT1Q;
             uint32_t tag1 = (uint32_t)vlan_id;
             uint32_t tag2 = ~0;
-            set_l2_interface_vlan_tag_rewrite(hw_ifname, tag1, tag2, push_dot1q, vtr_op);
+            if (set_l2_interface_vlan_tag_rewrite(hw_ifname, tag1, tag2, push_dot1q, vtr_op) != 0)
+            {
+                rollback_member();
+                return SAI_STATUS_FAILURE;
+            }
         }
 
-        // Set interface state up, or once the parent is up if it isn't yet
+        if (aclInheritInterfacePolicy(hwifname, hw_ifname) != SAI_STATUS_SUCCESS)
+        {
+            rollback_member();
+            return SAI_STATUS_FAILURE;
+        }
+
+        // Set interface state up, or once the parent is up if it isn't yet.
+        // The inherited policy is ready before either activation path.
         vpp_set_sub_interface_state(hw_ifname, true);
 
         /* Enable L2 classify-based punt on the sub-interface so control
@@ -1153,7 +1673,8 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
          * up, but control-plane punt on this member is not enabled.
          */
         if (l2_punt_classify_apply(hw_ifname, true /*tagged*/, punt_arp, punt_ip6mc,
-                                   !m_dhcp_trap_copy) != 0) {
+                                   !m_dhcp_trap_copy,
+                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0) {
             SWSS_LOG_WARN("l2_punt_classify_apply failed for tagged member %s (vlan %u)",
                           hw_ifname, vlan_id);
         }
@@ -1179,7 +1700,8 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
          * Treated as best-effort; see the tagged branch above.
          */
         if (l2_punt_classify_apply(hw_ifname, false /*untagged*/, punt_arp, punt_ip6mc,
-                                   !m_dhcp_trap_copy) != 0) {
+                                   !m_dhcp_trap_copy,
+                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0) {
             SWSS_LOG_WARN("l2_punt_classify_apply failed for untagged member %s (vlan %u)",
                           hw_ifname, vlan_id);
         }
@@ -1203,7 +1725,7 @@ sai_status_t SwitchVpp::removeVlanMember(
 {
     SWSS_LOG_ENTER();
 
-    vpp_remove_vlan_member(objectId);
+    CHECK_STATUS(vpp_remove_vlan_member(objectId));
 
     auto sid = sai_serialize_object_id(objectId);
 
@@ -1299,9 +1821,9 @@ sai_status_t SwitchVpp::vpp_remove_vlan_member(
         return SAI_STATUS_FAILURE;
     }
 
-    hwif_str = m_ifaceRegistry.resolveHwIfName(port_id, 0);
-
-    if (hwif_str.empty())
+    // Default VLAN members can be removed before their ports are registered.
+    // Resolve the stored lanes when the registry has no physical port yet.
+    if (!vppGetHwIfNameForPort(port_id, 0, hwif_str))
     {
         SWSS_LOG_NOTICE("No VPP interface found for bridge port id :%s",
                 sai_serialize_object_id(br_port_oid).c_str());
@@ -1342,6 +1864,82 @@ sai_status_t SwitchVpp::vpp_remove_vlan_member(
         snprintf(host_subifname, sizeof(host_subifname), "%s.%u", hw_ifname, vlan_id);
         hw_ifname = host_subifname;
 
+        auto quiesce_unverified_policy = [&]() {
+            m_sub_if_admin_up_pending.erase(hw_ifname);
+            if (interface_set_state(hw_ifname, false) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to bring VLAN member %s down with unverified ACL policy",
+                        hw_ifname);
+            }
+        };
+        vpp_interface_state_t previous_state = {};
+        if (get_interface_state(hw_ifname, &previous_state) != 0)
+        {
+            if (m_acl_interface_state_unknown.count(hw_ifname))
+            {
+                quiesce_unverified_policy();
+            }
+            SWSS_LOG_ERROR("Cannot read admin state of VLAN member %s before removal", hw_ifname);
+            return SAI_STATUS_FAILURE;
+        }
+        if (m_acl_interface_state_unknown.count(hw_ifname))
+        {
+            status = aclReadInterfacePolicy(hw_ifname);
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                quiesce_unverified_policy();
+                return status;
+            }
+        }
+        auto policy_it = m_port_acl_tables.find(hw_ifname);
+        const auto previous_policy = policy_it == m_port_acl_tables.end() ?
+            PortAclTables{} : policy_it->second;
+        const bool previous_admin_up_pending = m_sub_if_admin_up_pending.count(hw_ifname) != 0;
+        auto restore_activation = [&]() {
+            if (previous_state.admin_up)
+            {
+                if (vpp_set_sub_interface_state(hw_ifname, true) != 0)
+                {
+                    SWSS_LOG_ERROR("Failed to restore admin up of VLAN member %s; activation remains deferred",
+                            hw_ifname);
+                }
+            }
+            else if (previous_admin_up_pending)
+            {
+                m_sub_if_admin_up_pending.insert(hw_ifname);
+            }
+        };
+
+        // Quiesce before removing filters, including activation deferred until
+        // the parent comes up. A failed teardown must not expose an unfiltered child.
+        m_sub_if_admin_up_pending.erase(hw_ifname);
+        if (interface_set_state(hw_ifname, false) != 0)
+        {
+            // No ACL operation has run; the previous policy still protects it.
+            restore_activation();
+            return SAI_STATUS_FAILURE;
+        }
+        status = aclRemoveInterfacePolicy(hw_ifname);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            // A failed list update may already have removed either direction.
+            // Restore the complete policy before restoring activation intent.
+            if (aclApplyInterfacePolicy(hw_ifname, previous_policy) == SAI_STATUS_SUCCESS)
+            {
+                restore_activation();
+            }
+            else
+            {
+                SWSS_LOG_ERROR("Failed to restore ACL policy of VLAN member %s; leaving it down for removal retry",
+                        hw_ifname);
+            }
+            return status;
+        }
+
+        // PBH owns separate attachments; release this child's contribution
+        // while it is still a bridge member and keep it down if cleanup fails.
+        CHECK_STATUS(aclRemoveInterfacePbh(hw_ifname));
+
         /* Disable L2 classify punt on subif before teardown */
         l2_punt_classify_remove(hw_ifname);
 
@@ -1351,16 +1949,26 @@ sai_status_t SwitchVpp::vpp_remove_vlan_member(
             vpp_vlan_type_t push_dot1q = VLAN_DOT1Q;
             uint32_t tag1 = (uint32_t)vlan_id;
             uint32_t tag2 = ~0;
-            set_l2_interface_vlan_tag_rewrite(hw_ifname, tag1, tag2, push_dot1q, vtr_op);
+            if (set_l2_interface_vlan_tag_rewrite(hw_ifname, tag1, tag2, push_dot1q, vtr_op) != 0)
+            {
+                return SAI_STATUS_FAILURE;
+            }
         }
 
         // Remove the l2 port from bridge
-        set_sw_interface_l2_bridge(hw_ifname, bridge_id, false, VPP_API_PORT_TYPE_NORMAL);
+        if (set_sw_interface_l2_bridge(hw_ifname, bridge_id, false, VPP_API_PORT_TYPE_NORMAL) != 0)
+        {
+            return SAI_STATUS_FAILURE;
+        }
         swif_bdid_untrack(hw_ifname);
 
         // delete subinterface (lcp-auto-subint removes host tap automatically)
-        delete_sub_interface(parent_hwif, vlan_id);
+        if (delete_sub_interface(parent_hwif, vlan_id) != 0)
+        {
+            return SAI_STATUS_FAILURE;
+        }
 
+        aclForgetInterfacePolicy(hw_ifname);
         m_ifaceRegistry.remove(hw_ifname);
         m_sub_if_admin_up_pending.erase(hw_ifname);
     }
@@ -1656,7 +2264,8 @@ sai_status_t SwitchVpp::vpp_set_vlan_attribute(
 
                 if (l2_punt_classify_apply(member_hwif.c_str(), member_tagged,
                                            punt_arp, punt_ip6mc,
-                                           !m_dhcp_trap_copy) != 0)
+                                           !m_dhcp_trap_copy,
+                                           m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0)
                 {
                     SWSS_LOG_WARN("Failed to update punt classify tables on %s (vlan %u)",
                             member_hwif.c_str(), bridge_id);
@@ -1753,48 +2362,85 @@ sai_status_t SwitchVpp::vpp_create_bvi_interface(
 	    SWSS_LOG_NOTICE("RIF src MAC not provided; using switch src MAC for BVI of vlan %u", vlan_id);
     }
 
+    auto& txn = VppTransaction::current();
+
     //Create BVI interface
     if (create_bvi_interface(mac_addr, vlan_id) != 0)
     {
         SWSS_LOG_ERROR("Failed to create BVI for VLAN %u", vlan_id);
         return SAI_STATUS_FAILURE;
     }
-    state.hwif = VppVlanInterface::hwifNameFor(static_cast<uint16_t>(vlan_id));
-    state.tap = "tap_Vlan" + std::to_string(vlan_id);
-    state.vlan = vlan_id;
-    state.bvi = true;
+    const std::string bvi_hwif = VppVlanInterface::hwifNameFor(static_cast<uint16_t>(vlan_id));
+    state.hwif = bvi_hwif;
     state.interface_created = true;
+
+    txn.onRollback("BVI " + bvi_hwif, [this, bvi_hwif]()
+            {
+                int ret = delete_bvi_interface(bvi_hwif.c_str());
+
+                if (ret == 0)
+                {
+                    m_ifaceRegistry.remove(bvi_hwif);
+                }
+
+                int refresh = refresh_interfaces_list();
+
+                return ret != 0 ? ret : refresh;
+            });
 
     // Get new list of physical interfaces from VS
     refresh_interfaces_list();
 
-    char hw_bviifname[32];
-    const char *hw_ifname;
-    snprintf(hw_bviifname, sizeof(hw_bviifname), "bvi%u",vlan_id);
-    hw_ifname = hw_bviifname;
+    // LCP copies the BVI's MTU into its tap when the pair is created, so
+    // apply the SAI MTU first instead of inheriting VPP's Ethernet default.
+    auto attr_mtu = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_MTU, attr_count, attr_list);
+    auto md_mtu = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_ROUTER_INTERFACE, SAI_ROUTER_INTERFACE_ATTR_MTU);
+    uint32_t mtu = attr_mtu != NULL ? attr_mtu->value.u32 : md_mtu->defaultvalue->u32;
+    int mtu_ret = sw_interface_set_mtu(bvi_hwif.c_str(), mtu);
+    if (mtu_ret != 0)
+    {
+        SWSS_LOG_ERROR("Failed to set MTU %u on BVI %s (ret %d)", mtu, bvi_hwif.c_str(), mtu_ret);
+        return SAI_STATUS_FAILURE;
+    }
+    SWSS_LOG_NOTICE("Set MTU %u on BVI %s", mtu, bvi_hwif.c_str());
 
     // Put the BVI in its virtual router's table, in both address families,
     // while it has no address yet; the SVI addresses arrive later, from the
     // IP2ME routes.
     std::string linux_ifname = "Vlan" + std::to_string(vlan_id);
 
-    if (vpp_router_interface_set_vrf(attr_vrf->value.oid, hw_ifname, 0, linux_ifname.c_str()) != SAI_STATUS_SUCCESS)
+    if (vpp_router_interface_set_vrf(attr_vrf->value.oid, bvi_hwif.c_str(), 0, linux_ifname.c_str(), &state) != SAI_STATUS_SUCCESS)
     {
-        SWSS_LOG_ERROR("Failed to bind %s to the table of VRF(%s)", hw_ifname,
+        SWSS_LOG_ERROR("Failed to bind %s to the table of VRF(%s)", bvi_hwif.c_str(),
                        sai_serialize_object_id(attr_vrf->value.oid).c_str());
         return SAI_STATUS_FAILURE;
     }
 
-    //Create bridge and set the l2 port as BVI
-    if (set_sw_interface_l2_bridge(hw_ifname, vlan_id, true, VPP_API_PORT_TYPE_BVI) != 0)
+    // A new RIF starts with both admin states up (the SAI default)
+    for (auto attr_id: {SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE, SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE})
     {
-        SWSS_LOG_ERROR("Failed to attach BVI %s to bridge %u", hw_ifname, vlan_id);
+        auto attr_admin = sai_metadata_get_attr_by_id(attr_id, attr_count, attr_list);
+
+        if (attr_admin != NULL && vpp_set_bvi_admin_state(bvi_hwif.c_str(), attr_admin, true) != SAI_STATUS_SUCCESS)
+        {
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    //Create bridge and set the l2 port as BVI
+    if (txn.run("bridge port " + bvi_hwif,
+                [&]() { return set_sw_interface_l2_bridge(bvi_hwif.c_str(), vlan_id, true, VPP_API_PORT_TYPE_BVI); },
+                [bvi_hwif, vlan_id]()
+                {
+                    return set_sw_interface_l2_bridge(bvi_hwif.c_str(), vlan_id, false, VPP_API_PORT_TYPE_BVI);
+                }) != 0)
+    {
+        SWSS_LOG_ERROR("Failed to attach BVI %s to bridge %u", bvi_hwif.c_str(), vlan_id);
         return SAI_STATUS_FAILURE;
     }
-    state.bridge_attached = true;
 
     //Set interface state up
-    interface_set_state(hw_ifname, true);
+    interface_set_state(bvi_hwif.c_str(), true);
 
     // BVI is the L3 endpoint of the BD and exchanges *untagged* frames
     // with the BD, matching the Linux model where Vlan<id> is presented
@@ -1811,17 +2457,20 @@ sai_status_t SwitchVpp::vpp_create_bvi_interface(
     // SONiC; data-plane punts land on the originating member tap via
     // aggr-tap-redirect, not on tap_Vlan<id>, so no tc mirror is required.
     {
-        std::string vpp_ifname = std::string("bvi") + std::to_string(vlan_id);
-        std::string tap_name    = std::string("tap_Vlan") + std::to_string(vlan_id);
+        std::string tap_name = std::string("tap_Vlan") + std::to_string(vlan_id);
 
         SWSS_LOG_NOTICE("configure_lcp_interface vpp_name:%s tap:%s",
-                        vpp_ifname.c_str(), tap_name.c_str());
-        if (configure_lcp_interface(vpp_ifname.c_str(), tap_name.c_str(), true) != 0)
+                        bvi_hwif.c_str(), tap_name.c_str());
+        if (txn.run("LCP pair " + bvi_hwif,
+                    [&]() { return configure_lcp_interface(bvi_hwif.c_str(), tap_name.c_str(), true); },
+                    [bvi_hwif, tap_name]()
+                    {
+                        return configure_lcp_interface(bvi_hwif.c_str(), tap_name.c_str(), false);
+                    }) != 0)
         {
-            SWSS_LOG_ERROR("Failed to create LCP pair for %s", vpp_ifname.c_str());
+            SWSS_LOG_ERROR("Failed to create LCP pair for %s", bvi_hwif.c_str());
             return SAI_STATUS_FAILURE;
         }
-        state.lcp_created = true;
 
         refresh_interfaces_list();
         interface_set_state(tap_name.c_str(), true);
@@ -1838,6 +2487,20 @@ sai_status_t SwitchVpp::vpp_create_bvi_interface(
         {
             m_ifaceRegistry.setTapName(bvi_rec->getHwifName(), tap_name);
         }
+
+        auto attr_v6 = sai_metadata_get_attr_by_id(
+                SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE, attr_count, attr_list);
+        bool admin_v6 = attr_v6 == nullptr || attr_v6->value.booldata;
+
+        // the route's bookkeeping outlives the BVI, so it is undone even though
+        // the BVI is deleted
+        if (admin_v6 && m_dhcp6_trap_active && m_dhcp6_trap_copy &&
+            txn.run("dhcpv6 moute on " + bvi_hwif,
+                    [&]() { return vpp_dhcp6_mroute(bvi_hwif.c_str(), true); },
+                    [this, bvi_hwif]() { return vpp_dhcp6_mroute(bvi_hwif.c_str(), false); }) != 0)
+        {
+            return SAI_STATUS_FAILURE;
+        }
     }
 
     // Apply a create-time loopback (hairpin) packet action on the BVI so a VLAN
@@ -1849,7 +2512,6 @@ sai_status_t SwitchVpp::vpp_create_bvi_interface(
 
     if (attr_loopback != NULL)
     {
-        std::string bvi_hwif = std::string("bvi") + std::to_string(vlan_id);
         CHECK_STATUS(vpp_apply_loopback_action(bvi_hwif, attr_loopback->value.s32));
     }
 
@@ -1953,6 +2615,20 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
         set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_mtu);
     }
 
+    auto attr_v4 = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE, attr_count, attr_list);
+
+    if (attr_v4 != NULL)
+    {
+        sai_attribute_t cur;
+        cur.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+        bool was_up = (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_obj_id, 1, &cur) != SAI_STATUS_SUCCESS) ||
+                      cur.value.booldata;
+
+        CHECK_STATUS(vpp_set_bvi_admin_state(hwif_name, attr_v4, was_up));
+
+        set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_v4);
+    }
+
     // Apply the loopback (hairpin) packet action on the BVI, so a VLAN RIF is
     // covered like any port/LAG RIF.
     auto attr_loopback = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_LOOPBACK_PACKET_ACTION, attr_count, attr_list);
@@ -1962,6 +2638,117 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
         CHECK_STATUS(vpp_apply_loopback_action(hwif_name, attr_loopback->value.s32));
         set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_loopback);
     }
+
+    auto attr_v6 = sai_metadata_get_attr_by_id(
+            SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE, attr_count, attr_list);
+    if (attr_v6 != NULL)
+    {
+        sai_attribute_t previous_attr{};
+        previous_attr.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+        bool previous = get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_obj_id,
+                1, &previous_attr) != SAI_STATUS_SUCCESS || previous_attr.value.booldata;
+        bool desired = attr_v6->value.booldata;
+        bool receive = desired && m_dhcp6_trap_active && m_dhcp6_trap_copy;
+        bool ownership_changed = previous != desired;
+
+        if (ownership_changed && desired)
+        {
+            CHECK_STATUS(vpp_rif_ip6_enable_disable(hwif_name, true));
+        }
+
+        if (vpp_dhcp6_mroute(hwif_name, receive) != 0)
+        {
+            if (ownership_changed && desired &&
+                    vpp_rif_ip6_enable_disable(hwif_name, false) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif_name);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+
+        if (ownership_changed && !desired &&
+                vpp_rif_ip6_enable_disable(hwif_name, false) != SAI_STATUS_SUCCESS)
+        {
+            if (previous && m_dhcp6_trap_active && m_dhcp6_trap_copy &&
+                    vpp_dhcp6_mroute(hwif_name, true) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif_name);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+
+        // The admin state goes last so that its failure shares the rollback below.
+        sai_status_t persist_status = vpp_set_bvi_admin_state(hwif_name, attr_v6, previous);
+        bool admin_state_applied = (persist_status == SAI_STATUS_SUCCESS);
+
+        if (admin_state_applied)
+        {
+            persist_status = set_internal(
+                    SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_v6);
+        }
+        if (persist_status != SAI_STATUS_SUCCESS)
+        {
+            if (admin_state_applied)
+            {
+                sai_attribute_t restore_attr{};
+                restore_attr.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+                restore_attr.value.booldata = previous;
+
+                if (vpp_set_bvi_admin_state(hwif_name, &restore_attr, desired) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to restore the IPv6 admin state on %s", hwif_name);
+                }
+            }
+            if (ownership_changed &&
+                    vpp_rif_ip6_enable_disable(hwif_name, previous) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif_name);
+            }
+            if (vpp_dhcp6_mroute(hwif_name,
+                    previous && m_dhcp6_trap_active && m_dhcp6_trap_copy) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif_name);
+            }
+            return persist_status;
+        }
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::vpp_set_bvi_admin_state(
+        _In_ const char *hwif_name,
+        _In_ const sai_attribute_t *attr_admin,
+        _In_ bool was_up)
+{
+    SWSS_LOG_ENTER();
+
+    // Per-AF admin state: drop routed unicast of that AF on BVI ingress via
+    // VPP's ip4/ip6-not-enabled feature, leaving the other AF and the bridge alone.
+    bool is_v4 = (attr_admin->id == SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE);
+    bool is_up = attr_admin->value.booldata;
+
+    // VPP's own IP enable/disable toggles the same feature and each enable adds
+    // another instance, so only toggle on change to keep enables and disables paired.
+    if (was_up == is_up)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    int ret = sw_interface_feature_enable_disable(hwif_name,
+                                                  is_v4 ? "ip4-unicast" : "ip6-unicast",
+                                                  is_v4 ? "ip4-not-enabled" : "ip6-not-enabled",
+                                                  !is_up);
+
+    if (ret < 0)
+    {
+        SWSS_LOG_ERROR("failed to set admin %s state %s on BVI %s (ret %d)",
+                       is_v4 ? "v4" : "v6", is_up ? "up" : "down", hwif_name, ret);
+        return SAI_STATUS_FAILURE;
+    }
+
+    SWSS_LOG_NOTICE("Set admin %s state %s on BVI %s",
+                    is_v4 ? "v4" : "v6", is_up ? "up" : "down", hwif_name);
 
     return SAI_STATUS_SUCCESS;
 }
@@ -2020,6 +2807,11 @@ sai_status_t SwitchVpp::vpp_delete_bvi_interface(
     const char *hw_ifname;
     snprintf(hw_bviifname, sizeof(hw_bviifname), "bvi%u",vlan_id);
     hw_ifname = hw_bviifname;
+
+    if (vpp_dhcp6_mroute(hw_ifname, false) != 0)
+    {
+        return SAI_STATUS_FAILURE;
+    }
 
     //Remove interface from bridge, interface type should be changed to others types like l3.
     set_sw_interface_l2_bridge(hw_ifname, bd_id, false, VPP_API_PORT_TYPE_BVI);

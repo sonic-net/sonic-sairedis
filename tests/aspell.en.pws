@@ -179,6 +179,8 @@ destructor
 dev
 didn
 doesn
+dropcounters
+dropstat
 dscp
 ecn
 eg
@@ -261,6 +263,7 @@ mpls
 multicast
 mutex
 mutexes
+Nexthop
 Nvidia
 NVIDIA
 namespace
@@ -490,6 +493,7 @@ cp
 ethertype
 fixup
 nexts
+sFlow
 SVI
 VNIs
 decapsulate
