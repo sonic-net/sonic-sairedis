@@ -77,6 +77,9 @@
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_types.h>
 
+#include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api_enum.h>
+#include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api_types.h>
+
 #include <vlibmemory/vlib.api_types.h>
 #include <vlibmemory/memclnt.api_enum.h>
 
@@ -262,6 +265,24 @@
 
 #define vl_api_version(n, v) static u32 sonic_ext_tunnel_api_version = v;
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api.h>
+#undef vl_api_version
+
+/* sonic_ext subnet decap API inclusion (optional, see sonic_ext_subnet_decap_msg_id_base) */
+
+#define vl_typedefs
+#include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api.h>
+#undef vl_typedefs
+
+#define vl_endianfun
+#include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api.h>
+#undef vl_endianfun
+
+#define vl_calcsizefun
+#include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api.h>
+#undef vl_calcsizefun
+
+#define vl_api_version(n, v) static u32 sonic_ext_subnet_decap_api_version = v;
+#include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api.h>
 #undef vl_api_version
 
 /* interface API inclusion */
@@ -1875,6 +1896,13 @@ vl_api_sonic_ext_tunnel_encap_ttl_set_reply_t_handler(vl_api_sonic_ext_tunnel_en
 }
 
 static void
+vl_api_sonic_ext_subnet_decap_add_del_reply_t_handler(vl_api_sonic_ext_subnet_decap_add_del_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
 vl_api_sonic_ext_feature_get_reply_t_handler(vl_api_sonic_ext_feature_get_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
@@ -2488,6 +2516,12 @@ static void vpp_base_vpe_init(void)
 #define NAT44_ED_MSG_ID(id) \
     (VL_API_##id + nat44_ed_msg_id_base)
 
+#define SONIC_EXT_SUBNET_DECAP_MSG_ID(id) \
+    (VL_API_##id + sonic_ext_subnet_decap_msg_id_base)
+
+#define foreach_vpe_sonic_ext_subnet_decap_api_reply_msg                \
+    _(SONIC_EXT_SUBNET_DECAP_MSG_ID(SONIC_EXT_SUBNET_DECAP_ADD_DEL_REPLY), sonic_ext_subnet_decap_add_del_reply)
+
 #define foreach_vpe_nat44_ed_api_reply_msg                              \
     _(NAT44_ED_MSG_ID(NAT44_ED_PLUGIN_ENABLE_DISABLE_REPLY), nat44_ed_plugin_enable_disable_reply) \
     _(NAT44_ED_MSG_ID(NAT44_FORWARDING_ENABLE_DISABLE_REPLY), nat44_forwarding_enable_disable_reply) \
@@ -2567,6 +2601,7 @@ static u16 sflow_msg_id_base;
  * does not load the plugin keeps working without NAT.
  */
 static u16 nat44_ed_msg_id_base = (u16) ~0;
+static u16 sonic_ext_subnet_decap_msg_id_base = (u16) ~0;
 static u16 sonic_ext_msg_id_base;
 static u16 sonic_ext_copp_msg_id_base;
 static u16 policer_msg_id_base;
@@ -2900,6 +2935,26 @@ static void vpp_nat44_ed_vpe_init(void)
 #undef _
 }
 
+static void vpp_sonic_ext_subnet_decap_vpe_init(void)
+{
+    if (sonic_ext_subnet_decap_msg_id_base == (u16) ~0)
+        return;
+
+#define _(N,n)                                                  \
+    vl_msg_api_set_handlers(N,                                  \
+                            #n,                                 \
+                            vl_api_##n##_t_handler,             \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_endian,              \
+                            sizeof(vl_api_##n##_t), 1,          \
+                            vl_noop_handler,                    \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_calc_size);
+
+    foreach_vpe_sonic_ext_subnet_decap_api_reply_msg;
+#undef _
+}
+
 static void get_base_msg_id()
 {
     u8 *msg_base_lookup_name = format (0, "interface_%08x%c", interface_api_version, 0);
@@ -3009,6 +3064,12 @@ static void get_base_msg_id()
     nat44_ed_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     if (nat44_ed_msg_id_base == (u16) ~0) {
         SAIVPP_WARN("VPP has no nat44_ed API (nat_plugin.so not loaded): NAT is not supported");
+    }
+
+    msg_base_lookup_name = format (0, "sonic_ext_subnet_decap_%08x%c", sonic_ext_subnet_decap_api_version, 0);
+    sonic_ext_subnet_decap_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
+    if (sonic_ext_subnet_decap_msg_id_base == (u16) ~0) {
+        SAIVPP_WARN("VPP has no sonic_ext_subnet_decap API: MP2MP tunnel termination is not supported");
     }
 }
 
@@ -3532,6 +3593,7 @@ int init_vpp_client()
         vpp_ext_vpe_init();
         vpp_plugin_vpe_init();
         vpp_nat44_ed_vpe_init();
+        vpp_sonic_ext_subnet_decap_vpe_init();
 
         rc = api_sw_interface_dump(vam);
         if (rc == 0) {
@@ -4557,6 +4619,60 @@ int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl)
         SAIVPP_ERROR("%s failed(%d) sw_if_index %u ttl %u", __func__, ret, sw_if_index, ttl);
     } else {
         SAIVPP_INFO("%s sw_if_index %u ttl %u", __func__, sw_if_index, ttl);
+    }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
+bool vpp_sonic_ext_subnet_decap_supported(void)
+{
+    init_vpp_client();
+
+    return sonic_ext_subnet_decap_msg_id_base != (u16) ~0;
+}
+
+int vpp_sonic_ext_subnet_decap_add_del(bool is_add, uint32_t vrf_id,
+                                       vpp_ip_addr_t *dst, uint8_t dst_len,
+                                       vpp_ip_addr_t *src, uint8_t src_len,
+                                       uint32_t sw_if_index, uint8_t flags)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_subnet_decap_add_del_t *mp;
+    vl_api_address_t api_dst, api_src;
+    int ret;
+
+    if (!vpp_sonic_ext_subnet_decap_supported())
+        return -ENOTSUP;
+
+    if (!vpp_to_vl_api_ip_addr(&api_dst, dst) || !vpp_to_vl_api_ip_addr(&api_src, src))
+        return -EINVAL;
+
+    VPP_LOCK();
+
+    __plugin_msg_base = sonic_ext_subnet_decap_msg_id_base;
+
+    M (SONIC_EXT_SUBNET_DECAP_ADD_DEL, mp);
+    mp->is_add = is_add;
+    mp->table_id = htonl(vrf_id);
+    mp->dst.address = api_dst;
+    mp->src.address = api_src;
+    mp->dst.len = dst_len;
+    mp->src.len = src_len;
+    mp->sw_if_index = htonl(sw_if_index);
+    mp->flags = flags;
+
+    S (mp);
+    WR (ret);
+    ret = vpp_normalize_ret(ret, !is_add, __func__);
+
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) is_add %d vrf %u dst/%u src/%u sw_if_index %u flags 0x%x",
+                     __func__, ret, is_add, vrf_id, dst_len, src_len, sw_if_index, flags);
+    } else {
+        SAIVPP_INFO("%s is_add %d vrf %u dst/%u src/%u sw_if_index %u flags 0x%x",
+                    __func__, is_add, vrf_id, dst_len, src_len, sw_if_index, flags);
     }
 
     VPP_UNLOCK();

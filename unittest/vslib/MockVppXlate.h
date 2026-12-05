@@ -22,6 +22,20 @@ struct VppCall
     bool flag;
 };
 
+/**
+ * @brief One vpp_sonic_ext_subnet_decap_add_del() call, its prefixes as text
+ * ("192.168.0.0/24").
+ */
+struct VppSubnetDecapCall
+{
+    bool isAdd;
+    uint32_t vrfId;
+    std::string dst;
+    std::string src;
+    uint32_t swIfIndex;
+    uint8_t flags;
+};
+
 struct VppRouteCall
 {
     bool isAdd;
@@ -264,6 +278,14 @@ struct VppMock
     std::set<std::pair<std::string, int>> encapTtlFailures;
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
+    // Whether VPP has the sonic_ext subnet decap API
+    bool subnetDecapSupported = true;
+    std::vector<VppSubnetDecapCall> subnetDecapCalls;
+    // Subnet decap entries VPP holds, by table, destination and source prefix
+    // ("0 192.168.0.0/21 20.20.20.0/24"): tunnel sw_if_index and flags
+    std::map<std::string, std::pair<uint32_t, uint8_t>> subnetDecaps;
+    // Entries, by the same key, VPP fails to add
+    std::set<std::string> subnetDecapFailures;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
