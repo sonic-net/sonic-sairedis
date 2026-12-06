@@ -188,6 +188,15 @@ struct VppMock
     uint32_t nextClassifyTable = 0;
     std::vector<VppClassifySession> classifySessions;
 
+    // The ethertype values vpp_lcp_ethertype_enable() was asked to enable, in call
+    // order, and its result.
+    std::vector<uint16_t> lcpEthertypes;
+    int lcpEthertypeResult = 0;
+
+    // The ethertype values vpp_sonic_ext_copp_ifout_bind() bound (true) or
+    // unbound (false) a policer for, in call order.
+    std::vector<std::pair<uint16_t, bool>> coppIfoutBindCalls;
+
     // Semantic trap rows supplied by sonic_ext_copp.api.
     int coppNeighborMissBindResult = 0;
     int coppDhcpBindResult = 0;

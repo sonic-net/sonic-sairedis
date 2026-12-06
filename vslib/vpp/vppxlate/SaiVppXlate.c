@@ -860,7 +860,6 @@ static int vpp_event_client_setup(void);
 static int vpp_event_connect(void);
 static int vpp_event_reconnect(void);
 static int vpp_bfd_udp_enable_multihop();
-static int vpp_lcp_ethertype_enable(u16 ethertype);
 
 static pthread_mutex_t vpp_mutex;
 
@@ -7966,7 +7965,7 @@ vpp_bfd_session_dump (vpp_bfd_session_cb_fn cb, void *cb_ctx)
     return ret;
 }
 
-static int vpp_lcp_ethertype_enable(u16 ethertype)
+int vpp_lcp_ethertype_enable(uint16_t ethertype)
 {
     vat_main_t *vam = &vat_main;
     vl_api_lcp_ethertype_enable_t *mp;

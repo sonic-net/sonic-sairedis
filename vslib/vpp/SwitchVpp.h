@@ -1466,6 +1466,23 @@ namespace saivs
                     _In_ bool active,
                     _In_ bool copy);
 
+        protected: // CoPP: SAI_HOSTIF_TRAP_TYPE_EAPOL packet action
+
+            // While an EAPOL trap asks for TRAP or COPY, 802.1X frames are
+            // punted to the host: on VLAN members by a classify session, on
+            // routed ports by linux-cp. Otherwise they take the default path.
+            bool m_eapol_trap_active = false;
+
+            // VPP cannot disable a linux-cp ethertype, so once enabled for
+            // EAPOL it stays enabled.
+            bool m_eapol_lcp_enabled = false;
+
+            // Re-derives the EAPOL state from m_trap_map and applies it.
+            sai_status_t vpp_update_eapol_trap_action();
+
+            sai_status_t vpp_set_eapol_trap_state(
+                    _In_ bool active);
+
         protected: // Control-plane policing: DHCPv6 packet action
 
             // An active DHCPv6 trap makes ff02::1:2 a local receive on routed
