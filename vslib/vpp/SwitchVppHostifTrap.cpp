@@ -54,6 +54,10 @@ namespace
                 ethertype = 0x88cc;
                 break;
 
+            case SAI_HOSTIF_TRAP_TYPE_EAPOL:
+                ethertype = 0x888e;
+                break;
+
             case SAI_HOSTIF_TRAP_TYPE_UDLD:
                 ethertype = 0x0067;
                 break;
@@ -877,6 +881,10 @@ sai_status_t SwitchVpp::createHostifTrap(
     {
         update_status = vpp_update_dhcp6_trap_action();
     }
+    else if (entry.trap_type == SAI_HOSTIF_TRAP_TYPE_EAPOL)
+    {
+        update_status = vpp_update_eapol_trap_action();
+    }
 
     if (update_status != SAI_STATUS_SUCCESS)
     {
@@ -914,6 +922,7 @@ sai_status_t SwitchVpp::removeHostifTrap(
     bool have_trap = false;
     bool is_dhcp = false;
     bool is_dhcp6 = false;
+    bool is_eapol = false;
     vpp_trap_entry_t trap_copy;
     memset(&trap_copy, 0, sizeof(trap_copy));
 
@@ -928,6 +937,7 @@ sai_status_t SwitchVpp::removeHostifTrap(
             trap_copy = it->second;
             is_dhcp = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP;
             is_dhcp6 = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6;
+            is_eapol = it->second.trap_type == SAI_HOSTIF_TRAP_TYPE_EAPOL;
             need_uninstall = it->second.classify_installed;
         }
     }
@@ -955,6 +965,10 @@ sai_status_t SwitchVpp::removeHostifTrap(
     {
         update_status = vpp_update_dhcp6_trap_action();
     }
+    else if (is_eapol)
+    {
+        update_status = vpp_update_eapol_trap_action();
+    }
 
     if (update_status != SAI_STATUS_SUCCESS)
     {
@@ -978,7 +992,7 @@ sai_status_t SwitchVpp::removeHostifTrap(
     }
 
     sai_status_t remove_status = remove_internal(SAI_OBJECT_TYPE_HOSTIF_TRAP, serializedObjectId);
-    if (remove_status != SAI_STATUS_SUCCESS && (is_dhcp || is_dhcp6) && have_trap)
+    if (remove_status != SAI_STATUS_SUCCESS && (is_dhcp || is_dhcp6 || is_eapol) && have_trap)
     {
         {
             std::lock_guard<std::mutex> lock(m_copp_state_mutex);
@@ -999,9 +1013,13 @@ sai_status_t SwitchVpp::removeHostifTrap(
         {
             vpp_update_dhcp_trap_action();
         }
-        else
+        else if (is_dhcp6)
         {
             vpp_update_dhcp6_trap_action();
+        }
+        else
+        {
+            vpp_update_eapol_trap_action();
         }
     }
 
@@ -1126,15 +1144,26 @@ sai_status_t SwitchVpp::setHostifTrap(
         }
     };
 
-    bool update_dhcp = attr->id == SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION &&
+    bool update_action = attr->id == SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION &&
         (new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP ||
-         new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6);
+         new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCPV6 ||
+         new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_EAPOL);
+    auto updateAction = [this, &new_trap]() {
+        switch (new_trap.trap_type)
+        {
+            case SAI_HOSTIF_TRAP_TYPE_DHCP:
+                return vpp_update_dhcp_trap_action();
+            case SAI_HOSTIF_TRAP_TYPE_DHCPV6:
+                return vpp_update_dhcp6_trap_action();
+            default:
+                return vpp_update_eapol_trap_action();
+        }
+    };
     sai_status_t update_status = SAI_STATUS_SUCCESS;
 
-    if (update_dhcp)
+    if (update_action)
     {
-        update_status = new_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP ?
-            vpp_update_dhcp_trap_action() : vpp_update_dhcp6_trap_action();
+        update_status = updateAction();
         if (update_status != SAI_STATUS_SUCCESS)
         {
             restoreTrap();
@@ -1147,13 +1176,12 @@ sai_status_t SwitchVpp::setHostifTrap(
     if (persist_status != SAI_STATUS_SUCCESS)
     {
         restoreTrap();
-        if (update_dhcp)
+        if (update_action)
         {
-            sai_status_t restore_status = old_trap.trap_type == SAI_HOSTIF_TRAP_TYPE_DHCP ?
-                vpp_update_dhcp_trap_action() : vpp_update_dhcp6_trap_action();
+            sai_status_t restore_status = updateAction();
             if (restore_status != SAI_STATUS_SUCCESS)
             {
-                SWSS_LOG_ERROR("Failed to restore DHCP delivery state for trap %s",
+                SWSS_LOG_ERROR("Failed to restore packet delivery state for trap %s",
                                serializedObjectId.c_str());
             }
         }
@@ -1197,6 +1225,35 @@ sai_status_t SwitchVpp::vpp_update_dhcp_trap_action()
     }
 
     return vpp_set_dhcp_trap_state(active, active && all_copy);
+}
+
+/*
+ * EAPOL frames are punted to the host while any EAPOL trap asks for TRAP or
+ * COPY.  COPY is treated as TRAP: a classify session cannot both punt and
+ * forward a frame, and 802.1Q does not let a bridge forward frames sent to
+ * the PAE group address anyway.  With no such trap, EAPOL is not punted.
+ */
+sai_status_t SwitchVpp::vpp_update_eapol_trap_action()
+{
+    SWSS_LOG_ENTER();
+
+    bool active = false;
+
+    {
+        std::lock_guard<std::mutex> lock(m_copp_state_mutex);
+
+        for (auto &kv : m_trap_map)
+        {
+            if (kv.second.trap_type == SAI_HOSTIF_TRAP_TYPE_EAPOL &&
+                    kv.second.classify_installed)
+            {
+                active = true;
+                break;
+            }
+        }
+    }
+
+    return vpp_set_eapol_trap_state(active);
 }
 
 /*
