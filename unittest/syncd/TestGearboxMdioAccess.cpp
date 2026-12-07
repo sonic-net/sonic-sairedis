@@ -23,6 +23,10 @@
 
 using namespace syncd;
 
+#ifndef MDIO_TEST_LIB_DIR
+#define MDIO_TEST_LIB_DIR "."
+#endif
+
 #ifndef MDIO_TEST_LIB_PATH
 #define MDIO_TEST_LIB_PATH "libMdioTest.so"
 #endif
@@ -78,7 +82,8 @@ class GearboxMdioAccessTest : public ::testing::Test
         void publishPhy(
                 _In_ const std::string& key,
                 _In_ const std::string& hwinfo,
-                _In_ const std::string& library)
+                _In_ const std::string& library,
+                _In_ const std::string& cl22Only = "")
         {
             SWSS_LOG_ENTER();
 
@@ -94,6 +99,11 @@ class GearboxMdioAccessTest : public ::testing::Test
                 values.emplace_back("phy_access_lib_name", library);
             }
 
+            if (!cl22Only.empty())
+            {
+                values.emplace_back("mdio_cl22_only", cl22Only);
+            }
+
             m_table->set(key, values);
         }
 
@@ -106,7 +116,9 @@ class GearboxMdioAccessTest : public ::testing::Test
 
             std::vector<std::vector<int8_t>> buffers;
 
-            void addHardwareInfo(_In_ const std::string& hwinfo)
+            void addHardwareInfo(
+                    _In_ const std::string& hwinfo,
+                    _In_ bool withTerminator = false)
             {
                 SWSS_LOG_ENTER();
 
@@ -115,8 +127,14 @@ class GearboxMdioAccessTest : public ::testing::Test
                 attr.id = SAI_SWITCH_ATTR_SWITCH_HARDWARE_INFO;
 
                 buffers.emplace_back(hwinfo.begin(), hwinfo.end());
+
+                if (withTerminator)
+                {
+                    buffers.back().push_back(0);
+                }
+
                 attr.value.s8list.list = buffers.back().data();
-                attr.value.s8list.count = static_cast<uint32_t>(hwinfo.size());
+                attr.value.s8list.count = static_cast<uint32_t>(buffers.back().size());
 
                 attrs.push_back(attr);
             }
@@ -166,7 +184,7 @@ TEST_F(GearboxMdioAccessTest, noMdioAttributesLeavesListAlone)
 
     attrs.addHardwareInfo("UNITTEST-PHY-0");
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     /* Early return: nothing to rewrite, must not touch the database. */
     access.updateMdioPointers(
@@ -183,7 +201,7 @@ TEST_F(GearboxMdioAccessTest, missingHardwareInfoClearsPointers)
 
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -200,7 +218,7 @@ TEST_F(GearboxMdioAccessTest, unknownHwinfoClearsPointers)
     attrs.addHardwareInfo("UNKNOWN-PHY");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -221,7 +239,7 @@ TEST_F(GearboxMdioAccessTest, nullHardwareInfoListClearsPointers)
 
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -242,7 +260,7 @@ TEST_F(GearboxMdioAccessTest, nonPhyEntriesAreIgnored)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -262,7 +280,7 @@ TEST_F(GearboxMdioAccessTest, entryMissingFieldsIsIgnored)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -281,7 +299,7 @@ TEST_F(GearboxMdioAccessTest, libraryLoadFailureClearsPointers)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -300,7 +318,7 @@ TEST_F(GearboxMdioAccessTest, libraryMissingSymbolsClearsPointers)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -319,7 +337,7 @@ TEST_F(GearboxMdioAccessTest, resolvesSymbolsAndPointersAreCallable)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -346,7 +364,7 @@ TEST_F(GearboxMdioAccessTest, symbolsAreCachedPerLibrary)
     publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
     publishPhy("phy:1", "UNITTEST-PHY-1", MDIO_TEST_LIB_PATH);
 
-    GearboxMdioAccess access;
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
 
     AttrList attrs0;
 
@@ -374,4 +392,157 @@ TEST_F(GearboxMdioAccessTest, symbolsAreCachedPerLibrary)
             attrs0.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr,
             attrs1.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr);
     EXPECT_EQ(access.m_symbolsByLibrary.size(), 1U);
+}
+
+TEST_F(GearboxMdioAccessTest, hwinfoWithTerminatorResolves)
+{
+    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
+
+    AttrList attrs;
+
+    attrs.addHardwareInfo("UNITTEST-PHY-0", true);
+    attrs.addMdioPointers();
+
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs.attrs.size()),
+            attrs.attrs.data());
+
+    EXPECT_NE(attrs.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr, nullptr);
+    EXPECT_NE(attrs.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr, nullptr);
+}
+
+TEST_F(GearboxMdioAccessTest, eachPhyUsesItsOwnLibrary)
+{
+    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_MISSING_SYMBOLS_PATH);
+    publishPhy("phy:1", "UNITTEST-PHY-1", MDIO_TEST_LIB_PATH);
+
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+
+    AttrList attrs0;
+
+    attrs0.addHardwareInfo("UNITTEST-PHY-0");
+    attrs0.addMdioPointers();
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs0.attrs.size()),
+            attrs0.attrs.data());
+
+    AttrList attrs1;
+
+    attrs1.addHardwareInfo("UNITTEST-PHY-1");
+    attrs1.addMdioPointers();
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs1.attrs.size()),
+            attrs1.attrs.data());
+
+    EXPECT_EQ(attrs0.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr, nullptr);
+    EXPECT_EQ(attrs0.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr, nullptr);
+    EXPECT_NE(attrs1.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr, nullptr);
+    EXPECT_NE(attrs1.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr, nullptr);
+}
+
+TEST_F(GearboxMdioAccessTest, libraryOutsideLibraryDirIsRefused)
+{
+    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
+
+    AttrList attrs;
+
+    attrs.addHardwareInfo("UNITTEST-PHY-0");
+    attrs.addMdioPointers();
+
+    GearboxMdioAccess access;
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs.attrs.size()),
+            attrs.attrs.data());
+
+    EXPECT_EQ(attrs.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr, nullptr);
+    EXPECT_EQ(attrs.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr, nullptr);
+    EXPECT_TRUE(access.m_symbolsByLibrary.empty());
+}
+
+TEST_F(GearboxMdioAccessTest, relativeLibraryNameIsRefused)
+{
+    publishPhy("phy:0", "UNITTEST-PHY-0", "libMdioTest.so");
+
+    AttrList attrs;
+
+    attrs.addHardwareInfo("UNITTEST-PHY-0");
+    attrs.addMdioPointers();
+
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs.attrs.size()),
+            attrs.attrs.data());
+
+    EXPECT_EQ(attrs.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr, nullptr);
+    EXPECT_EQ(attrs.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr, nullptr);
+}
+
+TEST_F(GearboxMdioAccessTest, dotDotEscapeFromLibraryDirIsRefused)
+{
+    publishPhy("phy:0", "UNITTEST-PHY-0",
+            std::string("/usr/lib/../..") + MDIO_TEST_LIB_PATH);
+
+    AttrList attrs;
+
+    attrs.addHardwareInfo("UNITTEST-PHY-0");
+    attrs.addMdioPointers();
+
+    GearboxMdioAccess access("/usr/lib/");
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs.attrs.size()),
+            attrs.attrs.data());
+
+    EXPECT_EQ(attrs.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr, nullptr);
+    EXPECT_EQ(attrs.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr, nullptr);
+}
+
+TEST_F(GearboxMdioAccessTest, cl22OnlySelectsClause22Symbols)
+{
+    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH, "true");
+    publishPhy("phy:1", "UNITTEST-PHY-1", MDIO_TEST_LIB_PATH, "false");
+
+    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+
+    AttrList attrs0;
+
+    attrs0.addHardwareInfo("UNITTEST-PHY-0");
+    attrs0.addMdioPointers();
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs0.attrs.size()),
+            attrs0.attrs.data());
+
+    AttrList attrs1;
+
+    attrs1.addHardwareInfo("UNITTEST-PHY-1");
+    attrs1.addMdioPointers();
+
+    access.updateMdioPointers(
+            static_cast<uint32_t>(attrs1.attrs.size()),
+            attrs1.attrs.data());
+
+    auto read22 = reinterpret_cast<sai_switch_register_read_fn>(
+            attrs0.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr);
+    auto read45 = reinterpret_cast<sai_switch_register_read_fn>(
+            attrs1.find(SAI_SWITCH_ATTR_REGISTER_READ)->value.ptr);
+
+    ASSERT_NE(read22, nullptr);
+    ASSERT_NE(read45, nullptr);
+    EXPECT_NE(attrs0.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr,
+            attrs1.find(SAI_SWITCH_ATTR_REGISTER_WRITE)->value.ptr);
+
+    uint32_t reg_val = 0;
+
+    EXPECT_EQ(read22(0, 0x1, 0x0, 1, &reg_val), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(reg_val, 0x5A5A5A5AU);
+
+    EXPECT_EQ(read45(0, 0x1, 0x0, 1, &reg_val), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(reg_val, 0xA5A5A5A5U);
 }

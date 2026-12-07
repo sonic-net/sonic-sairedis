@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 extern "C" {
 #include "sai.h"
@@ -20,7 +21,8 @@ namespace syncd
     {
         public:
 
-            GearboxMdioAccess();
+            GearboxMdioAccess(
+                    _In_ const std::string& libraryDir = "/usr/lib/");
 
             virtual ~GearboxMdioAccess();
 
@@ -41,6 +43,12 @@ namespace syncd
                 void* write;
             };
 
+            struct PhyAccess
+            {
+                std::string library;
+                bool cl22Only;
+            };
+
             /**
              * @brief Load the library serving this PHY and resolve its symbols.
              */
@@ -55,24 +63,18 @@ namespace syncd
              */
             void loadLibraryNames();
 
-            /**
-             * @brief Read the hardware info attribute, which keys the table.
-             */
-            static bool getHardwareInfo(
-                    _In_ uint32_t attr_count,
-                    _In_ const sai_attribute_t* attr_list,
-                    _Out_ std::string& hwinfo);
-
         private:
 
             std::shared_ptr<swss::DBConnector> m_applDb;
 
             std::shared_ptr<swss::Table> m_gearboxTable;
 
+            std::string m_libraryDir;
+
             bool m_loaded;
 
-            std::map<std::string, std::string> m_libraryByHwinfo;
+            std::map<std::string, PhyAccess> m_accessByHwinfo;
 
-            std::map<std::string, MdioSymbols> m_symbolsByLibrary;
+            std::map<std::pair<std::string, bool>, MdioSymbols> m_symbolsByLibrary;
     };
 }

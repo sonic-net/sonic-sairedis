@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <dlfcn.h>
 #include <thread>
 
 #include "swss/table.h"
@@ -999,6 +1000,142 @@ TEST_F(SyncdTest, FlexCounterRemoveFromAsicChannelDoesNotRequireVidToRidTranslat
                 key,
                 "TEST_FIELD",
                 value));
+}
+
+#ifndef MDIO_TEST_LIB_DIR
+#define MDIO_TEST_LIB_DIR "."
+#endif
+
+#ifndef MDIO_TEST_LIB_PATH
+#define MDIO_TEST_LIB_PATH "libMdioTest.so"
+#endif
+
+static std::string serializeSwitchPointer(
+        _In_ sai_attr_id_t id,
+        _In_ void* ptr)
+{
+    SWSS_LOG_ENTER();
+
+    sai_attribute_t attr = {};
+
+    attr.id = id;
+    attr.value.ptr = ptr;
+
+    auto meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_SWITCH, attr.id);
+
+    return sai_serialize_attr_value(*meta, attr);
+}
+
+static std::vector<swss::FieldValueTuple> phySwitchCreateValues(
+        _In_ const std::string& hwinfo)
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<int8_t> buffer(hwinfo.begin(), hwinfo.end());
+
+    sai_attribute_t attr = {};
+
+    attr.id = SAI_SWITCH_ATTR_SWITCH_HARDWARE_INFO;
+    attr.value.s8list.count = static_cast<uint32_t>(buffer.size());
+    attr.value.s8list.list = buffer.data();
+
+    auto meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_SWITCH, attr.id);
+
+    return {
+        {"SAI_SWITCH_ATTR_INIT_SWITCH", "true"},
+        {"SAI_SWITCH_ATTR_SWITCH_HARDWARE_INFO", sai_serialize_attr_value(*meta, attr)},
+        {"SAI_SWITCH_ATTR_REGISTER_READ", serializeSwitchPointer(SAI_SWITCH_ATTR_REGISTER_READ, (void*)0xdeadbeef)},
+        {"SAI_SWITCH_ATTR_REGISTER_WRITE", serializeSwitchPointer(SAI_SWITCH_ATTR_REGISTER_WRITE, (void*)0xcafebabe)},
+    };
+}
+
+TEST_F(SyncdTest, phySwitchCreateGetsMdioLibraryPointers)
+{
+    swss::DBConnector applDb("APPL_DB", 0);
+    swss::Table gearboxTable(&applDb, "_GEARBOX_TABLE");
+
+    gearboxTable.set("phy:1", {
+            {"hwinfo", "UNITTEST-PHY-1"},
+            {"phy_access_lib_name", MDIO_TEST_LIB_PATH}});
+
+    m_syncd->m_gearboxMdioAccess = std::make_shared<GearboxMdioAccess>(MDIO_TEST_LIB_DIR);
+    m_syncd->m_enableSyncMode = true;
+
+    void* readPtr = (void*)0x1;
+    void* writePtr = (void*)0x1;
+
+    m_sai->mock_create = [&](sai_object_type_t objectType, sai_object_id_t*, sai_object_id_t,
+            uint32_t attrCount, const sai_attribute_t* attrList) {
+        EXPECT_EQ(SAI_OBJECT_TYPE_SWITCH, objectType);
+
+        for (uint32_t idx = 0; idx < attrCount; idx++)
+        {
+            if (attrList[idx].id == SAI_SWITCH_ATTR_REGISTER_READ)
+            {
+                readPtr = attrList[idx].value.ptr;
+            }
+            else if (attrList[idx].id == SAI_SWITCH_ATTR_REGISTER_WRITE)
+            {
+                writePtr = attrList[idx].value.ptr;
+            }
+        }
+
+        return SAI_STATUS_FAILURE;
+    };
+
+    m_syncd->m_selectableChannel = std::make_shared<testing::NiceMock<MockSelectableChannel>>();
+
+    swss::KeyOpFieldsValuesTuple request = {
+        "SAI_OBJECT_TYPE_SWITCH:oid:0x21000000000000",
+        REDIS_ASIC_STATE_COMMAND_CREATE,
+        phySwitchCreateValues("UNITTEST-PHY-1")
+    };
+
+    MockSelectableChannel consumer;
+    EXPECT_CALL(consumer, pop(testing::_, testing::_)).WillOnce(testing::SetArgReferee<0>(request));
+    EXPECT_CALL(consumer, empty()).WillOnce(testing::Return(true));
+
+    m_syncd->processEvent(consumer);
+
+    void* library = dlopen(MDIO_TEST_LIB_PATH, RTLD_NOW | RTLD_NOLOAD);
+
+    ASSERT_NE(library, nullptr);
+    EXPECT_EQ(readPtr, dlsym(library, "mdio_read"));
+    EXPECT_EQ(writePtr, dlsym(library, "mdio_write"));
+
+    dlclose(library);
+}
+
+TEST_F(SyncdTest, switchSetDoesNotResolveMdioPointers)
+{
+    const sai_object_id_t switchVid = 0x21000000000000;
+    const sai_object_id_t switchRid = 0x11000000000001;
+    m_syncd->m_translator->insertRidAndVid(switchRid, switchVid);
+    m_syncd->m_enableSyncMode = true;
+
+    void* readPtr = (void*)0x1;
+
+    m_sai->mock_set = [&](sai_object_type_t, sai_object_id_t, const sai_attribute_t* attr) {
+        readPtr = attr->value.ptr;
+        return SAI_STATUS_SUCCESS;
+    };
+
+    m_syncd->m_selectableChannel = std::make_shared<testing::NiceMock<MockSelectableChannel>>();
+
+    swss::KeyOpFieldsValuesTuple request = {
+        "SAI_OBJECT_TYPE_SWITCH:oid:0x21000000000000",
+        REDIS_ASIC_STATE_COMMAND_SET,
+        {{"SAI_SWITCH_ATTR_REGISTER_READ", serializeSwitchPointer(SAI_SWITCH_ATTR_REGISTER_READ, (void*)0xdeadbeef)}}
+    };
+
+    MockSelectableChannel consumer;
+    EXPECT_CALL(consumer, pop(testing::_, testing::_)).WillOnce(testing::SetArgReferee<0>(request));
+    EXPECT_CALL(consumer, empty()).WillOnce(testing::Return(true));
+
+    m_syncd->processEvent(consumer);
+
+    EXPECT_EQ(readPtr, nullptr);
+    EXPECT_FALSE(m_syncd->m_gearboxMdioAccess->m_loaded);
 }
 
 TEST_F(SyncdTest, processNotifySyncd)

@@ -1,16 +1,24 @@
 #include "GearboxMdioAccess.h"
+#include "meta/Globals.h"
 #include "swss/logger.h"
 #include "swss/tokenize.h"
+
+#include <climits>
+#include <cstdlib>
 #include <dlfcn.h>
 
 using namespace syncd;
 
 #define MDIO_READ_SYMBOL  "mdio_read"
 #define MDIO_WRITE_SYMBOL "mdio_write"
+#define MDIO_READ_CL22_SYMBOL  "mdio_read_cl22"
+#define MDIO_WRITE_CL22_SYMBOL "mdio_write_cl22"
 
 #define GEARBOX_TABLE_NAME "_GEARBOX_TABLE"
 
-GearboxMdioAccess::GearboxMdioAccess():
+GearboxMdioAccess::GearboxMdioAccess(
+        _In_ const std::string& libraryDir):
+    m_libraryDir(libraryDir),
     m_loaded(false)
 {
     SWSS_LOG_ENTER();
@@ -53,7 +61,7 @@ void GearboxMdioAccess::loadLibraryNames()
             m_gearboxTable->get(key, values);
 
             std::string hwinfo;
-            std::string library;
+            PhyAccess access = { "", false };
 
             for (auto& fv: values)
             {
@@ -63,60 +71,35 @@ void GearboxMdioAccess::loadLibraryNames()
                 }
                 else if (fvField(fv) == "phy_access_lib_name")
                 {
-                    library = fvValue(fv);
+                    access.library = fvValue(fv);
+                }
+                else if (fvField(fv) == "mdio_cl22_only")
+                {
+                    access.cl22Only = (fvValue(fv) == "true");
                 }
             }
 
-            if (hwinfo.empty() || library.empty())
+            if (hwinfo.empty() || access.library.empty())
             {
                 continue;
             }
 
-            m_libraryByHwinfo[hwinfo] = library;
+            m_accessByHwinfo[hwinfo] = access;
 
-            SWSS_LOG_INFO("gearbox PHY hwinfo '%s' uses MDIO access library %s",
-                    hwinfo.c_str(), library.c_str());
+            SWSS_LOG_INFO("gearbox PHY hwinfo '%s' uses MDIO access library %s%s",
+                    hwinfo.c_str(), access.library.c_str(),
+                    access.cl22Only ? " (clause 22)" : "");
         }
     }
     catch (const std::exception& e)
     {
         SWSS_LOG_ERROR("failed to read %s from APPL_DB: %s", GEARBOX_TABLE_NAME, e.what());
 
-        m_libraryByHwinfo.clear();
+        m_accessByHwinfo.clear();
     }
 
     SWSS_LOG_NOTICE("loaded MDIO access library names for %zu gearbox PHYs",
-            m_libraryByHwinfo.size());
-}
-
-bool GearboxMdioAccess::getHardwareInfo(
-        _In_ uint32_t attr_count,
-        _In_ const sai_attribute_t* attr_list,
-        _Out_ std::string& hwinfo)
-{
-    SWSS_LOG_ENTER();
-
-    for (uint32_t idx = 0; idx < attr_count; idx++)
-    {
-        if (attr_list[idx].id != SAI_SWITCH_ATTR_SWITCH_HARDWARE_INFO)
-        {
-            continue;
-        }
-
-        auto& s8list = attr_list[idx].value.s8list;
-
-        if (s8list.list == NULL)
-        {
-            return false;
-        }
-
-        /* orchagent sends the string without its terminator. */
-        hwinfo = std::string((const char*)s8list.list, s8list.count);
-
-        return true;
-    }
-
-    return false;
+            m_accessByHwinfo.size());
 }
 
 const GearboxMdioAccess::MdioSymbols* GearboxMdioAccess::getSymbols(
@@ -129,26 +112,42 @@ const GearboxMdioAccess::MdioSymbols* GearboxMdioAccess::getSymbols(
         loadLibraryNames();
     }
 
-    auto configured = m_libraryByHwinfo.find(hwinfo);
+    auto configured = m_accessByHwinfo.find(hwinfo);
 
-    if (configured == m_libraryByHwinfo.end())
+    if (configured == m_accessByHwinfo.end())
     {
-        SWSS_LOG_ERROR("%s names no phy_access_lib_name for hwinfo '%s'",
+        SWSS_LOG_INFO("%s names no phy_access_lib_name for hwinfo '%s'",
                 GEARBOX_TABLE_NAME, hwinfo.c_str());
 
         return nullptr;
     }
 
-    const auto& path = configured->second;
+    const auto& path = configured->second.library;
+    const bool cl22Only = configured->second.cl22Only;
+    const auto key = std::make_pair(path, cl22Only);
 
-    auto cached = m_symbolsByLibrary.find(path);
+    auto cached = m_symbolsByLibrary.find(key);
 
     if (cached != m_symbolsByLibrary.end())
     {
         return &cached->second;
     }
 
-    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    char resolved[PATH_MAX];
+    char resolvedDir[PATH_MAX];
+
+    if (path.empty() || path[0] != '/' ||
+            realpath(path.c_str(), resolved) == NULL ||
+            realpath(m_libraryDir.c_str(), resolvedDir) == NULL ||
+            std::string(resolved).rfind(std::string(resolvedDir) + "/", 0) != 0)
+    {
+        SWSS_LOG_ERROR("refusing MDIO access library %s for hwinfo '%s': not an existing file under %s",
+                path.c_str(), hwinfo.c_str(), m_libraryDir.c_str());
+
+        return nullptr;
+    }
+
+    void* handle = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
 
     if (handle == NULL)
     {
@@ -161,25 +160,28 @@ const GearboxMdioAccess::MdioSymbols* GearboxMdioAccess::getSymbols(
 
     dlerror();
 
-    symbols.read = dlsym(handle, MDIO_READ_SYMBOL);
-    symbols.write = dlsym(handle, MDIO_WRITE_SYMBOL);
+    const char* readSymbol = cl22Only ? MDIO_READ_CL22_SYMBOL : MDIO_READ_SYMBOL;
+    const char* writeSymbol = cl22Only ? MDIO_WRITE_CL22_SYMBOL : MDIO_WRITE_SYMBOL;
+
+    symbols.read = dlsym(handle, readSymbol);
+    symbols.write = dlsym(handle, writeSymbol);
 
     if (symbols.read == NULL || symbols.write == NULL)
     {
         SWSS_LOG_ERROR("MDIO access library %s is missing %s or %s: %s",
-                path.c_str(), MDIO_READ_SYMBOL, MDIO_WRITE_SYMBOL, dlerror());
+                path.c_str(), readSymbol, writeSymbol, dlerror());
 
         dlclose(handle);
 
         return nullptr;
     }
 
-    SWSS_LOG_NOTICE("loaded MDIO access library %s for hwinfo '%s'",
-            path.c_str(), hwinfo.c_str());
+    SWSS_LOG_NOTICE("loaded MDIO access library %s (%s/%s) for hwinfo '%s'",
+            path.c_str(), readSymbol, writeSymbol, hwinfo.c_str());
 
-    m_symbolsByLibrary[path] = symbols;
+    m_symbolsByLibrary[key] = symbols;
 
-    return &m_symbolsByLibrary[path];
+    return &m_symbolsByLibrary[key];
 }
 
 void GearboxMdioAccess::updateMdioPointers(
@@ -213,15 +215,13 @@ void GearboxMdioAccess::updateMdioPointers(
         return;
     }
 
-    std::string hwinfo;
+    auto hwinfo = saimeta::Globals::getHardwareInfo(attr_count, attr_list);
 
-    const MdioSymbols* symbols =
-        getHardwareInfo(attr_count, attr_list, hwinfo) ? getSymbols(hwinfo) : nullptr;
+    const MdioSymbols* symbols = hwinfo.empty() ? nullptr : getSymbols(hwinfo);
 
     if (symbols == nullptr)
     {
-        SWSS_LOG_ERROR("no MDIO access available for hwinfo '%s'; clearing the "
-                "pointers so the vendor SAI rejects this switch create",
+        SWSS_LOG_INFO("no MDIO access library for hwinfo '%s'; register access pointers stay NULL",
                 hwinfo.c_str());
     }
 

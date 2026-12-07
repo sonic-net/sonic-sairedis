@@ -4529,7 +4529,10 @@ sai_status_t Syncd::processQuadEvent(
          * Same correction, for the MDIO register access pointers a gearbox PHY
          * is created with: what arrives is an address in the sender's process.
          */
-        m_gearboxMdioAccess->updateMdioPointers(attr_count, attr_list);
+        if (api == SAI_COMMON_API_CREATE)
+        {
+            m_gearboxMdioAccess->updateMdioPointers(attr_count, attr_list);
+        }
     }
 
     if (isInitViewMode())
@@ -6152,7 +6155,7 @@ void Syncd::onSyncdStart(
         SWSS_LOG_THROW("performing hard reinit, but there are %zu switches defined, bug!", m_switches.size());
     }
 
-    HardReiniter hr(m_client, m_translator, m_vendorSai, m_handler);
+    HardReiniter hr(m_client, m_translator, m_vendorSai, m_handler, m_gearboxMdioAccess);
 
     m_switches = hr.hardReinit();
 
