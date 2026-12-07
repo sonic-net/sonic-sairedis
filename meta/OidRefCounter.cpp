@@ -11,6 +11,7 @@ namespace
 {
     void incrementReferenceCount(sai_object_id_t oid, int32_t& count)
     {
+        // SWSS_LOG_ENTER omitted: the caller already logs this hot path.
         if (count == std::numeric_limits<int32_t>::max())
         {
             SWSS_LOG_THROW("FATAL: object oid 0x%" PRIx64 " reference count would overflow", oid);
