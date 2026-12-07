@@ -154,21 +154,10 @@ sai_status_t SwitchVpp::programVppMacsecPortAndSc(
     }
     else if (!port)
     {
-        int ret = vpp_macsec_port_add_del(
-                sc.sw_if_index,
-                sc.direction,
-                sc.encrypt,
-                sc.send_sci,
-                sc.replay_protect,
-                sc.replay_window,
-                true);
-
-        if (ret != 0)
-        {
-            SWSS_LOG_ERROR("vpp_macsec_port_add_del failed ret %d sw_if %u dir %u",
-                           ret, sc.sw_if_index, sc.direction);
-            return SAI_STATUS_FAILURE;
-        }
+        /* PORT owns vpp_macsec_port_add_del; programming without one desyncs VPP. */
+        SWSS_LOG_ERROR("no MACsec PORT for sw_if %u dir %u",
+                       sc.sw_if_index, sc.direction);
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     if (!sc.vpp_programmed)
