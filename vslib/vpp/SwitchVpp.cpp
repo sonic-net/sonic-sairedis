@@ -2763,6 +2763,13 @@ sai_status_t SwitchVpp::set(
         return setMACsecSA(objectId, attr);
     }
 
+    if (objectType == SAI_OBJECT_TYPE_MACSEC_SC)
+    {
+        sai_object_id_t objectId;
+        sai_deserialize_object_id(serializedObjectId, objectId);
+        return setMACsecSC(objectId, attr);
+    }
+
     if(objectType == SAI_OBJECT_TYPE_SAMPLEPACKET)
     {
         sai_object_id_t objectId;

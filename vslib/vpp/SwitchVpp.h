@@ -2260,6 +2260,10 @@ namespace saivs
                     _In_ sai_object_id_t macsec_sa_id,
                     _In_ const sai_attribute_t *attr);
 
+            sai_status_t setMACsecSC(
+                    _In_ sai_object_id_t macsec_sc_id,
+                    _In_ const sai_attribute_t *attr);
+
             sai_status_t setAclEntryMACsecFlowActive(
                     _In_ sai_object_id_t entry_id,
                     _In_ const sai_attribute_t *attr);

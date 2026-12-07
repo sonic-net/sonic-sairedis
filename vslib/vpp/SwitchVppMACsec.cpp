@@ -986,6 +986,83 @@ sai_status_t SwitchVpp::setMACsecSA(
     return set_internal(SAI_OBJECT_TYPE_MACSEC_SA, sid, attr);
 }
 
+sai_status_t SwitchVpp::setMACsecSC(
+        _In_ sai_object_id_t macsec_sc_id,
+        _In_ const sai_attribute_t *attr)
+{
+    SWSS_LOG_ENTER();
+
+    if (attr == nullptr)
+    {
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    auto it = m_vppMacsecScs.find(macsec_sc_id);
+
+    if (it == m_vppMacsecScs.end())
+    {
+        SWSS_LOG_ERROR("set on unknown MACsec SC %s",
+                       sai_serialize_object_id(macsec_sc_id).c_str());
+        return SAI_STATUS_INVALID_OBJECT_ID;
+    }
+
+    VppMacsecScState &sc = it->second;
+    const uint8_t old_encrypt = sc.encrypt;
+    const uint8_t old_replay_protect = sc.replay_protect;
+    const uint32_t old_replay_window = sc.replay_window;
+    bool push_port = false;
+
+    switch (attr->id)
+    {
+        case SAI_MACSEC_SC_ATTR_ENCRYPTION_ENABLE:
+            if (!attr->value.booldata)
+            {
+                return SAI_STATUS_NOT_SUPPORTED;
+            }
+            sc.encrypt = 1;
+            push_port = true;
+            break;
+
+        case SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE:
+            sc.replay_protect = attr->value.booldata ? 1 : 0;
+            push_port = true;
+            break;
+
+        case SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW:
+            sc.replay_window = attr->value.u32;
+            push_port = true;
+            break;
+
+        default:
+            break;
+    }
+
+    if (push_port && sc.vpp_programmed && sc.sw_if_index != ~0u)
+    {
+        int ret = vpp_macsec_port_add_del(
+                sc.sw_if_index,
+                sc.direction,
+                sc.encrypt,
+                sc.send_sci,
+                sc.replay_protect,
+                sc.replay_window,
+                true);
+
+        if (ret != 0)
+        {
+            sc.encrypt = old_encrypt;
+            sc.replay_protect = old_replay_protect;
+            sc.replay_window = old_replay_window;
+            SWSS_LOG_ERROR("vpp_macsec_port_add_del failed ret %d sw_if %u dir %u",
+                           ret, sc.sw_if_index, sc.direction);
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    auto sid = sai_serialize_object_id(macsec_sc_id);
+    return set_internal(SAI_OBJECT_TYPE_MACSEC_SC, sid, attr);
+}
+
 sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
         _In_ sai_object_id_t entry_id,
         _In_ const sai_attribute_t *attr)
