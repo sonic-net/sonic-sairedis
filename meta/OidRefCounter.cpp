@@ -3,27 +3,29 @@
 #include "swss/logger.h"
 
 #include <inttypes.h>
+#include <limits>
 
 using namespace saimeta;
 
 namespace
 {
-    struct RefBatch
+    void incrementReferenceCount(sai_object_id_t oid, int32_t& count)
     {
-        bool active;
-        OidRefCounter* counter;
-        sai_object_id_t oid[8];
-        uint32_t n[8];
-        int count;
-    };
+        if (count == std::numeric_limits<int32_t>::max())
+        {
+            SWSS_LOG_THROW("FATAL: object oid 0x%" PRIx64 " reference count would overflow", oid);
+        }
 
-    thread_local RefBatch g_ref_batch;
+        ++count;
+    }
 }
 
 void OidRefCounter::clear()
 {
     SWSS_LOG_ENTER();
 
+    m_pendingIncrementCount = 0;
+    m_bulkIncrementsActive = false;
     m_hash.clear();
 }
 
@@ -43,47 +45,28 @@ void OidRefCounter::startBulkReferenceIncrements()
 {
     SWSS_LOG_ENTER();
 
-    if (g_ref_batch.active && g_ref_batch.counter == this)
+    if (m_bulkIncrementsActive)
     {
         flushBulkReferenceIncrements();
     }
 
-    g_ref_batch.active = true;
-    g_ref_batch.counter = this;
-    g_ref_batch.count = 0;
+    m_bulkIncrementsActive = true;
 }
 
 void OidRefCounter::flushBulkReferenceIncrements()
 {
     SWSS_LOG_ENTER();
 
-    const bool mine = g_ref_batch.active && g_ref_batch.counter == this;
+    const auto count = m_pendingIncrementCount;
+    m_pendingIncrementCount = 0;
+    m_bulkIncrementsActive = false;
 
-    g_ref_batch.active = false;
-
-    if (!mine)
+    for (std::size_t i = 0; i < count; ++i)
     {
-        return;
+        const auto& pending = m_pendingIncrements[i];
+        // An OID must exist when buffered. Erasing a reference flushes first.
+        m_hash.at(pending.oid) = pending.count;
     }
-
-    for (int i = 0; i < g_ref_batch.count; ++i)
-    {
-        const sai_object_id_t oid = g_ref_batch.oid[i];
-        auto it = m_hash.find(oid);
-
-        if (it == m_hash.end())
-        {
-            g_ref_batch.count = 0;
-            g_ref_batch.counter = nullptr;
-
-            SWSS_LOG_THROW("FATAL: object oid 0x%" PRIx64 " not in reference map", oid);
-        }
-
-        it->second += (int32_t)g_ref_batch.n[i];
-    }
-
-    g_ref_batch.count = 0;
-    g_ref_batch.counter = nullptr;
 }
 
 void OidRefCounter::objectReferenceIncrement(
@@ -97,41 +80,36 @@ void OidRefCounter::objectReferenceIncrement(
         return;
     }
 
-    if (g_ref_batch.active && g_ref_batch.counter == this)
+    if (m_bulkIncrementsActive)
     {
-        for (int i = 0; i < g_ref_batch.count; ++i)
+        for (std::size_t i = 0; i < m_pendingIncrementCount; ++i)
         {
-            if (g_ref_batch.oid[i] == oid)
+            auto& pending = m_pendingIncrements[i];
+            if (pending.oid == oid)
             {
-                g_ref_batch.n[i]++;
-
+                incrementReferenceCount(oid, pending.count);
                 return;
             }
         }
-
-        if (g_ref_batch.count < 8)
-        {
-            if (!objectReferenceExists(oid))
-            {
-                SWSS_LOG_THROW("FATAL: object oid 0x%" PRIx64 " not in reference map", oid);
-            }
-
-            g_ref_batch.oid[g_ref_batch.count] = oid;
-            g_ref_batch.n[g_ref_batch.count] = 1;
-            g_ref_batch.count++;
-
-            return;
-        }
     }
 
-    if (!objectReferenceExists(oid))
+    auto it = m_hash.find(oid);
+    if (it == m_hash.end())
     {
         SWSS_LOG_THROW("FATAL: object oid 0x%" PRIx64 " not in reference map", oid);
     }
 
-    m_hash[oid]++;
+    if (m_bulkIncrementsActive && m_pendingIncrementCount < m_pendingIncrements.size())
+    {
+        int32_t count = it->second;
+        incrementReferenceCount(oid, count);
+        m_pendingIncrements[m_pendingIncrementCount++] = {oid, count};
+        return;
+    }
 
-    SWSS_LOG_DEBUG("increased reference on oid 0x%" PRIx64 " to %d", oid, m_hash[oid]);
+    incrementReferenceCount(oid, it->second);
+
+    SWSS_LOG_DEBUG("increased reference on oid 0x%" PRIx64 " to %d", oid, it->second);
 }
 
 void OidRefCounter::objectReferenceIncrement(
@@ -154,6 +132,11 @@ void OidRefCounter::objectReferenceDecrement(
     {
         // We don't keep track of NULL object id's.
         return;
+    }
+
+    if (m_bulkIncrementsActive)
+    {
+        flushBulkReferenceIncrements();
     }
 
     if (!objectReferenceExists(oid))
@@ -201,6 +184,11 @@ void OidRefCounter::objectReferenceRemove(
         _In_ sai_object_id_t oid)
 {
     SWSS_LOG_ENTER();
+
+    if (m_bulkIncrementsActive)
+    {
+        flushBulkReferenceIncrements();
+    }
 
     if (objectReferenceExists(oid))
     {
@@ -271,6 +259,11 @@ void OidRefCounter::objectReferenceClear(
         _In_ sai_object_id_t oid)
 {
     SWSS_LOG_ENTER();
+
+    if (m_bulkIncrementsActive)
+    {
+        flushBulkReferenceIncrements();
+    }
 
     if (objectReferenceExists(oid))
     {
