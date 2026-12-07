@@ -71,7 +71,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
 				vpp_ipip_tunnel_add vpp_ipip_tunnel_del vpp_get_swif_name vpp_sw_interface_find_by_ip \
-				ip_route_add_del_get_stats \
+				ip_route_add_del_get_stats vpp_route_stats_query vpp_route_stats_dump_all \
 				vpp_intf_stats_query create_bvi_interface delete_bvi_interface \
 				create_sub_interface create_vlan_sub_interface delete_sub_interface configure_lcp_interface \
 				l2fib_add_del l2fib_flush_all l2fib_flush_int l2fib_flush_bd \
