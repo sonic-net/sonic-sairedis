@@ -992,6 +992,12 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
 {
     SWSS_LOG_ENTER();
 
+    /*
+     * MACsec ACL tables are not programmed into the VPP ACL plugin.
+     * ACTION_MACSEC_FLOW is stored only. SecY is programmed at PORT/SC/SA
+     * create; enable=false does not drop or unprotect.
+     */
+
     if (attr == nullptr || entry_id == SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_ERROR("attr or entry_id is null");
