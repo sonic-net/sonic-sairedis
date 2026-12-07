@@ -299,6 +299,24 @@ protected:
         clearDB();
     }
 
+    void installMockTranslator(const std::shared_ptr<MockDisabledRedisClient>& client)
+    {
+        m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
+                client,
+                m_syncd->m_virtualObjectIdManager,
+                m_sai);
+    }
+
+    sai_status_t removeFlexCounter(const std::string& key, bool fromAsicChannel)
+    {
+        return m_syncd->processFlexCounterEvent(key, DEL_COMMAND, {}, fromAsicChannel);
+    }
+
+    swss::Table& flexCounterTable()
+    {
+        return *m_syncd->m_flexCounterTable;
+    }
+
     std::shared_ptr<MockableSaiInterface> m_sai;
     std::shared_ptr<CommandLineOptions> m_opt;
     std::shared_ptr<Syncd> m_syncd;
@@ -309,15 +327,10 @@ TEST_F(SyncdTest, FlexCounterRemoveDoesNotRequireVidToRidTranslation)
     auto client = std::make_shared<MockDisabledRedisClient>();
     EXPECT_CALL(*client, getRidForVid(testing::_)).Times(0);
 
-    m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
-            client,
-            m_syncd->m_virtualObjectIdManager,
-            m_sai);
+    installMockTranslator(client);
 
-    EXPECT_EQ(m_syncd->processFlexCounterEvent(
+    EXPECT_EQ(removeFlexCounter(
                 "PORT_PHY_SERDES_ATTR:oid:0x57000000000001",
-                DEL_COMMAND,
-                {},
                 false),
             SAI_STATUS_SUCCESS);
 }
@@ -327,10 +340,7 @@ TEST_F(SyncdTest, FlexCounterRemoveFromAsicChannelDoesNotRequireVidToRidTranslat
     auto client = std::make_shared<MockDisabledRedisClient>();
     EXPECT_CALL(*client, getRidForVid(testing::_)).Times(0);
 
-    m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
-            client,
-            m_syncd->m_virtualObjectIdManager,
-            m_sai);
+    installMockTranslator(client);
 
     auto channel = std::make_shared<MockSelectableChannel>();
     m_syncd->m_selectableChannel = channel;
@@ -348,25 +358,15 @@ TEST_F(SyncdTest, FlexCounterRemoveFromAsicChannelDoesNotRequireVidToRidTranslat
         {"TEST_FIELD", "TEST_VALUE"}
     };
 
-    m_syncd->m_flexCounterTable->set(key, values);
+    auto& table = flexCounterTable();
+    table.set(key, values);
 
     std::string value;
-    ASSERT_TRUE(m_syncd->m_flexCounterTable->hget(
-                key,
-                "TEST_FIELD",
-                value));
+    ASSERT_TRUE(table.hget(key, "TEST_FIELD", value));
 
-    EXPECT_EQ(m_syncd->processFlexCounterEvent(
-                key,
-                DEL_COMMAND,
-                {},
-                true),
-            SAI_STATUS_SUCCESS);
+    EXPECT_EQ(removeFlexCounter(key, true), SAI_STATUS_SUCCESS);
 
-    EXPECT_FALSE(m_syncd->m_flexCounterTable->hget(
-                key,
-                "TEST_FIELD",
-                value));
+    EXPECT_FALSE(table.hget(key, "TEST_FIELD", value));
 }
 
 TEST_F(SyncdTest, processNotifySyncd)
