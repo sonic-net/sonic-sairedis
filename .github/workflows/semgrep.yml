@@ -2,6 +2,9 @@ name: Semgrep
 
 on:
   pull_request: {}
+  merge_group:
+    types: [checks_requested]
+    branches: [master]
   push:
     branches:
       - master
@@ -10,7 +13,7 @@ on:
 
 jobs:
   semgrep:
-    if: github.repository_owner == 'sonic-net'
+    if: github.event_name != 'merge_group' && github.repository_owner == 'sonic-net'
     name: Semgrep
     runs-on: ubuntu-latest
     container:
