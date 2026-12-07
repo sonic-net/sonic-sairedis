@@ -2,6 +2,11 @@
 
 #include "FlexCounter.h"
 
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
 namespace syncd
 {
     class FlexCounterManager
@@ -11,7 +16,8 @@ namespace syncd
             FlexCounterManager(
                     _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
                     _In_ const std::string& dbCounters,
-                    _In_ const std::string& supportingBulkInstances);
+                    _In_ const std::string& supportingBulkInstances,
+                    _In_ const std::shared_ptr<VirtualOidTranslator>& translator = nullptr);
 
             virtual ~FlexCounterManager() = default;
 
@@ -48,6 +54,15 @@ namespace syncd
                     _In_ sai_object_id_t vid,
                     _In_ const std::string& instanceId);
 
+            /**
+             * @brief Remove from all instances the counters of the objects
+             * selected by the predicate.
+             *
+             * @return Removed counters as (instance id, VID) pairs.
+             */
+            std::vector<std::pair<std::string, sai_object_id_t>> removeCounters(
+                    _In_ const std::function<bool(sai_object_id_t)>& shouldRemove);
+
         private:
 
                 std::map<std::string, std::shared_ptr<FlexCounter>> m_flexCounters;
@@ -57,6 +72,8 @@ namespace syncd
                 std::shared_ptr<sairedis::SaiInterface> m_vendorSai;
 
                 std::string m_dbCounters;
+
+                std::shared_ptr<VirtualOidTranslator> m_translator;
 
                 std::string m_supportingBulkGroups;
     };

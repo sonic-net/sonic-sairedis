@@ -1,5 +1,6 @@
 #include "Meta.h"
 
+#include "DashMeta.h"
 #include "swss/logger.h"
 #include "sai_serialize.h"
 
@@ -17,6 +18,17 @@
 #define MAX_LIST_COUNT (0x1<<24) // 16M
 
 #define CHECK_STATUS_SUCCESS(s) { if ((s) != SAI_STATUS_SUCCESS) return (s); }
+
+// Like CHECK_STATUS_SUCCESS, but on failure updates object_statuses[idx] before return.
+#define CHECK_STATUS_SUCCESS_AND_UPDATE(s, object_statuses, idx)                 \
+    do {                                                                         \
+        sai_status_t _object_st = (s);                                           \
+        if (_object_st != SAI_STATUS_SUCCESS)                                    \
+        {                                                                        \
+            (object_statuses)[(idx)] = _object_st;                               \
+            return _object_st;                                                   \
+        }                                                                        \
+    } while (0)
 
 #define VALIDATION_LIST(md,vlist)                                               \
 {                                                                               \
@@ -154,6 +166,8 @@ Meta::Meta(
     // then warm boot must be per each switch
 
     m_warmBoot = false;
+
+    saimeta::logDashPolicy();
 }
 
 sai_status_t Meta::apiInitialize(
@@ -623,14 +637,14 @@ sai_status_t Meta::bulkCreate(                                                  
     for (uint32_t idx = 0; idx < object_count; idx++)                                                                   \
     {                                                                                                                   \
         sai_status_t status = meta_sai_validate_ ##ot (&ot[idx], true);                                                 \
-        CHECK_STATUS_SUCCESS(status);                                                                                   \
+        CHECK_STATUS_SUCCESS_AND_UPDATE(status, object_statuses, idx);                                                  \
         sai_object_meta_key_t meta_key = {                                                                              \
             .objecttype = (sai_object_type_t)SAI_OBJECT_TYPE_ ## OT,                                                    \
             .objectkey = { .key = { .ot = ot[idx] } }                                                                   \
              };                                                                                                         \
         vmk.push_back(meta_key);                                                                                        \
         status = meta_generic_validation_create(meta_key, ot[idx].switch_id, attr_count[idx], attr_list[idx]);          \
-        CHECK_STATUS_SUCCESS(status);                                                                                   \
+        CHECK_STATUS_SUCCESS_AND_UPDATE(status, object_statuses, idx);                                                  \
     }                                                                                                                   \
     auto status = m_implementation->bulkCreate(object_count, ot, attr_count, attr_list, mode, object_statuses);         \
     for (uint32_t idx = 0; idx < object_count; idx++)                                                                   \
@@ -667,14 +681,14 @@ sai_status_t Meta::bulkRemove(                                                  
     for (uint32_t idx = 0; idx < object_count; idx++)                                                                   \
     {                                                                                                                   \
         sai_status_t status = meta_sai_validate_ ##ot (&ot[idx], false);                                                \
-        CHECK_STATUS_SUCCESS(status);                                                                                   \
+        CHECK_STATUS_SUCCESS_AND_UPDATE(status, object_statuses, idx);                                                  \
         sai_object_meta_key_t meta_key = {                                                                              \
             .objecttype = (sai_object_type_t)SAI_OBJECT_TYPE_ ## OT,                                                    \
             .objectkey = { .key = { .ot = ot[idx] } }                                                                   \
             };                                                                                                          \
         vmk.push_back(meta_key);                                                                                        \
         status = meta_generic_validation_remove(meta_key);                                                              \
-        CHECK_STATUS_SUCCESS(status);                                                                                   \
+        CHECK_STATUS_SUCCESS_AND_UPDATE(status, object_statuses, idx);                                                  \
     }                                                                                                                   \
     auto status = m_implementation->bulkRemove(object_count, ot, mode, object_statuses);                                \
     for (uint32_t idx = 0; idx < object_count; idx++)                                                                   \
@@ -713,14 +727,14 @@ sai_status_t Meta::bulkSet(                                                     
     for (uint32_t idx = 0; idx < object_count; idx++)                                                                   \
     {                                                                                                                   \
         sai_status_t status = meta_sai_validate_ ##ot (&ot[idx], false);                                                \
-        CHECK_STATUS_SUCCESS(status);                                                                                   \
+        CHECK_STATUS_SUCCESS_AND_UPDATE(status, object_statuses, idx);                                                  \
         sai_object_meta_key_t meta_key = {                                                                              \
             .objecttype = (sai_object_type_t)SAI_OBJECT_TYPE_ ## OT,                                                    \
             .objectkey = { .key = { .ot = ot[idx] } }                                                                   \
              };                                                                                                         \
         vmk.push_back(meta_key);                                                                                        \
         status = meta_generic_validation_set(meta_key, &attr_list[idx]);                                                \
-        CHECK_STATUS_SUCCESS(status);                                                                                   \
+        CHECK_STATUS_SUCCESS_AND_UPDATE(status, object_statuses, idx);                                                  \
     }                                                                                                                   \
     auto status = m_implementation->bulkSet(object_count, ot, attr_list, mode, object_statuses);                        \
     for (uint32_t idx = 0; idx < object_count; idx++)                                                                   \
@@ -1561,6 +1575,11 @@ sai_status_t Meta::meta_generic_validation_remove(
 {
     SWSS_LOG_ENTER();
 
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
     if (!m_saiObjectCollection.objectExists(meta_key))
     {
         SWSS_LOG_ERROR("object key %s doesn't exist",
@@ -1858,6 +1877,11 @@ void Meta::meta_generic_validation_post_remove(
 {
     SWSS_LOG_ENTER();
 
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return;
+    }
+
     if (meta_key.objecttype == SAI_OBJECT_TYPE_SWITCH)
     {
         /*
@@ -1986,9 +2010,11 @@ void Meta::meta_generic_validation_post_remove(
             case SAI_ATTR_VALUE_TYPE_UINT16_RANGE:
             case SAI_ATTR_VALUE_TYPE_UINT32_RANGE:
             case SAI_ATTR_VALUE_TYPE_INT32_RANGE:
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
             case SAI_ATTR_VALUE_TYPE_ACL_RESOURCE_LIST:
             case SAI_ATTR_VALUE_TYPE_SEGMENT_LIST:
             case SAI_ATTR_VALUE_TYPE_UINT16_RANGE_LIST:
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
             case SAI_ATTR_VALUE_TYPE_JSON:
                 // no special action required
                 break;
@@ -2010,6 +2036,7 @@ void Meta::meta_generic_validation_post_remove(
                 break;
 
             case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
+            case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
             case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
             case SAI_ATTR_VALUE_TYPE_TAPS_LIST:
                 // no special action required
@@ -2912,7 +2939,7 @@ sai_status_t Meta::meta_sai_validate_direction_lookup_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_direction_lookup_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -2958,7 +2985,7 @@ sai_status_t Meta::meta_sai_validate_eni_ether_address_map_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_eni_ether_address_map_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -3004,7 +3031,7 @@ sai_status_t Meta::meta_sai_validate_vip_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_vip_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -3022,6 +3049,11 @@ sai_status_t Meta::meta_sai_validate_inbound_routing_entry(
         SWSS_LOG_ERROR("inbound_routing_entry pointer is NULL");
 
         return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    if (saimeta::bypassValidation((sai_object_type_t)SAI_OBJECT_TYPE_INBOUND_ROUTING_ENTRY))
+    {
+        return SAI_STATUS_SUCCESS;
     }
 
     sai_object_meta_key_t meta_key_inbound_routing_entry = {
@@ -3050,7 +3082,7 @@ sai_status_t Meta::meta_sai_validate_inbound_routing_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_inbound_routing_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -3096,7 +3128,7 @@ sai_status_t Meta::meta_sai_validate_pa_validation_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_pa_validation_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -3114,6 +3146,11 @@ sai_status_t Meta::meta_sai_validate_outbound_routing_entry(
         SWSS_LOG_ERROR("outbound_routing_entry pointer is NULL");
 
         return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    if (saimeta::bypassValidation((sai_object_type_t)SAI_OBJECT_TYPE_OUTBOUND_ROUTING_ENTRY))
+    {
+        return SAI_STATUS_SUCCESS;
     }
 
     sai_object_meta_key_t meta_key_outbound_routing_entry = {
@@ -3142,7 +3179,7 @@ sai_status_t Meta::meta_sai_validate_outbound_routing_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_outbound_routing_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -3160,6 +3197,11 @@ sai_status_t Meta::meta_sai_validate_outbound_ca_to_pa_entry(
         SWSS_LOG_ERROR("outbound_ca_to_pa_entry pointer is NULL");
 
         return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    if (saimeta::bypassValidation((sai_object_type_t)SAI_OBJECT_TYPE_OUTBOUND_CA_TO_PA_ENTRY))
+    {
+        return SAI_STATUS_SUCCESS;
     }
 
     sai_object_meta_key_t meta_key_outbound_ca_to_pa_entry = {
@@ -3188,7 +3230,7 @@ sai_status_t Meta::meta_sai_validate_outbound_ca_to_pa_entry(
         SWSS_LOG_ERROR("object key %s doesn't exist",
                     sai_serialize_object_meta_key(meta_key_outbound_ca_to_pa_entry).c_str());
 
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     return SAI_STATUS_SUCCESS;
@@ -3308,6 +3350,82 @@ sai_status_t Meta::meta_sai_validate_eni_trusted_vni_entry(
     return SAI_STATUS_SUCCESS;
 }
 
+sai_status_t Meta::meta_generic_validation_chardata(
+        _In_ const sai_attr_metadata_t& md,
+        _In_ const char* chardata)
+{
+    SWSS_LOG_ENTER();
+
+    // The value is a 32-byte buffer. Stop at the first NUL when one is
+    // present. When there is no NUL, all 32 bytes are part of the value.
+    constexpr size_t chardata_size = sizeof(sai_attribute_value_t::chardata);
+
+    size_t len = strnlen(chardata, chardata_size);
+
+    for (size_t i = 0; i < len; ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(chardata[i]);
+
+        // Allow printable ASCII only: space (0x20) through tilde (0x7e).
+        // Control bytes and bytes above 0x7e are rejected.
+        if (c < 0x20 || c > 0x7e)
+        {
+            META_LOG_ERROR(md, "invalid character 0x%02x in chardata", c);
+
+            return SAI_STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t Meta::meta_hostif_chardata_validation(
+        _In_ const sai_attr_metadata_t& md,
+        _In_ const char* chardata)
+{
+    SWSS_LOG_ENTER();
+
+    size_t name_size;
+    const char* name_kind;
+
+    switch (md.attrid)
+    {
+        case SAI_HOSTIF_ATTR_NAME:
+            name_size = SAI_HOSTIF_NAME_SIZE;
+            name_kind = "host interface name";
+            break;
+
+        case SAI_HOSTIF_ATTR_GENETLINK_MCGRP_NAME:
+            name_size = SAI_HOSTIF_GENETLINK_MCGRP_NAME_SIZE;
+            name_kind = "generic netlink multicast group name";
+            break;
+
+        default:
+            META_LOG_ERROR(md, "attribute is not a host interface CHARDATA name");
+            return SAI_STATUS_FAILURE;
+    }
+
+    size_t name_len = strnlen(chardata, name_size);
+
+    // The name fills the whole 16 bytes, so there is no terminating NUL.
+    if (name_len == name_size)
+    {
+        META_LOG_ERROR(md, "%s is too long", name_kind);
+
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    // The name starts with a NUL, so it is empty.
+    if (name_len == 0)
+    {
+        META_LOG_ERROR(md, "%s is zero", name_kind);
+
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
 sai_status_t Meta::meta_generic_validation_create(
         _In_ const sai_object_meta_key_t& meta_key,
         _In_ sai_object_id_t switch_id,
@@ -3315,6 +3433,11 @@ sai_status_t Meta::meta_generic_validation_create(
         _In_ const sai_attribute_t *attr_list)
 {
     SWSS_LOG_ENTER();
+
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return SAI_STATUS_SUCCESS;
+    }
 
     if (attr_count > MAX_LIST_COUNT)
     {
@@ -3472,37 +3595,19 @@ sai_status_t Meta::meta_generic_validation_create(
             case SAI_ATTR_VALUE_TYPE_CHARDATA:
 
                 {
-                    const char* chardata = value.chardata;
+                    status = meta_generic_validation_chardata(md, value.chardata);
 
-                    size_t len = strnlen(chardata, SAI_HOSTIF_NAME_SIZE);
+                    CHECK_STATUS_SUCCESS(status)
 
-                    if (len == SAI_HOSTIF_NAME_SIZE)
+                    if (md.objecttype == SAI_OBJECT_TYPE_HOSTIF &&
+                            (md.attrid == SAI_HOSTIF_ATTR_NAME ||
+                             md.attrid == SAI_HOSTIF_ATTR_GENETLINK_MCGRP_NAME))
                     {
-                        META_LOG_ERROR(md, "host interface name is too long");
+                        status = meta_hostif_chardata_validation(md, value.chardata);
 
-                        return SAI_STATUS_INVALID_PARAMETER;
+                        CHECK_STATUS_SUCCESS(status)
                     }
 
-                    if (len == 0)
-                    {
-                        META_LOG_ERROR(md, "host interface name is zero");
-
-                        return SAI_STATUS_INVALID_PARAMETER;
-                    }
-
-                    for (size_t i = 0; i < len; ++i)
-                    {
-                        char c = chardata[i];
-
-                        if (c < 0x20 || c > 0x7e)
-                        {
-                            META_LOG_ERROR(md, "interface name contains invalid character 0x%02x", c);
-
-                            return SAI_STATUS_INVALID_PARAMETER;
-                        }
-                    }
-
-                    // TODO check whether name is not used by other host interface
                     break;
                 }
 
@@ -3702,6 +3807,17 @@ sai_status_t Meta::meta_generic_validation_create(
                 }
                 break;
 
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+                VALIDATION_LIST(md, value.u64rangelist);
+                for (uint32_t i = 0; i < value.u64rangelist.count; i++) {
+                    if (value.u64rangelist.list[i].min > value.u64rangelist.list[i].max)
+                    {
+                        META_LOG_ERROR(md, "invalid range %" PRIu64 " .. %" PRIu64, value.u64rangelist.list[i].min, value.u64rangelist.list[i].max);
+                        return SAI_STATUS_INVALID_PARAMETER;
+                    }
+                }
+                break;
+
             case SAI_ATTR_VALUE_TYPE_JSON:
                 VALIDATION_LIST(md, value.json.json);
                 break;
@@ -3727,6 +3843,7 @@ sai_status_t Meta::meta_generic_validation_create(
                 }
 
                 break;
+
 
             case SAI_ATTR_VALUE_TYPE_IP_PREFIX:
 
@@ -3767,6 +3884,10 @@ sai_status_t Meta::meta_generic_validation_create(
 
             case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
                 VALIDATION_LIST(md, value.portlanelatchstatuslist);
+                break;
+
+            case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+                VALIDATION_LIST(md, value.port_ilt_lane_training_status_list);
                 break;
 
             case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
@@ -3882,6 +4003,13 @@ sai_status_t Meta::meta_generic_validation_create(
         if (md.isconditional)
         {
             // skip conditional attributes for now
+            continue;
+        }
+
+        if (md.isdeprecated)
+        {
+            // skip deprecated attributes
+            META_LOG_NOTICE(md, "attribute is mandatory but deprecated, skipping validation");
             continue;
         }
 
@@ -4036,6 +4164,11 @@ sai_status_t Meta::meta_generic_validation_set(
 {
     SWSS_LOG_ENTER();
 
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
     if (attr == NULL)
     {
         SWSS_LOG_ERROR("attribute pointer is NULL");
@@ -4128,21 +4261,9 @@ sai_status_t Meta::meta_generic_validation_set(
         case SAI_ATTR_VALUE_TYPE_CHARDATA:
 
             {
-                size_t len = strnlen(value.chardata, sizeof(sai_attribute_value_t::chardata)/sizeof(char));
+                sai_status_t status = meta_generic_validation_chardata(md, value.chardata);
 
-                // for some attributes, length can be zero
-
-                for (size_t i = 0; i < len; ++i)
-                {
-                    char c = value.chardata[i];
-
-                    if (c < 0x20 || c > 0x7e)
-                    {
-                        META_LOG_ERROR(md, "invalid character 0x%02x in chardata", c);
-
-                        return SAI_STATUS_INVALID_PARAMETER;
-                    }
-                }
+                CHECK_STATUS_SUCCESS(status)
 
                 break;
             }
@@ -4335,6 +4456,17 @@ sai_status_t Meta::meta_generic_validation_set(
             }
             break;
 
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+            VALIDATION_LIST(md, value.u64rangelist);
+            for (uint32_t i = 0; i < value.u64rangelist.count; i++) {
+                if (value.u64rangelist.list[i].min > value.u64rangelist.list[i].max)
+                {
+                    META_LOG_ERROR(md, "invalid range %" PRIu64 " .. %" PRIu64, value.u64rangelist.list[i].min, value.u64rangelist.list[i].max);
+                    return SAI_STATUS_INVALID_PARAMETER;
+                }
+            }
+            break;
+
         case SAI_ATTR_VALUE_TYPE_JSON:
             VALIDATION_LIST(md, value.json.json);
             break;
@@ -4397,6 +4529,10 @@ sai_status_t Meta::meta_generic_validation_set(
 
         case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
             VALIDATION_LIST(md, value.portlanelatchstatuslist);
+            break;
+
+        case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+            VALIDATION_LIST(md, value.port_ilt_lane_training_status_list);
             break;
 
         case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
@@ -4532,6 +4668,11 @@ sai_status_t Meta::meta_generic_validation_get(
         _In_ sai_attribute_t *attr_list)
 {
     SWSS_LOG_ENTER();
+
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return SAI_STATUS_SUCCESS;
+    }
 
     if (attr_count < 1)
     {
@@ -4770,6 +4911,10 @@ sai_status_t Meta::meta_generic_validation_get(
                 VALIDATION_LIST(md, value.u16rangelist);
                 break;
 
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+                VALIDATION_LIST(md, value.u64rangelist);
+                break;
+
             case SAI_ATTR_VALUE_TYPE_JSON:
                 VALIDATION_LIST(md, value.json.json);
                 break;
@@ -4777,6 +4922,7 @@ sai_status_t Meta::meta_generic_validation_get(
             case SAI_ATTR_VALUE_TYPE_UINT16_RANGE:
             case SAI_ATTR_VALUE_TYPE_UINT32_RANGE:
             case SAI_ATTR_VALUE_TYPE_INT32_RANGE:
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
                 // primitives
                 break;
 
@@ -4797,6 +4943,10 @@ sai_status_t Meta::meta_generic_validation_get(
 
             case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
                 VALIDATION_LIST(md, value.portlanelatchstatuslist);
+                break;
+
+            case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+                VALIDATION_LIST(md, value.port_ilt_lane_training_status_list);
                 break;
 
             case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
@@ -4868,6 +5018,11 @@ void Meta::meta_generic_validation_post_get(
         _In_ const sai_attribute_t *attr_list)
 {
     SWSS_LOG_ENTER();
+
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return;
+    }
 
     switch_id = meta_extract_switch_id(meta_key, switch_id);
 
@@ -5047,6 +5202,16 @@ void Meta::meta_generic_validation_post_get(
                 }
                 break;
 
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+                VALIDATION_LIST_GET(md, value.u64rangelist);
+                for (uint32_t i = 0; i < value.u64rangelist.count; i++) {
+                    if (value.u64rangelist.list[i].min > value.u64rangelist.list[i].max)
+                    {
+                        META_LOG_ERROR(md, "invalid range %" PRIu64 " .. %" PRIu64, value.u64rangelist.list[i].min, value.u64rangelist.list[i].max);
+                    }
+                }
+                break;
+
             case SAI_ATTR_VALUE_TYPE_JSON:
                 VALIDATION_LIST_GET(md, value.json.json);
                 break;
@@ -5078,6 +5243,15 @@ void Meta::meta_generic_validation_post_get(
 
                 break;
 
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
+
+                if (value.u64range.min > value.u64range.max)
+                {
+                    META_LOG_ERROR(md, "invalid range %" PRIu64 " .. %" PRIu64, value.u64range.min, value.u64range.max);
+                }
+
+                break;
+
             case SAI_ATTR_VALUE_TYPE_SYSTEM_PORT_CONFIG:
                 break;
 
@@ -5091,6 +5265,10 @@ void Meta::meta_generic_validation_post_get(
 
             case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
                 VALIDATION_LIST_GET(md, value.portlanelatchstatuslist);
+                break;
+
+            case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+                VALIDATION_LIST_GET(md, value.port_ilt_lane_training_status_list);
                 break;
 
             case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
@@ -5699,6 +5877,11 @@ void Meta::meta_generic_validation_post_create(
 {
     SWSS_LOG_ENTER();
 
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return;
+    }
+
     bool connectToSwitch = false;
 
     if (meta_key.objecttype == SAI_OBJECT_TYPE_SWITCH)
@@ -5973,9 +6156,11 @@ void Meta::meta_generic_validation_post_create(
             case SAI_ATTR_VALUE_TYPE_UINT16_RANGE:
             case SAI_ATTR_VALUE_TYPE_UINT32_RANGE:
             case SAI_ATTR_VALUE_TYPE_INT32_RANGE:
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
             case SAI_ATTR_VALUE_TYPE_ACL_RESOURCE_LIST:
             case SAI_ATTR_VALUE_TYPE_SEGMENT_LIST:
             case SAI_ATTR_VALUE_TYPE_UINT16_RANGE_LIST:
+            case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
             case SAI_ATTR_VALUE_TYPE_JSON:
                 // no special action required
                 break;
@@ -6001,7 +6186,10 @@ void Meta::meta_generic_validation_post_create(
                 META_LOG_THROW(md, "serialization type is not supported yet FIXME");
         }
 
-        m_saiObjectCollection.setObjectAttr(meta_key, md, attr);
+        if (saimeta::shouldCacheAttribute(meta_key.objecttype, md))
+        {
+            m_saiObjectCollection.setObjectAttr(meta_key, md, attr);
+        }
     }
 
     if (haskeys)
@@ -6019,6 +6207,11 @@ void Meta::meta_generic_validation_post_set(
         _In_ const sai_attribute_t *attr)
 {
     SWSS_LOG_ENTER();
+
+    if (saimeta::bypassValidation(meta_key.objecttype))
+    {
+        return;
+    }
 
     auto mdp = sai_metadata_get_attr_metadata(meta_key.objecttype, attr->id);
 
@@ -6219,10 +6412,12 @@ void Meta::meta_generic_validation_post_set(
         case SAI_ATTR_VALUE_TYPE_UINT16_RANGE:
         case SAI_ATTR_VALUE_TYPE_UINT32_RANGE:
         case SAI_ATTR_VALUE_TYPE_INT32_RANGE:
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
         case SAI_ATTR_VALUE_TYPE_ACL_RESOURCE_LIST:
         case SAI_ATTR_VALUE_TYPE_ACL_CAPABILITY:
         case SAI_ATTR_VALUE_TYPE_SEGMENT_LIST:
         case SAI_ATTR_VALUE_TYPE_UINT16_RANGE_LIST:
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
         case SAI_ATTR_VALUE_TYPE_JSON:
             // no special action required
             break;
@@ -6243,7 +6438,16 @@ void Meta::meta_generic_validation_post_set(
     // only on create we need to increase entry object types members
     // save actual attributes and values to local db
 
-    m_saiObjectCollection.setObjectAttr(meta_key, md, attr);
+    // For DASH allow-listed types under EXISTENCE_REFCOUNT, non-OID
+    // attributes set after create are intentionally NOT cached here.
+    // The OID-reference-count side effects above still run, so the cache
+    // and live OID refcounts stay consistent. Meta-layer gets on a
+    // non-OID attribute set this way would miss the cache, but the
+    // vendor SAI layer remains the source of truth for real gets.
+    if (saimeta::shouldCacheAttribute(meta_key.objecttype, md))
+    {
+        m_saiObjectCollection.setObjectAttr(meta_key, md, attr);
+    }
 }
 
 bool Meta::meta_unittests_get_and_erase_set_readonly_flag(
@@ -6700,7 +6904,7 @@ void Meta::meta_sai_on_port_host_tx_ready_change(
 
     if (!m_oids.objectReferenceExists(port_id))
     {
-        SWSS_LOG_NOTICE("port_id new object spotted %s not present in local DB (snoop!)",
+        SWSS_LOG_INFO("port_id new object spotted %s not present in local DB (snoop!)",
                 sai_serialize_object_id(port_id).c_str());
 
         sai_object_meta_key_t host_tx_ready_key = { .objecttype = ot, .objectkey = { .key = { .object_id = port_id } } };
@@ -6844,7 +7048,7 @@ void Meta::meta_sai_on_port_state_change_single(
 
     if (valid && !m_oids.objectReferenceExists(data.port_id))
     {
-        SWSS_LOG_NOTICE("data.port_id new object spotted %s not present in local DB (snoop!)",
+        SWSS_LOG_INFO("data.port_id new object spotted %s not present in local DB (snoop!)",
                 sai_serialize_object_id(data.port_id).c_str());
 
         sai_object_meta_key_t key = { .objecttype = ot, .objectkey = { .key = { .object_id = data.port_id } } };
@@ -7342,6 +7546,22 @@ bool Meta::objectExists(
     SWSS_LOG_ENTER();
 
     return m_saiObjectCollection.objectExists(mk);
+}
+
+bool Meta::objectHasAttribute(
+        _In_ const sai_object_meta_key_t& mk,
+        _In_ sai_attr_id_t attr_id) const
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_saiObjectCollection.objectExists(mk))
+    {
+        return false;
+    }
+
+    auto obj = m_saiObjectCollection.getObject(mk);
+
+    return obj && obj->hasAttr(attr_id);
 }
 
 void Meta::populate(

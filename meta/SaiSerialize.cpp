@@ -9,6 +9,7 @@
 #include <vector>
 #include <climits>
 #include <algorithm>
+#include <cmath>
 #include <unordered_map>
 
 #include <arpa/inet.h>
@@ -253,9 +254,9 @@ sai_status_t transfer_attribute(
             transfer_primitive(src_attr.value.u64, dst_attr.value.u64);
             break;
 
-//        case SAI_ATTR_VALUE_TYPE_INT64:
-//            transfer_primitive(src_attr.value.s64, dst_attr.value.s64);
-//            break;
+        case SAI_ATTR_VALUE_TYPE_INT64:
+            transfer_primitive(src_attr.value.s64, dst_attr.value.s64);
+            break;
 
         case SAI_ATTR_VALUE_TYPE_MAC:
             transfer_primitive(src_attr.value.mac, dst_attr.value.mac);
@@ -297,10 +298,10 @@ sai_status_t transfer_attribute(
             RETURN_ON_ERROR(transfer_list(src_attr.value.s8list, dst_attr.value.s8list, countOnly));
             break;
 
-//        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
-//            RETURN_ON_ERROR(transfer_list(src_attr.value.u16list, dst_attr.value.u16list, countOnly));
-//            break;
-//
+        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
+            RETURN_ON_ERROR(transfer_list(src_attr.value.u16list, dst_attr.value.u16list, countOnly));
+            break;
+
 //        case SAI_ATTR_VALUE_TYPE_INT16_LIST:
 //            RETURN_ON_ERROR(transfer_list(src_attr.value.s16list, dst_attr.value.s16list, countOnly));
 //            break;
@@ -329,6 +330,14 @@ sai_status_t transfer_attribute(
             RETURN_ON_ERROR(transfer_list(src_attr.value.u16rangelist, dst_attr.value.u16rangelist, countOnly));
             break;
 
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
+            transfer_primitive(src_attr.value.u64range, dst_attr.value.u64range);
+            break;
+
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+            RETURN_ON_ERROR(transfer_list(src_attr.value.u64rangelist, dst_attr.value.u64rangelist, countOnly));
+            break;
+
         case SAI_ATTR_VALUE_TYPE_TIMESPEC:
             transfer_primitive(src_attr.value.timespec, dst_attr.value.timespec);
             break;
@@ -339,6 +348,10 @@ sai_status_t transfer_attribute(
 
         case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
             RETURN_ON_ERROR(transfer_list(src_attr.value.portlanelatchstatuslist, dst_attr.value.portlanelatchstatuslist, countOnly));
+            break;
+
+        case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+            RETURN_ON_ERROR(transfer_list(src_attr.value.port_ilt_lane_training_status_list, dst_attr.value.port_ilt_lane_training_status_list, countOnly));
             break;
 
         case SAI_ATTR_VALUE_TYPE_LATCH_STATUS:
@@ -821,6 +834,46 @@ std::string sai_serialize_number(
     return std::to_string(number);
 }
 
+// internal
+static std::string sai_serialize_flags(
+        _In_ int32_t value,
+        _In_ const sai_enum_metadata_t* meta)
+{
+    SWSS_LOG_ENTER();
+
+    if (value == 0)
+        return meta->values[0] ? "0x0" : meta->valuesnames[0];
+
+    std::string s;
+
+    s.reserve(1024);
+
+    for (size_t i = 0; i < meta->valuescount; ++i)
+    {
+        if (value & meta->values[i])
+        {
+            if (s.size())
+                s.append("|");
+
+            s += meta->valuesnames[i];
+
+            value &= ~meta->values[i];
+        }
+    }
+
+    if (value)
+    {
+        SWSS_LOG_WARN("unrecognized flags: 0x%x in enum %s", value, meta->name);
+
+        if (s.size())
+            s.append("|");
+
+        s += sai_serialize_number<uint32_t>(value, true);
+    }
+
+    return s;
+}
+
 std::string sai_serialize_enum(
         _In_ const int32_t value,
         _In_ const sai_enum_metadata_t* meta)
@@ -830,6 +883,11 @@ std::string sai_serialize_enum(
     if (meta == NULL)
     {
         return sai_serialize_number(value);
+    }
+
+    if (meta->flagstype == SAI_ENUM_FLAGS_TYPE_STRICT)
+    {
+        return sai_serialize_flags(value, meta);
     }
 
     for (size_t i = 0; i < meta->valuescount; ++i)
@@ -1234,6 +1292,14 @@ std::string sai_serialize_tunnel_stat(
     SWSS_LOG_ENTER();
 
     return sai_serialize_enum(counter, &sai_metadata_enum_sai_tunnel_stat_t);
+}
+
+std::string sai_serialize_icmp_echo_session_stat(
+        _In_ const sai_icmp_echo_session_stat_t counter)
+{
+    SWSS_LOG_ENTER();
+
+    return sai_serialize_enum(counter, &sai_metadata_enum_sai_icmp_echo_session_stat_t);
 }
 
 std::string sai_serialize_counter_stat(
@@ -1820,11 +1886,39 @@ std::string sai_serialize_port_snr_list(
         return j.dump();
     }
 
-    // Create dictionary format: {"0": 3712, "1": 3840, ...}
+    // Convert raw U16 SNR (in 1/256 dB units) to dB value per SAI definition
+    // e.g., raw value 5248 represents 5248/256 = 20.50 dB (Two decimal precision)
     for (uint32_t i = 0; i < snr_list.count; ++i)
     {
         std::string lane_key = std::to_string(snr_list.list[i].lane);
-        j[lane_key] = snr_list.list[i].snr;
+        double dB = static_cast<double>(snr_list.list[i].snr) / 256.0;
+        j[lane_key] = std::round(dB * 100.0) / 100.0;
+    }
+
+    return j.dump();
+}
+
+std::string sai_serialize_port_ilt_lane_training_status_list(
+        _In_ const sai_port_ilt_lane_training_status_list_t& status_list,
+        _In_ bool countOnly)
+{
+    SWSS_LOG_ENTER();
+
+    json j = json::object();
+
+    if (status_list.list == NULL || countOnly)
+    {
+        return j.dump();
+    }
+
+    // Create dictionary format keyed by lane, with each training status by name
+    for (uint32_t i = 0; i < status_list.count; ++i)
+    {
+        std::string lane_key = std::to_string(status_list.list[i].lane);
+
+        j[lane_key] = sai_serialize_enum(
+                static_cast<int32_t>(status_list.list[i].training_status),
+                &sai_metadata_enum_sai_port_ilt_lane_training_status_t);
     }
 
     return j.dump();
@@ -1906,6 +2000,15 @@ std::string sai_serialize_u16_range_list(
     SWSS_LOG_ENTER();
 
     return sai_serialize_list(list, countOnly, [&](sai_u16_range_t item) { return sai_serialize_range(item);} );
+}
+
+std::string sai_serialize_u64_range_list(
+        _In_ const sai_u64_range_list_t& list,
+        _In_ bool countOnly)
+{
+    SWSS_LOG_ENTER();
+
+    return sai_serialize_list(list, countOnly, [&](sai_u64_range_t item) { return sai_serialize_range(item);} );
 }
 
 std::string sai_serialize_acl_action(
@@ -2359,8 +2462,8 @@ std::string sai_serialize_attr_value(
         case SAI_ATTR_VALUE_TYPE_UINT64:
             return sai_serialize_number(attr.value.u64);
 
-//        case SAI_ATTR_VALUE_TYPE_INT64:
-//            return sai_serialize_number(attr.value.s64);
+        case SAI_ATTR_VALUE_TYPE_INT64:
+            return sai_serialize_number(attr.value.s64);
 
         case SAI_ATTR_VALUE_TYPE_MAC:
             return sai_serialize_mac(attr.value.mac);
@@ -2398,15 +2501,18 @@ std::string sai_serialize_attr_value(
         case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
             return sai_serialize_port_lane_latch_status_list(attr.value.portlanelatchstatuslist, countOnly);
 
+        case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+            return sai_serialize_port_ilt_lane_training_status_list(attr.value.port_ilt_lane_training_status_list, countOnly);
+
         case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
             return sai_serialize_port_snr_list(attr.value.portsnrlist, countOnly);
 
         case SAI_ATTR_VALUE_TYPE_TAPS_LIST:
             return sai_serialize_taps_list(attr.value.portserdestaps, countOnly);
 
-//        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
-//            return sai_serialize_number_list(attr.value.u16list, countOnly);
-//
+        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
+            return sai_serialize_number_list(attr.value.u16list, countOnly);
+
 //        case SAI_ATTR_VALUE_TYPE_INT16_LIST:
 //            return sai_serialize_number_list(attr.value.s16list, countOnly);
 
@@ -2427,6 +2533,12 @@ std::string sai_serialize_attr_value(
 
         case SAI_ATTR_VALUE_TYPE_UINT16_RANGE_LIST:
             return sai_serialize_u16_range_list(attr.value.u16rangelist, countOnly);
+
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
+            return sai_serialize_range(attr.value.u64range);
+
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+            return sai_serialize_u64_range_list(attr.value.u64rangelist, countOnly);
 
         case SAI_ATTR_VALUE_TYPE_VLAN_LIST:
             return sai_serialize_number_list(attr.value.vlanlist, countOnly);
@@ -2976,32 +3088,34 @@ std::string sai_serialize_flow_bulk_get_session_event_ntf(
 {
     SWSS_LOG_ENTER();
 
-    if (data == NULL)
-    {
-        SWSS_LOG_THROW("flow_bulk_get_session_event_data_t pointer is null");
-    }
-
     /*
-     * NOTE: Only event_type is serialized here. The flow_entry, attr_count, and attr
-     * fields are NOT serialized as they are only populated for Flow Dump
-     * Due to performance reasons, they are not serialized and are not sent to orchagent.
+     * Only SAI_FLOW_BULK_GET_SESSION_EVENT_FINISHED is placed
+     * in data for the SaiRedis client; FLOW_ENTRY handled in syncd. data may be empty.
      */
+
+    json arr = json::array();
+
+    if (data != nullptr && count > 0)
+    {
+        for (int i = static_cast<int>(count) - 1; i >= 0; --i)
+        {
+            if (data[static_cast<uint32_t>(i)].event_type == SAI_FLOW_BULK_GET_SESSION_EVENT_FINISHED)
+            {
+                json item;
+
+                item["event_type"] = sai_serialize_flow_bulk_get_session_event(
+                        data[static_cast<uint32_t>(i)].event_type);
+
+                arr.push_back(item);
+
+                break;
+            }
+        }
+    }
 
     json j;
 
     j["bulk_session_id"] = sai_serialize_object_id(flow_bulk_session_id);
-
-    json arr = json::array();
-
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        json item;
-
-        item["event_type"] = sai_serialize_flow_bulk_get_session_event(data[i].event_type);
-
-        arr.push_back(item);
-    }
-
     j["data"] = arr;
 
     return j.dump();
@@ -3553,6 +3667,24 @@ std::string sai_serialize_macsec_post_status_ntf(
     return j.dump();
 }
 
+// serialize OTN
+
+std::string sai_serialize_otn_attenuator_attr(
+        _In_ const sai_otn_attenuator_attr_t attr)
+{
+    SWSS_LOG_ENTER();
+
+    return sai_serialize_enum(attr, &sai_metadata_enum_sai_otn_attenuator_attr_t);
+}
+
+std::string sai_serialize_otn_oa_attr(
+        _In_ const sai_otn_oa_attr_t attr)
+{
+    SWSS_LOG_ENTER();
+
+    return sai_serialize_enum(attr, &sai_metadata_enum_sai_otn_oa_attr_t);
+}
+
 // deserialize
 
 void sai_deserialize_bool(
@@ -3666,6 +3798,47 @@ void sai_deserialize_number(
     sai_deserialize_number<uint32_t>(s, number, hex);
 }
 
+
+// internal
+static void sai_deserialize_flags(
+        _In_ const std::string& s,
+        _In_ const sai_enum_metadata_t *meta,
+        _Out_ int32_t& value)
+{
+    SWSS_LOG_ENTER();
+
+    value = 0;
+
+    const auto tokens = swss::tokenize(s, '|');
+
+    for (auto& v: tokens)
+    {
+        if (v[0] == '0')
+        {
+            uint32_t val;
+            sai_deserialize_number(v, val, true);
+
+            value |= val;
+            continue;
+        }
+
+        size_t i;
+        for (i = 0; i < meta->valuescount; ++i)
+        {
+            if (v == meta->valuesnames[i])
+            {
+                value |= meta->values[i];
+                break;
+            }
+        }
+        if (i == meta->valuescount)
+        {
+            // v is empty or doesn't match any enum
+            SWSS_LOG_WARN("%s in %s has invalid enum for %s", v.c_str(), s.c_str(), meta->name);
+        }
+    }
+}
+
 void sai_deserialize_enum(
         _In_ const std::string& s,
         _In_ const sai_enum_metadata_t *meta,
@@ -3676,6 +3849,11 @@ void sai_deserialize_enum(
     if (meta == NULL)
     {
         return sai_deserialize_number(s, value);
+    }
+
+    if (meta->flagstype == SAI_ENUM_FLAGS_TYPE_STRICT)
+    {
+        return sai_deserialize_flags(s, meta, value);
     }
 
     for (size_t i = 0; i < meta->valuescount; ++i)
@@ -4275,6 +4453,56 @@ void sai_deserialize_u16_range_list(
     }
 }
 
+void sai_deserialize_u64_range_list(
+        _In_ const std::string& s,
+        _Out_ sai_u64_range_list_t& list,
+        _In_ bool countOnly)
+{
+    SWSS_LOG_ENTER();
+
+    if (countOnly)
+    {
+        sai_deserialize_number(s, list.count);
+        return;
+    }
+
+    auto pos = s.find(":");
+
+    if (pos == std::string::npos)
+    {
+        SWSS_LOG_THROW("invalid list %s", s.c_str());
+    }
+
+    std::string scount = s.substr(0, pos);
+
+    sai_deserialize_number(scount, list.count);
+
+    std::string slist = s.substr(pos + 1);
+
+    if (slist == "null")
+    {
+        list.list = NULL;
+        return;
+    }
+
+    auto tokens = swss::tokenize(slist, ',');
+
+    if (tokens.size() != list.count * 2)
+    {
+        SWSS_LOG_THROW("invalid u64_range_list count %lu != %u", tokens.size(), list.count * 2);
+    }
+
+    list.list = sai_alloc_n_of_ptr_type(list.count, list.list);
+
+    for (uint32_t i = 0; i < list.count * 2; i+=2)
+    {
+        std::ostringstream range;
+        range << tokens[i] << "," << tokens[i+1];
+
+        sai_deserialize_range(range.str(), list.list[i/2]);
+    }
+}
+
 void sai_deserialize_acl_field(
         _In_ const std::string& s,
         _In_ const sai_attr_metadata_t& meta,
@@ -4670,14 +4898,15 @@ void sai_deserialize_port_snr_list(
         uint32_t idx = 0;
         for (auto it = j.begin(); it != j.end(); ++it, ++idx)
         {
-            if (!it.value().is_number_unsigned())
+            if (!it.value().is_number())
             {
                 SWSS_LOG_ERROR("Invalid SNR value type for lane %s", it.key().c_str());
                 continue;
             }
 
+            // Convert dB value back to raw U16 (in 1/256 dB units) per SAI definition
             snr_list.list[idx].lane = static_cast<uint32_t>(std::stoul(it.key()));
-            snr_list.list[idx].snr = it.value().get<sai_uint16_t>();
+            snr_list.list[idx].snr = static_cast<sai_uint16_t>(std::round(it.value().get<double>() * 256.0));
         }
     }
     catch (const json::parse_error& e)
@@ -4691,6 +4920,80 @@ void sai_deserialize_port_snr_list(
         SWSS_LOG_ERROR("Error in sai_deserialize_port_snr_list: %s", e.what());
         snr_list.count = 0;
         snr_list.list = NULL;
+    }
+}
+
+void sai_deserialize_port_ilt_lane_training_status_list(
+        _In_ const std::string& s,
+        _Out_ sai_port_ilt_lane_training_status_list_t& status_list,
+        _In_ bool countOnly)
+{
+    SWSS_LOG_ENTER();
+
+    // Entries are collected here first so that a malformed lane key or training
+    // status, both of which throw, cannot leak a partially populated list.
+
+    sai_ilt_lane_training_status_t *list = NULL;
+
+    try
+    {
+        json j = json::parse(s);
+
+        if (j.empty() || !j.is_object())
+        {
+            status_list.count = 0;
+            status_list.list = NULL;
+            return;
+        }
+
+        status_list.count = static_cast<uint32_t>(j.size());
+
+        if (countOnly)
+        {
+            return;
+        }
+
+        list = sai_alloc_n_of_ptr_type(status_list.count, list);
+
+        uint32_t idx = 0;
+        for (auto it = j.begin(); it != j.end(); ++it, ++idx)
+        {
+            // Populate defaults first so a rejected entry never leaves this
+            // element uninitialized for the caller.
+            list[idx].lane = static_cast<uint32_t>(std::stoul(it.key()));
+            list[idx].training_status = SAI_PORT_ILT_LANE_TRAINING_STATUS_RESERVED;
+
+            if (!it.value().is_string())
+            {
+                SWSS_LOG_ERROR("Invalid training status value type for lane %s", it.key().c_str());
+                continue;
+            }
+
+            int32_t training_status = 0;
+
+            sai_deserialize_enum(
+                    it.value().get<std::string>(),
+                    &sai_metadata_enum_sai_port_ilt_lane_training_status_t,
+                    training_status);
+
+            list[idx].training_status = static_cast<sai_port_ilt_lane_training_status_t>(training_status);
+        }
+
+        status_list.list = list;
+    }
+    catch (const json::parse_error& e)
+    {
+        SWSS_LOG_ERROR("JSON parse error in sai_deserialize_port_ilt_lane_training_status_list: %s", e.what());
+        delete[] list;
+        status_list.count = 0;
+        status_list.list = NULL;
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_ERROR("Error in sai_deserialize_port_ilt_lane_training_status_list: %s", e.what());
+        delete[] list;
+        status_list.count = 0;
+        status_list.list = NULL;
     }
 }
 
@@ -4899,8 +5202,8 @@ void sai_deserialize_attr_value(
         case SAI_ATTR_VALUE_TYPE_UINT64:
             return sai_deserialize_number(s, attr.value.u64);
 
-//        case SAI_ATTR_VALUE_TYPE_INT64:
-//            return sai_deserialize_number(s, attr.value.s64);
+        case SAI_ATTR_VALUE_TYPE_INT64:
+            return sai_deserialize_number(s, attr.value.s64);
 
         case SAI_ATTR_VALUE_TYPE_MAC:
             return sai_deserialize_mac(s, attr.value.mac);
@@ -4938,15 +5241,18 @@ void sai_deserialize_attr_value(
         case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
             return sai_deserialize_port_lane_latch_status_list(s, attr.value.portlanelatchstatuslist, countOnly);
 
+        case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+            return sai_deserialize_port_ilt_lane_training_status_list(s, attr.value.port_ilt_lane_training_status_list, countOnly);
+
         case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
             return sai_deserialize_port_snr_list(s, attr.value.portsnrlist, countOnly);
 
         case SAI_ATTR_VALUE_TYPE_TAPS_LIST:
             return sai_deserialize_taps_list(s, attr.value.portserdestaps, countOnly);
 
-//        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
-//            return sai_deserialize_number_list(s, attr.value.u16list, countOnly);
-//
+        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
+            return sai_deserialize_number_list(s, attr.value.u16list, countOnly);
+
 //        case SAI_ATTR_VALUE_TYPE_INT16_LIST:
 //            return sai_deserialize_number_list(s, attr.value.s16list, countOnly);
 
@@ -4967,6 +5273,12 @@ void sai_deserialize_attr_value(
 
         case SAI_ATTR_VALUE_TYPE_UINT16_RANGE_LIST:
             return sai_deserialize_u16_range_list(s, attr.value.u16rangelist, countOnly);
+
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
+            return sai_deserialize_range(s, attr.value.u64range);
+
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+            return sai_deserialize_u64_range_list(s, attr.value.u64rangelist, countOnly);
 
         case SAI_ATTR_VALUE_TYPE_VLAN_LIST:
             return sai_deserialize_number_list(s, attr.value.vlanlist, countOnly);
@@ -6339,10 +6651,10 @@ void sai_deserialize_free_attribute_value(
             sai_free_list(attr.value.s8list);
             break;
 
-//        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
-//            sai_free_list(attr.value.u16list);
-//            break;
-//
+        case SAI_ATTR_VALUE_TYPE_UINT16_LIST:
+            sai_free_list(attr.value.u16list);
+            break;
+
 //        case SAI_ATTR_VALUE_TYPE_INT16_LIST:
 //            sai_free_list(attr.value.s16list);
 //            break;
@@ -6358,10 +6670,15 @@ void sai_deserialize_free_attribute_value(
         case SAI_ATTR_VALUE_TYPE_UINT16_RANGE:
         case SAI_ATTR_VALUE_TYPE_UINT32_RANGE:
         case SAI_ATTR_VALUE_TYPE_INT32_RANGE:
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE:
             break;
 
         case SAI_ATTR_VALUE_TYPE_UINT16_RANGE_LIST:
             sai_free_list(attr.value.u16rangelist);
+            break;
+
+        case SAI_ATTR_VALUE_TYPE_UINT64_RANGE_LIST:
+            sai_free_list(attr.value.u64rangelist);
             break;
 
         case SAI_ATTR_VALUE_TYPE_VLAN_LIST:
@@ -6390,6 +6707,10 @@ void sai_deserialize_free_attribute_value(
 
         case SAI_ATTR_VALUE_TYPE_PORT_LANE_LATCH_STATUS_LIST:
             sai_free_list(attr.value.portlanelatchstatuslist);
+            break;
+
+        case SAI_ATTR_VALUE_TYPE_PORT_ILT_LANE_TRAINING_STATUS_LIST:
+            sai_free_list(attr.value.port_ilt_lane_training_status_list);
             break;
 
         case SAI_ATTR_VALUE_TYPE_PORT_SNR_LIST:
@@ -7031,4 +7352,24 @@ void sai_deserialize_macsec_post_status_ntf(
     sai_deserialize_object_id(j["macsec_id"], macsec_id);
     sai_deserialize_macsec_post_status(j["macsec_post_status"],
                                        macsec_post_status);
+}
+
+// deserialize OTN
+
+void sai_deserialize_otn_attenuator_attr(
+        _In_ const std::string& s,
+        _Out_ sai_otn_attenuator_attr_t& attr)
+{
+    SWSS_LOG_ENTER();
+
+    sai_deserialize_enum(s, &sai_metadata_enum_sai_otn_attenuator_attr_t, (int32_t&)attr);
+}
+
+void sai_deserialize_otn_oa_attr(
+        _In_ const std::string& s,
+        _Out_ sai_otn_oa_attr_t& attr)
+{
+    SWSS_LOG_ENTER();
+
+    sai_deserialize_enum(s, &sai_metadata_enum_sai_otn_oa_attr_t, (int32_t&)attr);
 }

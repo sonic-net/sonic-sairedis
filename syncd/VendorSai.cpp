@@ -23,6 +23,7 @@ VendorSai::VendorSai()
 
     m_apiInitialized = false;
     m_switchStatsExtSupported = true;
+    m_icmpEchoStatsExtSupported = true;
 
     memset(&m_apis, 0, sizeof(m_apis));
 
@@ -180,6 +181,21 @@ sai_status_t VendorSai::apiInitialize(
             SWSS_LOG_NOTICE("SAI_STATS_EXT_SWITCH_SUPPORTED=0 in sai.profile,"
                             " disabling sai_get_stats_ext for switch object type");
             m_switchStatsExtSupported = false;
+        }
+    }
+
+    // Allow platforms whose SAI does not implement sai_get_stats_ext for ICMP echo
+    // session objects to disable it via sai.profile key SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0,
+    // falling back to sai_get_stats/sai_clear_stats.
+    if (m_service_method_table.profile_get_value != nullptr)
+    {
+        const char *icmpExtVal = m_service_method_table.profile_get_value(0, "SAI_STATS_EXT_ICMP_ECHO_SUPPORTED");
+
+        if (icmpExtVal != nullptr && std::string(icmpExtVal) == "0")
+        {
+            SWSS_LOG_NOTICE("SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0 in sai.profile,"
+                            " disabling sai_get_stats_ext for ICMP echo session object type");
+            m_icmpEchoStatsExtSupported = false;
         }
     }
 
@@ -359,7 +375,6 @@ sai_status_t VendorSai::getStats(
         _In_ const sai_stat_id_t *counter_ids,
         _Out_ uint64_t *counters)
 {
-    MUTEX();
     SWSS_LOG_ENTER();
     VENDOR_CHECK_API_INITIALIZED();
 
@@ -414,7 +429,6 @@ sai_status_t VendorSai::getStatsExt(
         _In_ sai_stats_mode_t mode,
         _Out_ uint64_t *counters)
 {
-    MUTEX();
     SWSS_LOG_ENTER();
     VENDOR_CHECK_API_INITIALIZED();
 
@@ -429,7 +443,6 @@ sai_status_t VendorSai::clearStats(
         _In_ uint32_t number_of_counters,
         _In_ const sai_stat_id_t *counter_ids)
 {
-    MUTEX();
     SWSS_LOG_ENTER();
     VENDOR_CHECK_API_INITIALIZED();
 
@@ -449,7 +462,6 @@ sai_status_t VendorSai::bulkGetStats(
         _Inout_ sai_status_t *object_statuses,
         _Out_ uint64_t *counters)
 {
-    MUTEX();
     SWSS_LOG_ENTER();
     VENDOR_CHECK_API_INITIALIZED();
 
@@ -477,7 +489,6 @@ sai_status_t VendorSai::bulkClearStats(
         _In_ sai_stats_mode_t mode,
         _Inout_ sai_status_t *object_statuses)
 {
-    MUTEX();
     SWSS_LOG_ENTER();
     VENDOR_CHECK_API_INITIALIZED();
 
@@ -769,8 +780,16 @@ sai_status_t VendorSai::bulkGet(
             ptr = m_apis.port_api->get_ports_attribute;
             break;
 
+        case SAI_OBJECT_TYPE_QUEUE:
+            ptr = m_apis.queue_api->get_queues_attribute;
+            break;
+
         default:
-            SWSS_LOG_ERROR("not implemented %s, FIXME", sai_serialize_object_type(object_type).c_str());
+            // Same benign condition as the !ptr branch below - no bulk get exists for
+            // this object type - so it is logged at the same level. Callers all handle
+            // NOT_IMPLEMENTED explicitly and log it themselves; an ERR here is a
+            // syslog-visible error for a code path that degrades correctly.
+            SWSS_LOG_INFO("get bulk not implemented in SAI, object_type = %s", sai_serialize_object_type(object_type).c_str());
             return SAI_STATUS_NOT_IMPLEMENTED;
     }
 
@@ -2312,5 +2331,11 @@ bool VendorSai::isSwitchStatsExtSupported() const
 {
     SWSS_LOG_ENTER();
     return m_switchStatsExtSupported;
+}
+
+bool VendorSai::isIcmpEchoStatsExtSupported() const
+{
+    SWSS_LOG_ENTER();
+    return m_icmpEchoStatsExtSupported;
 }
 
