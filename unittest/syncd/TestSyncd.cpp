@@ -24,6 +24,7 @@
 #include <gmock/gmock.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <thread>
@@ -1002,13 +1003,39 @@ TEST_F(SyncdTest, FlexCounterRemoveFromAsicChannelDoesNotRequireVidToRidTranslat
                 value));
 }
 
-#ifndef MDIO_TEST_LIB_DIR
-#define MDIO_TEST_LIB_DIR "."
-#endif
-
 #ifndef MDIO_TEST_LIB_PATH
 #define MDIO_TEST_LIB_PATH "libMdioTest.so"
 #endif
+
+static std::string resolvedPath(
+        _In_ const std::string& path)
+{
+    SWSS_LOG_ENTER();
+
+    char* resolved = realpath(path.c_str(), nullptr);
+
+    std::string result = resolved ? resolved : path;
+
+    free(resolved);
+
+    return result;
+}
+
+static std::string mdioTestLibPath()
+{
+    SWSS_LOG_ENTER();
+
+    return resolvedPath(MDIO_TEST_LIB_PATH);
+}
+
+static std::string mdioTestLibDir()
+{
+    SWSS_LOG_ENTER();
+
+    auto path = mdioTestLibPath();
+
+    return path.substr(0, path.rfind('/'));
+}
 
 static std::string serializeSwitchPointer(
         _In_ sai_attr_id_t id,
@@ -1056,9 +1083,9 @@ TEST_F(SyncdTest, phySwitchCreateGetsMdioLibraryPointers)
 
     gearboxTable.set("phy:1", {
             {"hwinfo", "UNITTEST-PHY-1"},
-            {"phy_access_lib_name", MDIO_TEST_LIB_PATH}});
+            {"phy_access_lib_name", mdioTestLibPath()}});
 
-    m_syncd->m_gearboxMdioAccess = std::make_shared<GearboxMdioAccess>(MDIO_TEST_LIB_DIR);
+    m_syncd->m_gearboxMdioAccess = std::make_shared<GearboxMdioAccess>(mdioTestLibDir());
     m_syncd->m_enableSyncMode = true;
 
     void* readPtr = (void*)0x1;
@@ -1097,7 +1124,7 @@ TEST_F(SyncdTest, phySwitchCreateGetsMdioLibraryPointers)
 
     m_syncd->processEvent(consumer);
 
-    void* library = dlopen(MDIO_TEST_LIB_PATH, RTLD_NOW | RTLD_NOLOAD);
+    void* library = dlopen(mdioTestLibPath().c_str(), RTLD_NOW | RTLD_NOLOAD);
 
     ASSERT_NE(library, nullptr);
     EXPECT_EQ(readPtr, dlsym(library, "mdio_read"));

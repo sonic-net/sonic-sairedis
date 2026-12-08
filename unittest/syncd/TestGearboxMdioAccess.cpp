@@ -17,15 +17,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
 
 using namespace syncd;
-
-#ifndef MDIO_TEST_LIB_DIR
-#define MDIO_TEST_LIB_DIR "."
-#endif
 
 #ifndef MDIO_TEST_LIB_PATH
 #define MDIO_TEST_LIB_PATH "libMdioTest.so"
@@ -34,6 +31,43 @@ using namespace syncd;
 #ifndef MDIO_TEST_LIB_MISSING_SYMBOLS_PATH
 #define MDIO_TEST_LIB_MISSING_SYMBOLS_PATH "libMdioTestMissingSymbols.so"
 #endif
+
+static std::string resolvedPath(
+        _In_ const std::string& path)
+{
+    SWSS_LOG_ENTER();
+
+    char* resolved = realpath(path.c_str(), nullptr);
+
+    std::string result = resolved ? resolved : path;
+
+    free(resolved);
+
+    return result;
+}
+
+static std::string mdioTestLibPath()
+{
+    SWSS_LOG_ENTER();
+
+    return resolvedPath(MDIO_TEST_LIB_PATH);
+}
+
+static std::string mdioTestLibMissingSymbolsPath()
+{
+    SWSS_LOG_ENTER();
+
+    return resolvedPath(MDIO_TEST_LIB_MISSING_SYMBOLS_PATH);
+}
+
+static std::string mdioTestLibDir()
+{
+    SWSS_LOG_ENTER();
+
+    auto path = mdioTestLibPath();
+
+    return path.substr(0, path.rfind('/'));
+}
 
 #define GEARBOX_TABLE "_GEARBOX_TABLE"
 
@@ -184,7 +218,7 @@ TEST_F(GearboxMdioAccessTest, noMdioAttributesLeavesListAlone)
 
     attrs.addHardwareInfo("UNITTEST-PHY-0");
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     /* Early return: nothing to rewrite, must not touch the database. */
     access.updateMdioPointers(
@@ -201,7 +235,7 @@ TEST_F(GearboxMdioAccessTest, missingHardwareInfoClearsPointers)
 
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -218,7 +252,7 @@ TEST_F(GearboxMdioAccessTest, unknownHwinfoClearsPointers)
     attrs.addHardwareInfo("UNKNOWN-PHY");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -239,7 +273,7 @@ TEST_F(GearboxMdioAccessTest, nullHardwareInfoListClearsPointers)
 
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -252,15 +286,15 @@ TEST_F(GearboxMdioAccessTest, nullHardwareInfoListClearsPointers)
 TEST_F(GearboxMdioAccessTest, nonPhyEntriesAreIgnored)
 {
     /* "phy:<id>:ports:<n>" and friends must not be treated as PHY entries. */
-    publishPhy("phy:0:ports:1", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
-    publishPhy("gearbox:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
+    publishPhy("phy:0:ports:1", "UNITTEST-PHY-0", mdioTestLibPath());
+    publishPhy("gearbox:0", "UNITTEST-PHY-0", mdioTestLibPath());
 
     AttrList attrs;
 
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -280,7 +314,7 @@ TEST_F(GearboxMdioAccessTest, entryMissingFieldsIsIgnored)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -299,7 +333,7 @@ TEST_F(GearboxMdioAccessTest, libraryLoadFailureClearsPointers)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -311,14 +345,14 @@ TEST_F(GearboxMdioAccessTest, libraryLoadFailureClearsPointers)
 
 TEST_F(GearboxMdioAccessTest, libraryMissingSymbolsClearsPointers)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_MISSING_SYMBOLS_PATH);
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibMissingSymbolsPath());
 
     AttrList attrs;
 
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -330,14 +364,14 @@ TEST_F(GearboxMdioAccessTest, libraryMissingSymbolsClearsPointers)
 
 TEST_F(GearboxMdioAccessTest, resolvesSymbolsAndPointersAreCallable)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibPath());
 
     AttrList attrs;
 
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -361,10 +395,10 @@ TEST_F(GearboxMdioAccessTest, resolvesSymbolsAndPointersAreCallable)
 
 TEST_F(GearboxMdioAccessTest, symbolsAreCachedPerLibrary)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
-    publishPhy("phy:1", "UNITTEST-PHY-1", MDIO_TEST_LIB_PATH);
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibPath());
+    publishPhy("phy:1", "UNITTEST-PHY-1", mdioTestLibPath());
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     AttrList attrs0;
 
@@ -396,14 +430,14 @@ TEST_F(GearboxMdioAccessTest, symbolsAreCachedPerLibrary)
 
 TEST_F(GearboxMdioAccessTest, hwinfoWithTerminatorResolves)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibPath());
 
     AttrList attrs;
 
     attrs.addHardwareInfo("UNITTEST-PHY-0", true);
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -415,10 +449,10 @@ TEST_F(GearboxMdioAccessTest, hwinfoWithTerminatorResolves)
 
 TEST_F(GearboxMdioAccessTest, eachPhyUsesItsOwnLibrary)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_MISSING_SYMBOLS_PATH);
-    publishPhy("phy:1", "UNITTEST-PHY-1", MDIO_TEST_LIB_PATH);
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibMissingSymbolsPath());
+    publishPhy("phy:1", "UNITTEST-PHY-1", mdioTestLibPath());
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     AttrList attrs0;
 
@@ -446,7 +480,7 @@ TEST_F(GearboxMdioAccessTest, eachPhyUsesItsOwnLibrary)
 
 TEST_F(GearboxMdioAccessTest, libraryOutsideLibraryDirIsRefused)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH);
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibPath());
 
     AttrList attrs;
 
@@ -473,7 +507,7 @@ TEST_F(GearboxMdioAccessTest, relativeLibraryNameIsRefused)
     attrs.addHardwareInfo("UNITTEST-PHY-0");
     attrs.addMdioPointers();
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     access.updateMdioPointers(
             static_cast<uint32_t>(attrs.attrs.size()),
@@ -486,7 +520,7 @@ TEST_F(GearboxMdioAccessTest, relativeLibraryNameIsRefused)
 TEST_F(GearboxMdioAccessTest, dotDotEscapeFromLibraryDirIsRefused)
 {
     publishPhy("phy:0", "UNITTEST-PHY-0",
-            std::string("/usr/lib/../..") + MDIO_TEST_LIB_PATH);
+            std::string("/usr/lib/../..") + mdioTestLibPath());
 
     AttrList attrs;
 
@@ -505,10 +539,10 @@ TEST_F(GearboxMdioAccessTest, dotDotEscapeFromLibraryDirIsRefused)
 
 TEST_F(GearboxMdioAccessTest, cl22OnlySelectsClause22Symbols)
 {
-    publishPhy("phy:0", "UNITTEST-PHY-0", MDIO_TEST_LIB_PATH, "true");
-    publishPhy("phy:1", "UNITTEST-PHY-1", MDIO_TEST_LIB_PATH, "false");
+    publishPhy("phy:0", "UNITTEST-PHY-0", mdioTestLibPath(), "true");
+    publishPhy("phy:1", "UNITTEST-PHY-1", mdioTestLibPath(), "false");
 
-    GearboxMdioAccess access(MDIO_TEST_LIB_DIR);
+    GearboxMdioAccess access(mdioTestLibDir());
 
     AttrList attrs0;
 
