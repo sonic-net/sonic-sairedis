@@ -181,10 +181,11 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         vpp_ip_route_t *route, bool is_add, uint32_t *stats_index)
 {
     SWSS_LOG_ENTER();
-    char next_hop[INET6_ADDRSTRLEN] = {};
-    if (route->nexthop_cnt)
+    std::vector<std::string> next_hops;
+    for (uint32_t i = 0; i < route->nexthop_cnt; i++)
     {
-        const auto& address = route->nexthop[0].addr;
+        char next_hop[INET6_ADDRSTRLEN] = {};
+        const auto& address = route->nexthop[i].addr;
         if (address.sa_family == AF_INET)
         {
             inet_ntop(AF_INET, &address.addr.ip4.sin_addr, next_hop, sizeof(next_hop));
@@ -193,10 +194,15 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         {
             inet_ntop(AF_INET6, &address.addr.ip6.sin6_addr, next_hop, sizeof(next_hop));
         }
+        next_hops.push_back(next_hop);
     }
     auto& mock = vppMock();
+    if (mock.routeHook)
+    {
+        mock.routeHook();
+    }
     auto index = mock.routeCalls.size();
-    mock.routeCalls.push_back({is_add, route->is_multipath, route->nexthop_cnt, next_hop});
+    mock.routeCalls.push_back({is_add, route->is_multipath, route->nexthop_cnt, next_hops});
     int result = index < mock.routeResults.size() ? mock.routeResults[index] : 0;
     if (result == 0 && stats_index)
     {
@@ -250,6 +256,24 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         }
     }
     return result;
+}
+
+extern "C" int __wrap_vpp_route_stats_query(uint32_t stats_index, vpp_route_stats_t *stats)
+{
+    SWSS_LOG_ENTER();
+    auto it = vppMock().routeStats.find(stats_index);
+    *stats = it == vppMock().routeStats.end() ? vpp_route_stats_t{} : it->second;
+    return 0;
+}
+
+extern "C" int __wrap_vpp_route_stats_dump_all(vpp_route_stats_cb cb, void *data)
+{
+    SWSS_LOG_ENTER();
+    for (const auto& stats : vppMock().routeStats)
+    {
+        cb(stats.first, stats.second.packets, stats.second.bytes, data);
+    }
+    return 0;
 }
 
 int TestableSwitchVpp::exec(const std::string& command, std::string& output)
@@ -351,6 +375,35 @@ extern "C" int __wrap_vpp_sonic_ext_feature_get(const char *feature, bool *enabl
             ? vppMock().loopbackEnabled
             : vppMock().enabledFeatures.count(vppMock().queriedFeature) != 0;
     return vppMock().featureResult;
+}
+
+extern "C" int __wrap_sw_interface_feature_enable_disable(const char *name, const char *arc,
+        const char *feature, bool enable)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({std::string(arc) + "/" + feature, name, 0, 0, enable});
+    return vppMock().featureEnableResult;
+}
+
+extern "C" int __wrap_vpp_sonic_ext_copp_neighbor_miss_bind(
+        const char *policer_name,
+        bool is_bind)
+{
+    SWSS_LOG_ENTER();
+    vppMock().coppNeighborMissBindCalls.push_back({
+        policer_name ? policer_name : "", is_bind});
+    return vppMock().coppNeighborMissBindResult;
+}
+
+extern "C" int __wrap_vpp_sonic_ext_copp_dhcp_bind(
+        const char *policer_name,
+        bool is_ipv6,
+        bool is_bind)
+{
+    SWSS_LOG_ENTER();
+    vppMock().coppDhcpBindCalls.push_back({
+        policer_name ? policer_name : "", is_ipv6, is_bind});
+    return vppMock().coppDhcpBindResult;
 }
 
 /*
@@ -490,9 +543,9 @@ extern "C" int __wrap_vpp_iface_loopback_set_action(const char *name, int action
  * IP-in-IP tunnels, named for their instance as VPP names them. Like VPP, the
  * mock reuses the lowest free instance and the sw_if_index of a deleted tunnel
  * (1000 on, here). A call is recorded with the tunnel's name, its sw_if_index
- * as id and, for an add, its mode as sub_id. Deleting a tunnel resets its
- * loopback packet action, as the sonic_ext plugin does for any interface VPP
- * deletes.
+ * as id and, for an add, its mode as sub_id; the flags of a tunnel are kept by
+ * its name. Deleting a tunnel resets its loopback packet action and encap TTL,
+ * as the sonic_ext plugin does for any interface VPP deletes.
  */
 extern "C" int __wrap_vpp_ipip_tunnel_add(vpp_ipip_tunnel_t *tunnel, uint32_t *sw_if_index)
 {
@@ -504,6 +557,7 @@ extern "C" int __wrap_vpp_ipip_tunnel_add(vpp_ipip_tunnel_t *tunnel, uint32_t *s
     }
     uint32_t idx = 1000 + instance;
     vppMock().swifNames[idx] = "ipip" + std::to_string(instance);
+    vppMock().ipipFlags[vppMock().swifNames[idx]] = tunnel->flags;
     *sw_if_index = idx;
     vppMock().calls.push_back({"vpp_ipip_tunnel_add", vppMock().swifNames[idx], idx, tunnel->mode, false});
     return 0;
@@ -518,7 +572,34 @@ extern "C" int __wrap_vpp_ipip_tunnel_del(uint32_t sw_if_index)
         return vppMock().ipipDelResult;
     }
     vppMock().actions.erase(vppMock().swifNames[sw_if_index]);
+    vppMock().encapTtls.erase(vppMock().swifNames[sw_if_index]);
+    vppMock().ipipFlags.erase(vppMock().swifNames[sw_if_index]);
     vppMock().swifNames.erase(sw_if_index);
+    return 0;
+}
+
+/*
+ * Encap TTL, recorded with the interface's name, its sw_if_index as id and the
+ * TTL as sub_id. As in the sonic_ext plugin, TTL 0 removes it.
+ */
+extern "C" int __wrap_vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl)
+{
+    SWSS_LOG_ENTER();
+    auto it = vppMock().swifNames.find(sw_if_index);
+    const std::string name = it == vppMock().swifNames.end() ? "" : it->second;
+    vppMock().calls.push_back({"vpp_sonic_ext_tunnel_encap_ttl_set", name, sw_if_index, ttl, false});
+    if (vppMock().encapTtlFailures.count({name, ttl}))
+    {
+        return -1;
+    }
+    if (ttl != 0)
+    {
+        vppMock().encapTtls[name] = ttl;
+    }
+    else
+    {
+        vppMock().encapTtls.erase(name);
+    }
     return 0;
 }
 
@@ -704,19 +785,20 @@ extern "C" int __wrap_set_interface_vrf(const char *name, uint32_t subId, uint32
 {
     SWSS_LOG_ENTER();
     ++vppMock().vrfSetCalls;
-    if (vppMock().setVrfResult == 0)
+    const int result = (vppMock().setVrfFailsIpv6Only && !is_ipv6) ? 0 : vppMock().setVrfResult;
+    if (result == 0)
     {
         const auto ifname = std::string(name) + (subId ? "." + std::to_string(subId) : "");
-        vppMock().interfaceVrfs[ifname] = table;
+        (is_ipv6 ? vppMock().interfaceVrfs6 : vppMock().interfaceVrfs)[ifname] = table;
         vppMock().calls.push_back({"set_interface_vrf", name ? name : "", table, subId, is_ipv6});
     }
-    return vppMock().setVrfResult;
+    return result;
 }
 
-extern "C" int __wrap_get_interface_vrf(const char *name, bool, uint32_t *table)
+extern "C" int __wrap_get_interface_vrf(const char *name, bool is_ipv6, uint32_t *table)
 {
     SWSS_LOG_ENTER();
-    *table = vppMock().interfaceVrfs[name];
+    *table = (is_ipv6 ? vppMock().interfaceVrfs6 : vppMock().interfaceVrfs)[name];
     return vppMock().getVrfResult;
 }
 
@@ -731,8 +813,12 @@ extern "C" int __wrap_ip_vrf_add(uint32_t table, const char *vrf_name, bool is_i
 extern "C" int __wrap_ip_vrf_del(uint32_t table, const char *vrf_name, bool is_ipv6)
 {
     SWSS_LOG_ENTER();
-    vppMock().vrfTables.erase(table);
     vppMock().calls.push_back({"ip_vrf_del", vrf_name ? vrf_name : "", table, 0, is_ipv6});
+    if (vppMock().vrfDelResult != 0 && is_ipv6 == vppMock().vrfDelFailsIpv6)
+    {
+        return vppMock().vrfDelResult;
+    }
+    vppMock().vrfTables.erase(table);
     return 0;
 }
 
@@ -944,11 +1030,47 @@ uint32_t __wrap_vpp_get_swif_idx_by_name(const char *hwif_name)
     SWSS_LOG_ENTER();
 
     ++vppMock().interfaceLookups;
+
     if (vppMock().missingInterfaces.count(hwif_name))
     {
         return static_cast<uint32_t>(-1);
     }
+
+    auto it = vppMock().swIfIndexByName.find(hwif_name);
+
+    if (it != vppMock().swIfIndexByName.end())
+    {
+        return it->second;
+    }
+
     return vppMock().nextSwIfIndex++;
+}
+
+// Replays vppMock().dropReasonStats the way vpp_stats_dump() walks a simple
+// counter vector: one callback per thread and index.
+int __wrap_vpp_drop_reason_stats_dump(vpp_drop_reason_stats_cb cb, void *data)
+{
+    SWSS_LOG_ENTER();
+
+    ++vppMock().dropReasonDumpCalls;
+
+    if (vppMock().dropReasonDumpResult != 0)
+    {
+        return vppMock().dropReasonDumpResult;
+    }
+
+    for (const auto& reason: vppMock().dropReasonStats)
+    {
+        for (const auto& port: reason.second)
+        {
+            for (auto value: port.second)
+            {
+                cb(reason.first.c_str(), port.first, value, data);
+            }
+        }
+    }
+
+    return 0;
 }
 
 // Adds only the nodes in vppMock().nodeNexts
