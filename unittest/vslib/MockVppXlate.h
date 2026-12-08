@@ -97,6 +97,60 @@ struct VppAclListResult
     bool commitOnError;
 };
 
+struct VppMacsecPortCall
+{
+    uint32_t sw_if_index;
+    uint8_t direction;
+    uint8_t encrypt;
+    uint8_t send_sci;
+    uint8_t replay_protect;
+    uint32_t replay_window;
+    bool is_add;
+};
+
+struct VppMacsecScCall
+{
+    uint32_t sw_if_index;
+    uint8_t direction;
+    uint64_t sci;
+    uint8_t cipher_suite;
+    uint8_t explicit_sci;
+    uint8_t conf_offset;
+    bool is_add;
+};
+
+struct VppMacsecSaCall
+{
+    uint32_t sw_if_index;
+    uint8_t direction;
+    uint64_t sci;
+    uint8_t an;
+    uint8_t sak[32];
+    uint8_t sak_len;
+    uint8_t salt[12];
+    uint32_t ssci;
+    uint8_t xpn_en;
+    uint64_t init_xpn;
+    bool is_add;
+    uint32_t sa_index;
+};
+
+struct VppMacsecEncodingAnCall
+{
+    uint32_t sw_if_index;
+    uint64_t sci;
+    uint8_t an;
+};
+
+struct VppMacsecXpnCall
+{
+    uint32_t sw_if_index;
+    uint8_t direction;
+    uint64_t sci;
+    uint8_t an;
+    uint64_t xpn;
+};
+
 struct VppMock
 {
     bool loopbackEnabled = false;
@@ -221,6 +275,21 @@ struct VppMock
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+
+    // get_sw_if_idx(): stable sw_if_index per hwif name
+    std::map<std::string, uint32_t> swIfIndexByName;
+
+    int macsecPortResult = 0;
+    int macsecScResult = 0;
+    int macsecSaResult = 0;
+    int macsecXpnResult = 0;
+    uint32_t nextMacsecSaIndex = 1;
+    std::vector<VppMacsecPortCall> macsecPortCalls;
+    std::vector<VppMacsecScCall> macsecScCalls;
+    std::vector<VppMacsecSaCall> macsecSaCalls;
+    std::vector<VppMacsecEncodingAnCall> macsecEncodingAnCalls;
+    std::vector<VppMacsecXpnCall> macsecXpnCalls;
+    std::map<uint32_t, vpp_macsec_sa_stats_t> macsecSaStats;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
