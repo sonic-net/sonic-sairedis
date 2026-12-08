@@ -2337,8 +2337,8 @@ sai_status_t RedisRemoteSaiInterface::bulkCreateRouteEntries(
     std::string msg;
     std::vector<swss::FieldValueTuple> recorded;
 
-    // Route keys are unique, so each one is written into the ZMQ message from the route formatter's stack
-    // buffer. Attributes are reused only when this route's
+    // Route keys are unique, so each one is written into the ZMQ message
+    // from the stack buffer. Attributes are reused only when this route's
     // list compares equal to the previous route. A different next hop, a
     // different attribute, or a type this compare does not cover is serialized again
     // for that route and replaces the one cached string. RedisChannel keeps the
