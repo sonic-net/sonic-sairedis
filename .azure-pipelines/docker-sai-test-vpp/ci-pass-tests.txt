@@ -1,5 +1,6 @@
 # Stable SAIVPP PR baseline. Keep selectors fully qualified as module.Class.
 sai_ecmp_test.EcmpHashFieldSportTestV4
+sai_ecmp_test.EcmpIngressDisableTestV4
 sai_ecmp_test.EcmpIngressDisableTestV6
 sai_ecmp_test.EcmpLagDisableTestV4
 sai_ecmp_test.EcmpLagDisableTestV6
@@ -37,3 +38,8 @@ sai_route_test.RouteUpdateTest
 sai_route_test.RouteUpdatev6Test
 sai_route_test.StaicSviMacFloodingTest
 sai_route_test.StaicSviMacFloodingV6Test
+sai_route_test.SviDirectBroadcastTest
+sai_route_test.SviMacLearningTest
+sai_route_test.SviMacLearningV6Test
+sai_route_test.SviMacMoveV4Test
+sai_route_test.SviMacMoveV6Test

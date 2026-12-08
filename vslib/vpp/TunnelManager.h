@@ -192,21 +192,12 @@ namespace saivs
          * shapes remain stored in SAI but are not programmed by this path.
          * Existing ENCAP_DST_IP/EVPN tunnels remain object-owned.
          * Reads the pending term from the request, before SAI publication.
-         * Failure rolls back only tunnels created by this attempt. On success,
-         * created_tunnels records those tunnels for rollback if publication
-         * fails.
+         * The tunnels it creates are undone if the request fails.
          */
         sai_status_t create_l2_vxlan_tunnel_term(
             _In_ const std::string& serializedObjectId,
             _In_ uint32_t attr_count,
-            _In_ const sai_attribute_t *attr_list,
-            _Out_ std::vector<L2TunnelKey>& created_tunnels);
-
-        /**
-         * @brief Roll back only the tunnels created by one programming attempt.
-         */
-        sai_status_t rollback_l2_vxlan_tunnels(
-            _In_ const std::vector<L2TunnelKey>& created_tunnels);
+            _In_ const sai_attribute_t *attr_list);
 
         /**
          * @brief Remove L2 VXLAN decap objects owned by a termination entry.
@@ -362,6 +353,11 @@ namespace saivs
         sai_status_t recreate_vpp_vxlan_encap_with_decap_any(
             _Inout_ VxlanEncapEntry& entry,
             _In_ bool decap_any);
+        // Moves every next hop entry on one VXLAN tunnel to another
+        void repoint_vxlan_encap_entries(
+            _In_ uint32_t from_sw_if_index,
+            _In_ uint32_t to_sw_if_index,
+            _In_ bool decap_any);
         // One next hop can select a different mapped VNI for each route VRF.
         std::unordered_map<sai_object_id_t, std::vector<VxlanEncapEntry>> m_tunnel_encap_nexthop_map;
         /*
@@ -501,8 +497,7 @@ namespace saivs
             _In_ sai_ip_address_t local_ip,
             _In_ sai_ip_address_t remote_ip,
             _In_ sai_object_id_t tunnel_term_oid,
-            _Out_ uint32_t& sw_if_index,
-            _Out_ std::vector<L2TunnelKey>* new_tunnels = nullptr);
+            _Out_ uint32_t& sw_if_index);
 
          /**
          * @brief Create a single VPP VXLAN tunnel for one VNI.
@@ -514,6 +509,9 @@ namespace saivs
          * term-owned one only when term and map entry are the same. Once an
          * EVPN tunnel is created, the FDB entries already waiting for it are
          * programmed on it.
+         *
+         * Records its undo in the current transaction and leaves a failed
+         * attempt to it, so every caller must fail its request on failure.
          *
          * @param tunnel_oid The SAI P2P tunnel the VPP tunnel is created for.
          * @param src_ip Source VTEP IP.
@@ -746,11 +744,89 @@ namespace saivs
          */
         sai_status_t update_tunnel_loopback_action(_In_ sai_object_id_t tunnel_oid);
 
+        /**
+         * @brief Apply the encap TTL of a tunnel, just set, to the VPP IPIP
+         * tunnels its encap nexthops use.
+         *
+         * @param tunnel_oid The SAI tunnel object ID.
+         * @return SAI_STATUS_SUCCESS, or the status of the first VPP tunnel the
+         *         TTL could not be applied to.
+         */
+        sai_status_t update_tunnel_encap_ttl(_In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Check that the encap nexthops of a tunnel can take a new
+         * SAI_TUNNEL_ATTR_ENCAP_TTL_VAL: not if a VPP IPIP tunnel they use
+         * carries an encap nexthop of another tunnel, with another encap TTL
+         * (see has_other_encap_ttl()).
+         *
+         * @param tunnel_oid The SAI tunnel object ID.
+         * @param ttl_val The new SAI_TUNNEL_ATTR_ENCAP_TTL_VAL.
+         * @return SAI_STATUS_SUCCESS, or SAI_STATUS_NOT_SUPPORTED.
+         */
+        sai_status_t validate_encap_ttl_val(
+            _In_ sai_object_id_t tunnel_oid,
+            _In_ uint8_t ttl_val);
+
     private:
         /**
          * @brief Map SAI tunnel TTL/DSCP/ECN modes to VPP tunnel_encap_decap_flags.
          */
         uint8_t map_sai_to_vpp_flags(const SaiObject *tunnel_obj);
+
+        /**
+         * @brief The VPP IPIP tunnels the encap nexthops of a tunnel use.
+         */
+        std::set<uint32_t> get_encap_vpp_tunnels(_In_ sai_object_id_t tunnel_oid) const;
+
+        /**
+         * @brief The fixed outer TTL of a tunnel's encap: SAI_TUNNEL_ATTR_ENCAP_TTL_VAL,
+         * 255 by default, in the pipe model; 0, none, in the uniform model, the
+         * SAI default, which the VPP tunnel flags give.
+         */
+        uint8_t get_encap_ttl(_In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Whether a VPP IPIP tunnel carries an encap nexthop of a tunnel
+         * other than tunnel_oid, with an encap TTL other than ttl.
+         *
+         * The encap nexthops with the same endpoints share a VPP tunnel, and
+         * the sonic_ext plugin gives the whole VPP tunnel the encap TTL, so
+         * they must agree on it: a nexthop or a SET of
+         * SAI_TUNNEL_ATTR_ENCAP_TTL_VAL that would make them differ, as a pipe
+         * nexthop with a uniform one, is not supported. A uniform nexthop also
+         * needs the VPP tunnel to copy the inner TTL (get_vpp_tunnel_flags()).
+         */
+        bool has_other_encap_ttl(
+            _In_ uint32_t sw_if_index,
+            _In_ sai_object_id_t tunnel_oid,
+            _In_ uint8_t ttl);
+
+        /**
+         * @brief The tunnel_encap_decap_flags a VPP IPIP tunnel was created
+         * with, 0 for a tunnel this does not track. They come from the SAI
+         * object that created it, a decap term or an encap nexthop, as VPP
+         * takes them only then: the uniform TTL model's copy of the inner TTL
+         * (TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_HOP_LIMIT) among them.
+         */
+        uint8_t get_vpp_tunnel_flags(_In_ uint32_t sw_if_index) const;
+
+        /**
+         * @brief Apply the encap TTL to a VPP IPIP tunnel.
+         *
+         * VPP builds the outer header of an IPIP tunnel with TTL 64, and the
+         * underlay decrements an IPv4 one, so without the copy flag of the
+         * uniform model the outer TTL is 63: the pipe model needs the
+         * sonic_ext plugin, which sets the TTL on the tunnel's output arcs and
+         * keeps the underlay from decrementing it. The TTL is the one the
+         * tunnels of the encap nexthops on the VPP tunnel agree on (see
+         * has_other_encap_ttl()): none in the uniform model, or with no encap
+         * nexthop.
+         *
+         * @param sw_if_index VPP sw_if_index of the tunnel.
+         * @return SAI_STATUS_SUCCESS if the TTL is in place.
+         */
+        sai_status_t sync_encap_ttl(_In_ uint32_t sw_if_index);
 
         /**
          * @brief SAI_TUNNEL_ATTR_LOOPBACK_PACKET_ACTION of a tunnel: FORWARD, the
@@ -853,6 +929,9 @@ namespace saivs
         struct IpIpTunnelRef {
             uint32_t sw_if_index;
             uint32_t refcount;
+            // tunnel_encap_decap_flags VPP created the tunnel with, which it
+            // keeps for the tunnel's lifetime, whoever uses it
+            uint8_t flags;
         };
 
 
@@ -872,5 +951,9 @@ namespace saivs
         // VPP IPIP tunnels with loopback packet action DROP. VPP resets the
         // action of a tunnel it deletes.
         std::set<uint32_t> m_ipip_loopback_drop;
+
+        // Encap TTL of the VPP IPIP tunnels that have one. VPP resets the TTL
+        // of a tunnel it deletes.
+        std::map<uint32_t, uint8_t> m_ipip_encap_ttl;
     };
 }

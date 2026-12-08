@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <algorithm>
 #include <unordered_map>
 #include <map>
 #include <vector>
@@ -8,6 +9,7 @@
 #include "FlexCounter.h"
 #include "VendorSaiOptions.h"
 #include "VidManager.h"
+#include "VirtualOidTranslator.h"
 
 #include <chrono>
 #include <nlohmann/json.hpp>
@@ -57,6 +59,7 @@ static const std::string ATTR_TYPE_MACSEC_SA = "MACSEC SA Attribute";
 static const std::string ATTR_TYPE_ACL_COUNTER = "ACL Counter Attribute";
 static const std::string COUNTER_TYPE_WRED_ECN_QUEUE = "WRED Queue Counter";
 static const std::string COUNTER_TYPE_WRED_ECN_PORT = "WRED Port Counter";
+static const std::string COUNTER_TYPE_ICMP_ECHO_SESSION = "ICMP Echo Session Counter";
 static const std::string ATTR_TYPE_OTN_ATTENUATOR_ATTR = "OTN Attenuator Attributes";
 static const std::string ATTR_TYPE_OTN_OA_ATTR = "OTN OA Attributes";
 
@@ -109,6 +112,7 @@ const std::map<std::tuple<sai_object_type_t, std::string>, std::string> FlexCoun
     {{(sai_object_type_t)SAI_OBJECT_TYPE_ENI, DASH_METER_COUNTER_ID_LIST}, COUNTER_TYPE_METER_BUCKET},
     {{SAI_OBJECT_TYPE_COUNTER, SRV6_COUNTER_ID_LIST}, COUNTER_TYPE_SRV6},
     {{SAI_OBJECT_TYPE_SWITCH, SWITCH_COUNTER_ID_LIST}, COUNTER_TYPE_SWITCH},
+    {{SAI_OBJECT_TYPE_ICMP_ECHO_SESSION, ICMP_ECHO_SESSION_COUNTER_ID_LIST}, COUNTER_TYPE_ICMP_ECHO_SESSION},
     {{(sai_object_type_t)SAI_OBJECT_TYPE_OTN_ATTENUATOR, OTN_ATTENUATOR_ATTR_ID_LIST}, ATTR_TYPE_OTN_ATTENUATOR_ATTR},
     {{(sai_object_type_t)SAI_OBJECT_TYPE_OTN_OA, OTN_OA_ATTR_ID_LIST}, ATTR_TYPE_OTN_OA_ATTR},
 };
@@ -358,6 +362,37 @@ std::string serializeStat(
     return sai_serialize_ha_set_stat(stat);
 }
 
+template <>
+std::string serializeStat(
+        _In_ const sai_icmp_echo_session_stat_t stat)
+{
+    SWSS_LOG_ENTER();
+    return sai_serialize_icmp_echo_session_stat(stat);
+}
+
+/*
+ * Counter name as written to COUNTERS_DB, serialized once per thread, since
+ * each poll writes the names of all counters of all objects, and serializing
+ * an enum value searches all values of the enum.
+ */
+template <typename StatType>
+const std::string& serializeStatCached(
+        _In_ const StatType stat)
+{
+    // SWSS_LOG_ENTER(); // disabled for performance reasons, called per counter
+
+    static thread_local std::unordered_map<int32_t, std::string> names;
+
+    auto it = names.find(static_cast<int32_t>(stat));
+
+    if (it == names.end())
+    {
+        it = names.emplace(static_cast<int32_t>(stat), serializeStat(stat)).first;
+    }
+
+    return it->second;
+}
+
 template <typename StatType>
 void deserializeStat(
         _In_ const char* name,
@@ -491,6 +526,15 @@ void deserializeStat(
 {
     SWSS_LOG_ENTER();
     sai_deserialize_ha_set_stat(name, stat);
+}
+
+template <>
+void deserializeStat(
+        _In_ const char* name,
+        _Out_ sai_icmp_echo_session_stat_t *stat)
+{
+    SWSS_LOG_ENTER();
+    sai_deserialize_icmp_echo_session_stat(name, stat);
 }
 template <typename AttrType>
 void deserializeAttr(
@@ -1054,7 +1098,7 @@ public:
         for (auto &it : m_bulkContexts)
         {
             auto &context = *it.second.get();
-            SWSS_LOG_INFO("%s %s partition %s number of OIDs %d number of counter IDs %d number of counters %d",
+            SWSS_LOG_INFO("%s %s partition %s number of OIDs %zu number of counter IDs %zu number of counters %zu",
                           m_name.c_str(),
                           m_instanceId.c_str(),
                           context.name.c_str(),
@@ -1606,7 +1650,7 @@ public:
             std::vector<swss::FieldValueTuple> values;
             for (size_t i = 0; i != statIds.size(); i++)
             {
-                values.emplace_back(serializeStat(statIds[i]), std::to_string(stats[i]));
+                values.emplace_back(serializeStatCached(statIds[i]), std::to_string(stats[i]));
             }
             countersTable.set(sai_serialize_object_id(vid), values, "");
         }
@@ -1871,7 +1915,7 @@ private:
 
             for (size_t j = 0; j < ctx.counter_ids.size(); j++)
             {
-                values.emplace_back(serializeStat(ctx.counter_ids[j]), std::to_string(ctx.counters[i * ctx.counter_ids.size() + j]));
+                values.emplace_back(serializeStatCached(ctx.counter_ids[j]), std::to_string(ctx.counters[i * ctx.counter_ids.size() + j]));
             }
 
             countersTable.set(sai_serialize_object_id(vid), values, "");
@@ -2074,8 +2118,12 @@ private:
         // Check if a matching counter group already exists
         for (size_t i = 0; i < m_counterGroupsSorted.size(); i++)
         {
-            // Try match
+            // Try match, if the counter group is not a subset of the requested counters, skip it
             const std::set<StatType>& counterSet = m_supportedCounterGroups[m_counterGroupsSorted[i].idx];
+            if (!std::includes(counter_ids.begin(), counter_ids.end(), counterSet.begin(), counterSet.end()))
+            {
+                continue;
+            }
             std::vector<uint64_t> values(counterSet.size(), 0);
             std::vector<StatType> countersToPoll(counterSet.begin(), counterSet.end());
             if (collectData(rid, countersToPoll, stats_mode, false, values))
@@ -2619,7 +2667,7 @@ public:
 
         for (size_t i = 0; i < counter_ids.size(); i++)
         {
-            sai_attribute_t attr;
+            sai_attribute_t attr = {};
             attr.id = static_cast<sai_port_attr_t>(counter_ids[i]);
 
             if (!initAttrForLaneCountQuery(attr))
@@ -3060,30 +3108,55 @@ public:
             _In_ sairedis::SaiInterface *vendor_sai,
             _In_ sai_stats_mode_t &stats_mode,
             _In_ const std::string &dbCounters,
-            _In_ bool isTcpConn):
+            _In_ bool isTcpConn,
+            _In_ const std::shared_ptr<VirtualOidTranslator> &translator):
         Base(name, instance, object_type, vendor_sai, stats_mode),
         m_dbCounters(dbCounters),
+        m_translator(translator),
         m_isTcpConn(isTcpConn)
     {
         SWSS_LOG_ENTER();
     }
 
-    bool getPortRidFromPortSerdesRid(sai_object_id_t port_serdes_rid, sai_object_id_t &port_rid)
+    /*
+     * Resolve port_vid -> port_rid by using syncd's translator
+     *
+     * This mapping is maintained by syncd itself at object create time
+     * and is authoritative for any port whose VID we already know.
+     *
+     * Use syncd's translator so it can handle both Redis mapping or cached
+     * mappings when ASIC Redis persistence is disabled.
+     */
+    bool getPortRidFromPortVid(sai_object_id_t port_vid, sai_object_id_t &port_rid)
     {
         SWSS_LOG_ENTER();
 
-        sai_attribute_t attr;
-        attr.id = SAI_PORT_SERDES_ATTR_PORT_ID;
-        sai_status_t status = Base::m_vendorSai->get(Base::m_objectType, port_serdes_rid, 1, &attr);
-
-        if (status == SAI_STATUS_SUCCESS)
+        try
         {
-            port_rid = attr.value.oid;
-            return true;
+            if (!m_translator)
+            {
+                SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: syncd translator is not set for PortPhySerdesAttrContext");
+                return false;
+            }
+            if (port_vid == SAI_NULL_OBJECT_ID)
+            {
+                SWSS_LOG_WARN("PORT_PHY_SERDES_ATTR: NULL VID mapping read attempted");
+                return false;
+            }
+            if (m_translator->tryTranslateVidToRid(port_vid, port_rid))
+            {
+                return true;
+            }
+
+            SWSS_LOG_WARN("PORT_PHY_SERDES_ATTR: Cannot translate port_vid:0x%" PRIx64
+                          " to RID", port_vid);
+        }
+        catch (const std::exception &e)
+        {
+            SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: Exception while translating "
+                          "port VID to RID: %s", e.what());
         }
 
-        SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: Failed to get port RID for port serdes RID:0x%" PRIx64 ", status:%d",
-                      port_serdes_rid, status);
         return false;
     }
 
@@ -3116,25 +3189,36 @@ public:
         return false;
     }
 
-    void updatePortSerdesIdToPortIdMap(sai_object_id_t port_serdes_rid, sai_object_id_t port_serdes_vid)
+    /*
+     * Populate m_portSerdesIdToPortIdMap for a newly created/registered port_serdes.
+     *
+     * The lookup goes:
+     *   port_serdes_vid --(COUNTERS_DB COUNTERS_PORT_SERDES_ID_TO_PORT_ID_MAP,
+     *                      written by orchagent as part of the same enrollment)--> port_vid
+     *   port_vid        --(syncd's VID/RID translator)--> port_rid
+     *
+     */
+    void updatePortSerdesIdToPortIdMap(sai_object_id_t port_serdes_rid,
+                                       sai_object_id_t port_serdes_vid)
     {
         SWSS_LOG_ENTER();
 
         sai_object_id_t port_rid = SAI_NULL_OBJECT_ID;
         sai_object_id_t port_vid = SAI_NULL_OBJECT_ID;
 
-        if (getPortRidFromPortSerdesRid(port_serdes_rid, port_rid) &&
-            getPortVidFromPortSerdesVid(port_serdes_vid, port_vid))
+        if (!getPortVidFromPortSerdesVid(port_serdes_vid, port_vid) ||
+            !getPortRidFromPortVid(port_vid, port_rid))
         {
-            m_portSerdesIdToPortIdMap[port_serdes_rid] = PortIdInfo(port_rid, port_vid);
-            SWSS_LOG_DEBUG("PORT_PHY_SERDES_ATTR: Mapped port_serdes_rid:0x%" PRIx64 " -> port_rid:0x%" PRIx64 ", port_vid:0x%" PRIx64,
-                          port_serdes_rid, port_rid, port_vid);
+            SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: Failed to resolve port for "
+                           "port_serdes_vid:0x%" PRIx64, port_serdes_vid);
+            return;
         }
-        else
-        {
-            SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: Failed to map port_serdes_rid:0x%" PRIx64 " - could not retrieve port RID or VID", port_serdes_rid);
-            m_portSerdesIdToPortIdMap.erase(port_serdes_rid);
-        }
+
+        SWSS_LOG_DEBUG("PORT_PHY_SERDES_ATTR: Mapped port_serdes_rid:0x%" PRIx64
+                       " -> port_rid:0x%" PRIx64 ", port_vid:0x%" PRIx64,
+                       port_serdes_rid, port_rid, port_vid);
+
+        m_portSerdesIdToPortIdMap[port_serdes_rid] = PortIdInfo(port_rid, port_vid);
     }
 
     void updatePortSerdesIdToLaneCountMap(sai_object_id_t port_serdes_rid)
@@ -3143,7 +3227,7 @@ public:
 
         sai_object_id_t port_rid;
         uint32_t laneCount;
-        sai_attribute_t attr;
+        sai_attribute_t attr = {};
 
         auto it = m_portSerdesIdToPortIdMap.find(port_serdes_rid);
         if (it == m_portSerdesIdToPortIdMap.end())
@@ -3167,10 +3251,22 @@ public:
 
         laneCount = attr.value.u32list.count;
 
-        // Store the lane count in the map
-        m_portSerdesIdToLaneCountMap[port_serdes_rid] = laneCount;
+        if (laneCount > kMaxSaneLaneCount)
+        {
+            SWSS_LOG_ERROR(
+                "PORT_PHY_SERDES_ATTR: HW_LANE_LIST count %u for "
+                "RID:0x%" PRIx64 " exceeds sanity limit %u; ignoring",
+                laneCount, port_serdes_rid, kMaxSaneLaneCount);
+            return;
+        }
+
+        // Defensive high-water mark; the lane count is CREATE_ONLY and
+        // should not change, but retain the largest value observed in
+        // case of an unexpected query result.
+        auto &cachedLaneCount = m_portSerdesIdToLaneCountMap[port_serdes_rid];
+        cachedLaneCount = std::max(cachedLaneCount, laneCount);
         SWSS_LOG_DEBUG("PORT_PHY_SERDES_ATTR: Stored lane count for port_serdes_rid:0x%" PRIx64 " = %u lanes",
-                      port_serdes_rid, laneCount);
+                      port_serdes_rid, cachedLaneCount);
     }
 
     void updatePortSerdesTapsCountMap(sai_object_id_t port_serdes_rid)
@@ -3187,7 +3283,7 @@ public:
         for (const auto& attrId : countAttrs)
         {
             uint32_t count;
-            sai_attribute_t attr;
+            sai_attribute_t attr = {};
             attr.id = attrId;
 
             sai_status_t status = Base::m_vendorSai->get(
@@ -3205,9 +3301,22 @@ public:
 
             count = attr.value.u32;
 
-            m_portSerdesTapsCountMap[port_serdes_rid][attrId] = count;
+            if (count > kMaxSaneTapCount)
+            {
+                SWSS_LOG_ERROR(
+                    "PORT_PHY_SERDES_ATTR: %s count %u for "
+                    "RID:0x%" PRIx64 " exceeds sanity limit %u; ignoring",
+                    sai_serialize_port_serdes_attr(attrId).c_str(),
+                    count, port_serdes_rid, kMaxSaneTapCount);
+                continue;
+            }
+
+            // A larger buffer is valid when the active tap mode later uses
+            // fewer taps, so retain the largest count observed.
+            auto &cachedCount = m_portSerdesTapsCountMap[port_serdes_rid][attrId];
+            cachedCount = std::max(cachedCount, count);
             SWSS_LOG_DEBUG("PORT_PHY_SERDES_ATTR: Stored %s for port_serdes_rid:0x%" PRIx64 " = %u",
-                          sai_serialize_port_serdes_attr(attrId).c_str(), port_serdes_rid, count);
+                          sai_serialize_port_serdes_attr(attrId).c_str(), port_serdes_rid, cachedCount);
         }
     }
 
@@ -3224,7 +3333,6 @@ public:
             return false;
         }
 
-        // Look up lane count from m_portSerdesIdToLaneCountMap
         auto it = m_portSerdesIdToLaneCountMap.find(rid);
         if (it == m_portSerdesIdToLaneCountMap.end())
         {
@@ -3244,13 +3352,13 @@ public:
 
             case SAI_PORT_SERDES_ATTR_TX_FIR_TAPS_LIST:
             {
-                // Find the TX Fir TAPS count from the map
                 auto count_it = m_portSerdesTapsCountMap.find(rid);
                 if (count_it == m_portSerdesTapsCountMap.end())
                 {
-                 SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: port_serdes_rid:0x%" PRIx64 " has no serdes count attribute information", rid);
+                 SWSS_LOG_DEBUG("PORT_PHY_SERDES_ATTR: port_serdes_rid:0x%" PRIx64 " has no serdes count attribute information", rid);
                  return false;
                 }
+
                 auto& attrCountMap = count_it->second;
                 auto tap_it = attrCountMap.find(SAI_PORT_SERDES_ATTR_TX_FIR_COUNT);
                 if (tap_it == attrCountMap.end())
@@ -3357,10 +3465,167 @@ public:
                 SWSS_LOG_DEBUG("PORT_PHY_SERDES_ATTR: Removing port_serdes RID:0x%" PRIx64 " from m_portSerdesTapsCountMap", port_serdes_rid);
                 m_portSerdesTapsCountMap.erase(count_it);
             }
+
+            m_fallbackExhausted.erase(port_serdes_rid);
         }
 
         // Call base class to remove from m_objectIdsMap
         Base::removeObject(vid);
+    }
+
+    uint32_t getCachedLaneCount(sai_object_id_t rid) const
+    {
+        SWSS_LOG_ENTER();
+
+        auto it = m_portSerdesIdToLaneCountMap.find(rid);
+        return it == m_portSerdesIdToLaneCountMap.end() ? 0 : it->second;
+    }
+
+    uint32_t getCachedTapCount(sai_object_id_t rid) const
+    {
+        SWSS_LOG_ENTER();
+
+        auto countIt = m_portSerdesTapsCountMap.find(rid);
+        if (countIt == m_portSerdesTapsCountMap.end())
+        {
+            return 0;
+        }
+
+        auto tapIt = countIt->second.find(SAI_PORT_SERDES_ATTR_TX_FIR_COUNT);
+        return tapIt == countIt->second.end() ? 0 : tapIt->second;
+    }
+
+    bool updateCachedBufferRequirementsAfterOverflow(
+            sai_object_id_t vid,
+            sai_object_id_t rid,
+            const std::vector<sai_attribute_t> &attrs,
+            const PortPhySerdesAttributeData &data)
+    {
+        SWSS_LOG_ENTER();
+
+        const uint32_t oldLaneCount = getCachedLaneCount(rid);
+        const uint32_t oldTapCount = getCachedTapCount(rid);
+        uint32_t requiredLaneCount = oldLaneCount;
+        uint32_t requiredTapCount = oldTapCount;
+
+        bool hasLaneAttr = false;
+        bool hasTapAttr = false;
+
+        for (const auto &attr : attrs)
+        {
+            switch (attr.id)
+            {
+                case SAI_PORT_SERDES_ATTR_RX_VGA:
+                    hasLaneAttr = true;
+                    // SAI returns the required size when the list is too small.
+                    requiredLaneCount = std::max(requiredLaneCount, attr.value.u32list.count);
+                    break;
+
+                case SAI_PORT_SERDES_ATTR_TX_FIR_TAPS_LIST:
+                    hasLaneAttr = true;
+                    hasTapAttr = true;
+                    // The outer count is the required number of taps.
+                    requiredTapCount = std::max(requiredTapCount, attr.value.portserdestaps.count);
+
+                    // An inner lane list can overflow independently. Inspect
+                    // only allocated entries since the returned outer count
+                    // can be greater than txFirTapsList.size().
+                    for (const auto &tapList : data.txFirTapsList)
+                    {
+                        requiredLaneCount = std::max(requiredLaneCount, tapList.count);
+                    }
+                    break;
+
+                default:
+                    break;
+            }
+        }
+
+        // Check each dimension independently so a bad count in one
+        // does not block a valid resize in the other.
+        if (requiredLaneCount > kMaxSaneLaneCount)
+        {
+            SWSS_LOG_ERROR(
+                "PORT_PHY_SERDES_ATTR: BUFFER_OVERFLOW lane count %u for "
+                "VID 0x%" PRIx64 ", RID:0x%" PRIx64
+                " exceeds sanity limit %u; ignoring lane resize",
+                requiredLaneCount, vid, rid, kMaxSaneLaneCount);
+            requiredLaneCount = oldLaneCount;
+        }
+
+        if (requiredTapCount > kMaxSaneTapCount)
+        {
+            SWSS_LOG_ERROR(
+                "PORT_PHY_SERDES_ATTR: BUFFER_OVERFLOW tap count %u for "
+                "VID 0x%" PRIx64 ", RID:0x%" PRIx64
+                " exceeds sanity limit %u; ignoring tap resize",
+                requiredTapCount, vid, rid, kMaxSaneTapCount);
+            requiredTapCount = oldTapCount;
+        }
+
+        if (requiredLaneCount > oldLaneCount)
+        {
+            m_portSerdesIdToLaneCountMap[rid] = requiredLaneCount;
+        }
+
+        if (requiredTapCount > oldTapCount)
+        {
+            m_portSerdesTapsCountMap[rid][SAI_PORT_SERDES_ATTR_TX_FIR_COUNT] = requiredTapCount;
+        }
+
+        bool requirementsUpdated =
+                (hasLaneAttr && requiredLaneCount > oldLaneCount) ||
+                (hasTapAttr && requiredTapCount > oldTapCount);
+        const char *sizeSource = "BUFFER_OVERFLOW list counts";
+
+        if (!requirementsUpdated && hasTapAttr)
+        {
+            if (m_fallbackExhausted.count(rid) == 0)
+            {
+                SWSS_LOG_NOTICE(
+                    "PORT_PHY_SERDES_ATTR: BUFFER_OVERFLOW did not report larger "
+                    "list counts for VID 0x%" PRIx64 ", RID:0x%" PRIx64
+                    "; querying current tap count",
+                    vid, rid);
+            }
+
+            // Compatibility fallback for a vendor implementation that returns
+            // BUFFER_OVERFLOW without updating the required list counts.
+            // Always query -- the tap count may change between polls.
+            updatePortSerdesTapsCountMap(rid);
+            requiredTapCount = getCachedTapCount(rid);
+
+            requirementsUpdated = requiredTapCount > oldTapCount;
+            sizeSource = "explicit count queries";
+        }
+
+        if (!requirementsUpdated)
+        {
+            if (m_fallbackExhausted.insert(rid).second)
+            {
+                SWSS_LOG_ERROR(
+                    "PORT_PHY_SERDES_ATTR: SAI returned BUFFER_OVERFLOW for VID 0x%" PRIx64
+                    ", RID:0x%" PRIx64 " but neither the returned list counts nor "
+                    "explicit count queries reported larger buffer requirements; "
+                    "suppressing further logs until a poll succeeds",
+                    vid, rid);
+            }
+            return false;
+        }
+
+        m_fallbackExhausted.erase(rid);
+
+        SWSS_LOG_NOTICE(
+            "PORT_PHY_SERDES_ATTR: Updated cached buffer requirements for "
+            "VID 0x%" PRIx64 ", RID:0x%" PRIx64
+            ": lanes %u->%u, taps %u->%u using %s; buffers will be rebuilt "
+            "before the next GET",
+            vid, rid,
+            oldLaneCount, requiredLaneCount,
+            oldTapCount, requiredTapCount,
+            sizeSource);
+
+        return true;
     }
 
     void collectData(_In_ swss::Table &countersTable) override
@@ -3378,7 +3643,7 @@ public:
             const auto &rid = kv.second->rid;
             const auto &attrIds = kv.second->counter_ids;
 
-            std::vector<sai_attribute_t> attrs = {};
+            std::vector<sai_attribute_t> attrs;
             PortPhySerdesAttributeData attrData;
 
             SWSS_LOG_DEBUG(
@@ -3386,53 +3651,129 @@ public:
                 "with VID 0x%" PRIx64 ", RID:0x%" PRIx64,
                 attrIds.size(), vid, rid);
 
-            // Initialize attributes - only collect successfully initialized ones
-            for (size_t i = 0; i < attrIds.size(); i++)
-            {
-                sai_attribute_t attr = {};
-                attr.id = attrIds[i];
-                if (!initAttrData(rid, &attr, &attrData))
-                {
-                    SWSS_LOG_WARN(
-                        "PORT_PHY_SERDES_ATTR: Failed to initialize "
-                        "attribute %s for RID:0x%" PRIx64 ", "
-                        "skipping this attribute only",
-                        sai_serialize_port_serdes_attr(attrIds[i]).c_str(),
-                        rid);
-                    continue;
-                }
-                attrs.push_back(attr);
-            }
-
-            if (attrs.empty())
-            {
-                SWSS_LOG_WARN(
-                    "PORT_PHY_SERDES_ATTR: No attributes could be "
-                    "initialized for RID:0x%" PRIx64 ", "
-                    "skipping object", rid);
-                continue;
-            }
-
-            sai_status_t status = Base::m_vendorSai->get(
-                    Base::m_objectType,
-                    rid,
-                    static_cast<uint32_t>(attrs.size()),
-                    attrs.data());
-
-            if (status != SAI_STATUS_SUCCESS)
-            {
-                SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: Failed to get port serdes attr for VID 0x%" PRIx64 ", status: %d",
-                        vid, status);
-                continue;
-            }
-
-            // Get port_vid from the map using port_serdes_rid
             auto port_it = m_portSerdesIdToPortIdMap.find(rid);
             if (port_it == m_portSerdesIdToPortIdMap.end())
             {
-                SWSS_LOG_WARN("PORT_PHY_SERDES_ATTR: Port serdes VID 0x%" PRIx64 " has no associated port mapping", vid);
+                // addObject() logged the failure, and the port mapping is not retried
                 continue;
             }
+
+            // Refresh lane count or tap count once per object if it is missing
+            // SAI may still be busy when the SerDes object is registered, causing a missing mapping
+            // See: https://github.com/sonic-net/sonic-sairedis/issues/1946
+            // All supported attributes need a lane count. A missing tap count
+            // must only prevent TX FIR taps collection, allowing RX VGA to proceed
+            auto lane_it = m_portSerdesIdToLaneCountMap.find(rid);
+            if (lane_it == m_portSerdesIdToLaneCountMap.end())
+            {
+                updatePortSerdesIdToLaneCountMap(rid);
+                lane_it = m_portSerdesIdToLaneCountMap.find(rid);
+                if (lane_it == m_portSerdesIdToLaneCountMap.end())
+                {
+                    SWSS_LOG_WARN("PORT_PHY_SERDES_ATTR: port_serdes_rid:0x%" PRIx64 " has no lane count information, retry on next poll", rid);
+                    continue;
+                }
+            }
+            const bool needsTapCount = std::find(
+                    attrIds.begin(), attrIds.end(),
+                    SAI_PORT_SERDES_ATTR_TX_FIR_TAPS_LIST) != attrIds.end();
+            if (needsTapCount &&
+                m_portSerdesTapsCountMap.find(rid) == m_portSerdesTapsCountMap.end())
+            {
+                // If unavailable even after update, initAttrData() skips TX FIR taps only
+                updatePortSerdesTapsCountMap(rid);
+            }
+
+            // sai_taps_list_t has two independently sized levels: the outer
+            // tap list and each inner lane list. A vendor may report them in
+            // separate BUFFER_OVERFLOW responses, so allow one retry for each
+            // level in addition to the initial GET.
+            constexpr uint32_t maxBufferResizeRetries = 2;
+            constexpr uint32_t maxGetAttempts = maxBufferResizeRetries + 1;
+            bool getSucceeded = false;
+
+            for (uint32_t attempt = 1; attempt <= maxGetAttempts; ++attempt)
+            {
+                // attrs contains pointers into attrData. Release the
+                // attributes before resetting their backing storage. On a
+                // retry, initAttrData() rebuilds the buffers using the updated
+                // cached requirements.
+                attrs.clear();
+                attrData = PortPhySerdesAttributeData{};
+
+                // Initialize attributes - only collect successfully initialized ones.
+                for (const auto attrId : attrIds)
+                {
+                    sai_attribute_t attr = {};
+                    attr.id = attrId;
+                    if (!initAttrData(rid, &attr, &attrData))
+                    {
+                        SWSS_LOG_WARN(
+                            "PORT_PHY_SERDES_ATTR: Failed to initialize "
+                            "attribute %s for RID:0x%" PRIx64 ", "
+                            "skipping this attribute only",
+                            sai_serialize_port_serdes_attr(attrId).c_str(),
+                            rid);
+                        continue;
+                    }
+                    attrs.push_back(attr);
+                }
+
+                if (attrs.empty())
+                {
+                    SWSS_LOG_WARN(
+                        "PORT_PHY_SERDES_ATTR: No attributes could be "
+                        "initialized for RID:0x%" PRIx64 ", "
+                        "skipping object", rid);
+                    break;
+                }
+
+                sai_status_t status = Base::m_vendorSai->get(
+                        Base::m_objectType,
+                        rid,
+                        static_cast<uint32_t>(attrs.size()),
+                        attrs.data());
+
+                if (status == SAI_STATUS_SUCCESS)
+                {
+                    getSucceeded = true;
+                    break;
+                }
+
+                if (status != SAI_STATUS_BUFFER_OVERFLOW)
+                {
+                    SWSS_LOG_ERROR("PORT_PHY_SERDES_ATTR: Failed to get port serdes attr for VID 0x%" PRIx64 ", status: %d",
+                            vid, status);
+                    break;
+                }
+
+                if (!updateCachedBufferRequirementsAfterOverflow(
+                            vid, rid, attrs, attrData))
+                {
+                    break;
+                }
+
+                if (attempt == maxGetAttempts)
+                {
+                    SWSS_LOG_ERROR(
+                        "PORT_PHY_SERDES_ATTR: BUFFER_OVERFLOW persisted for "
+                        "VID 0x%" PRIx64 " after %u GET attempts",
+                        vid, maxGetAttempts);
+                    break;
+                }
+
+                SWSS_LOG_NOTICE(
+                    "PORT_PHY_SERDES_ATTR: Rebuilding buffers and retrying GET "
+                    "for VID 0x%" PRIx64 ", attempt %u/%u",
+                    vid, attempt + 1, maxGetAttempts);
+            }
+
+            if (!getSucceeded)
+            {
+                continue;
+            }
+
+            m_fallbackExhausted.erase(rid);
 
             std::string port_vid_str = sai_serialize_object_id(port_it->second.port_vid);
 
@@ -3483,10 +3824,14 @@ private:
     static const std::unordered_map<sai_port_serdes_attr_t, std::string> m_attrAliases;
 
     std::string m_dbCounters;
+    std::shared_ptr<VirtualOidTranslator> m_translator;
     bool m_isTcpConn;
     std::map<sai_object_id_t, PortIdInfo> m_portSerdesIdToPortIdMap;
     std::map<sai_object_id_t, uint32_t> m_portSerdesIdToLaneCountMap;
     std::map<sai_object_id_t, std::map<sai_port_serdes_attr_t, uint32_t>> m_portSerdesTapsCountMap;
+    std::set<sai_object_id_t> m_fallbackExhausted;
+    static constexpr uint32_t kMaxSaneLaneCount = 64;
+    static constexpr uint32_t kMaxSaneTapCount = 64;
 };
 
 const std::unordered_map<sai_port_serdes_attr_t, std::string> PortPhySerdesAttrContext::m_attrAliases = {
@@ -3539,7 +3884,7 @@ public:
                 // need not repeat these global checks for each object
                 return;
             }
-            sai_attribute_t attr;
+            sai_attribute_t attr = {};
             attr.id = SAI_SWITCH_ATTR_DASH_CAPS_MAX_METER_BUCKET_COUNT_PER_ENI;
             auto status = m_vendorSai->get(SAI_OBJECT_TYPE_SWITCH, m_switchId,
                                            1, &attr);
@@ -3714,7 +4059,7 @@ private:
 
         if (SAI_STATUS_SUCCESS != status)
         {
-            SWSS_LOG_WARN("Failed to get meter bulk stats for %s: ENI 0x% " PRIx64 ": %u", m_name.c_str(), ctx.eni_vid, status);
+            SWSS_LOG_WARN("Failed to get meter bulk stats for %s: ENI 0x%" PRIx64 ": %u", m_name.c_str(), ctx.eni_vid, status);
             return false;
         }
 
@@ -3743,7 +4088,7 @@ private:
             meter_class_hit = false;
             for (size_t j = 0; j < ctx.counter_ids.size(); j++)
             {
-                values.emplace_back(serializeStat(ctx.counter_ids[j]), std::to_string(ctx.counters[i * ctx.counter_ids.size() + j]));
+                values.emplace_back(serializeStatCached(ctx.counter_ids[j]), std::to_string(ctx.counters[i * ctx.counter_ids.size() + j]));
             }
             auto meter_bucket_entry =
                 meterBucketRidToVid(ctx.object_keys[i].key.meter_bucket_entry,
@@ -3917,13 +4262,15 @@ FlexCounter::FlexCounter(
         _In_ const std::string& instanceId,
         _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
         _In_ const std::string& dbCounters,
-        _In_ const bool noDoubleCheckBulkCapability):
+        _In_ const bool noDoubleCheckBulkCapability,
+        _In_ const std::shared_ptr<VirtualOidTranslator>& translator):
     m_readyToPoll(false),
     m_pollInterval(0),
     m_secondaryPollFactor(0),
     m_instanceId(instanceId),
     m_vendorSai(vendorSai),
     m_dbCounters(dbCounters),
+    m_translator(translator),
     m_noDoubleCheckBulkCapability(noDoubleCheckBulkCapability)
 {
     SWSS_LOG_ENTER();
@@ -4324,7 +4671,7 @@ std::shared_ptr<BaseCounterContext> FlexCounter::createCounterContext(
     }
     else if (context_name == ATTR_TYPE_PORT_PHY_SERDES_ATTR)
     {
-        return std::make_shared<PortPhySerdesAttrContext>(context_name, instance, SAI_OBJECT_TYPE_PORT_SERDES, m_vendorSai.get(), m_statsMode, m_dbCounters, m_isTcpConn);
+        return std::make_shared<PortPhySerdesAttrContext>(context_name, instance, SAI_OBJECT_TYPE_PORT_SERDES, m_vendorSai.get(), m_statsMode, m_dbCounters, m_isTcpConn, m_translator);
     }
     else if (context_name == ATTR_TYPE_QUEUE)
     {
@@ -4358,6 +4705,24 @@ std::shared_ptr<BaseCounterContext> FlexCounter::createCounterContext(
         // BROADCOM_LEGACY_SAI_COMPAT: sai_get_stats_ext crashes on some legacy ASICs for switch objects;
         // platform can set SAI_STATS_EXT_SWITCH_SUPPORTED=0 in sai.profile to disable.
         context->use_sai_stats_ext = m_vendorSai->isSwitchStatsExtSupported();
+        return context;
+    }
+    else if (context_name == COUNTER_TYPE_ICMP_ECHO_SESSION)
+    {
+        // Native FlexCounter polling path for ICMP echo session stats: syncd polls
+        // the SAI_OBJECT_TYPE_ICMP_ECHO_SESSION object directly via get_stats(_ext).
+        // orchagent (sonic-swss #4613) selects this path by writing
+        // ICMP_ECHO_SESSION_COUNTER_ID_LIST when the platform does not support the
+        // preferred "selective counter" model (dedicated SAI counter objects attached
+        // to the session); when it does, those counter objects are polled instead and
+        // this context is never created.
+        auto context = std::make_shared<CounterContext<sai_icmp_echo_session_stat_t>>(
+                context_name, instance, SAI_OBJECT_TYPE_ICMP_ECHO_SESSION, m_vendorSai.get(), m_statsMode);
+        context->always_check_supported_counters = true;
+        // Prefer sai_get_stats_ext, but allow platforms whose SAI does not implement it
+        // for ICMP echo sessions to fall back to sai_get_stats via sai.profile
+        // (SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0), mirroring the switch context.
+        context->use_sai_stats_ext = m_vendorSai->isIcmpEchoStatsExtSupported();
         return context;
     }
     else if (context_name == ATTR_TYPE_OTN_ATTENUATOR_ATTR)
@@ -4870,6 +5235,13 @@ void FlexCounter::removeCounter(
         if (hasCounterContext(ATTR_TYPE_PORT_PHY_SERDES_ATTR))
         {
             getCounterContext(ATTR_TYPE_PORT_PHY_SERDES_ATTR)->removeObject(vid);
+        }
+    }
+    else if (objectType == SAI_OBJECT_TYPE_ICMP_ECHO_SESSION)
+    {
+        if (hasCounterContext(COUNTER_TYPE_ICMP_ECHO_SESSION))
+        {
+            getCounterContext(COUNTER_TYPE_ICMP_ECHO_SESSION)->removeObject(vid);
         }
     }
     else if (objectType == (sai_object_type_t)SAI_OBJECT_TYPE_OTN_ATTENUATOR)

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-SOURCE = pathlib.Path(__file__).resolve().parents[1] / "syncd/scripts/syncd_init_common.sh"
+SOURCE = pathlib.Path(__file__).absolute().parents[1] / "syncd/scripts/syncd_init_common.sh"
 
 
 class SyncdInitCommonTest(unittest.TestCase):
@@ -18,6 +18,7 @@ class SyncdInitCommonTest(unittest.TestCase):
         for path in (
             "etc/sai.d", "usr/share/sonic/hwsku", "usr/share/sonic/platform",
             "usr/share/sonic/templates", "tmp", "proc", "var/run/sswsyncd",
+            "run/nv-syncd-shared",
             "usr/share/sonic/device/x86_64-broadcom_common/x86_64-broadcom_b85",
         ):
             (self.root / path).mkdir(parents=True, exist_ok=True)
@@ -28,6 +29,7 @@ class SyncdInitCommonTest(unittest.TestCase):
         self.template = self.templates / "sai_profile_dynamic.j2"
         self.template.touch()
         self.runtime = self.etc / "sai-runtime.profile"
+        self.nv_shared = self.root / "run/nv-syncd-shared"
         self.defaults = "SAI_INIT_CONFIG_FILE=config.xml\nSETTING=default\n"
         source = SOURCE.read_text()
         # Execute the real functions, redirecting their device paths into the fixture.
@@ -36,7 +38,8 @@ class SyncdInitCommonTest(unittest.TestCase):
             for name in ("apply_sai_profile_configdb", "config_syncd_bcm", "config_syncd_mlnx")
         )
         self.functions = re.sub(
-            r"/usr/share/sonic|/var/run/sswsyncd|/etc/sai.d|/etc/mlnx|/usr/bin/asic_detect|/tmp|/proc|/dev",
+            r"/usr/share/sonic|/var/run/sswsyncd|/run/nv-syncd-shared|/etc/sai.d|/etc/mlnx"
+            r"|/usr/bin/asic_detect|/tmp|/proc|/dev",
             lambda match: str(self.root) + match.group(), self.functions,
         )
 
@@ -61,6 +64,8 @@ supervisorctl() { :; }
 """
         script += self.functions + "\n" + setup + "\n" + body
         environment = dict(os.environ, RENDERED=rendered)
+        if jq := environment.get("SYNCD_TEST_JQ"):
+            environment["PATH"] = str(pathlib.Path(jq).absolute().parent) + os.pathsep + environment["PATH"]
         return subprocess.run(
             ["bash", "-c", script], env=environment, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, check=check, timeout=10,
@@ -153,7 +158,7 @@ supervisorctl() { :; }
                 )
 
     def test_one_argument_helper_preserves_nvidia_append_behavior(self):
-        base = self.root / "tmp/sai.profile"
+        base = self.nv_shared / "sai.profile"
         base.write_text(self.defaults)
         command = "apply_sai_profile_configdb " + shlex.quote(str(base))
         self.assertEqual(self.run_bash(command, "SETTING=custom").stdout, "")
@@ -203,7 +208,8 @@ supervisorctl() { :; }
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn("SHOULD_NOT_START", result.stdout)
                     self.assertEqual(self.runtime.read_text(), "UNCHANGED=yes\n")
-                    profile = self.root / "tmp/sai.profile"
+                    profile = (self.nv_shared / "sai.profile" if vendor == "mlnx"
+                               else self.root / "tmp/sai.profile")
                     self.assertNotIn("PARTIAL=bad", profile.read_text() if profile.exists() else "")
 
     def test_nvidia_dump_path_and_retention_use_final_overrides(self):
@@ -220,7 +226,7 @@ supervisorctl() { :; }
         ):
             with self.subTest(overrides=overrides):
                 self.run_bash("config_syncd_mlnx", overrides)
-                profile = self.root / "tmp/sai.profile"
+                profile = self.nv_shared / "sai.profile"
                 lines = profile.read_text().splitlines()
                 self.assertEqual(
                     [line for line in lines if line.startswith("SAI_DUMP_STORE_AMOUNT=")],
@@ -243,13 +249,13 @@ supervisorctl() { :; }
 
     def test_nvidia_extra_profile_without_final_newline_preserves_adjacent_settings(self):
         (self.hwsku / "sai.profile").write_text(self.defaults)
-        (self.root / "tmp/sai_extra.profile").write_text("EXTRA=value")
+        (self.nv_shared / "sai_extra.profile").write_text("EXTRA=value")
         for missing_template in (False, True):
             with self.subTest(missing_template=missing_template):
                 if missing_template:
                     self.template.unlink()
                 self.run_bash("config_syncd_mlnx")
-                lines = (self.root / "tmp/sai.profile").read_text().splitlines()
+                lines = (self.nv_shared / "sai.profile").read_text().splitlines()
                 self.assertIn("EXTRA=value", lines)
                 self.assertIn("SAI_WARM_BOOT_WRITE_FILE=/var/warmboot/", lines)
 
