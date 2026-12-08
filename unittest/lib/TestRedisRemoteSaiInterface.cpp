@@ -4,9 +4,20 @@
 #include "RedisChannel.h"
 #include "ZeroMQChannel.h"
 #include "sairediscommon.h"
+#include "meta/sai_serialize.h"
+#include "swss/json.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
+#include <zmq.h>
+
+#include <array>
+#include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <future>
+#include <iterator>
+#include <memory>
 
 using namespace sairedis;
 using namespace std;
@@ -516,4 +527,161 @@ TEST(RedisRemoteSaiInterface, syncModeForcedAfterRuntimePromotionToZmq)
     // ZMQ implies sync: the override fires because the resolved channel is
     // ZMQ, regardless of how it became ZMQ.
     EXPECT_TRUE(sai.m_syncMode);
+}
+
+TEST(RedisRemoteSaiInterface, bulkCreateRoutesOverZmqRecordsRequestAndStatuses)
+{
+    char path[] = "/tmp/test_rrsi_routes_XXXXXX";
+    const auto removeDirectory = [](char* directory)
+    {
+        const std::string base(directory);
+        unlink((base + "/request").c_str());
+        unlink((base + "/notification").c_str());
+        unlink((base + "/sairedis.rec").c_str());
+        rmdir(directory);
+    };
+    const std::unique_ptr<char, decltype(removeDirectory)> directory(mkdtemp(path), removeDirectory);
+    ASSERT_NE(nullptr, directory.get());
+
+    const std::string base(directory.get());
+    auto cc = makeCtx(CONTEXT_CONFIG_ZMQ_ENABLED, "bulk_routes");
+    cc->m_zmqEndpoint = "ipc://" + base + "/request";
+    cc->m_zmqNtfEndpoint = "ipc://" + base + "/notification";
+
+    const std::unique_ptr<void, decltype(&zmq_ctx_term)> context(zmq_ctx_new(), zmq_ctx_term);
+    ASSERT_NE(nullptr, context.get());
+    const std::unique_ptr<void, decltype(&zmq_close)> peer(zmq_socket(context.get(), ZMQ_REP), zmq_close);
+    ASSERT_NE(nullptr, peer.get());
+    const int timeoutMs = 5000;
+    const int lingerMs = 0;
+    ASSERT_EQ(0, zmq_setsockopt(peer.get(), ZMQ_LINGER, &lingerMs, sizeof(lingerMs)));
+    ASSERT_EQ(0, zmq_setsockopt(peer.get(), ZMQ_RCVTIMEO, &timeoutMs, sizeof(timeoutMs)));
+    ASSERT_EQ(0, zmq_setsockopt(peer.get(), ZMQ_SNDTIMEO, &timeoutMs, sizeof(timeoutMs)));
+    ASSERT_EQ(0, zmq_bind(peer.get(), cc->m_zmqEndpoint.c_str())) << zmq_strerror(zmq_errno());
+
+    constexpr uint32_t routeCount = 5;
+    const std::array<const char*, routeCount> prefixes = {{
+        "192.0.2.0/24", "2001:db8::/32", "198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48",
+    }};
+    const std::array<const char*, routeCount> expectedAttributes = {{
+        "SAI_ROUTE_ENTRY_ATTR_META_DATA=42|SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID=oid:0x3",
+        "SAI_ROUTE_ENTRY_ATTR_META_DATA=42|SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID=oid:0x3",
+        "SAI_ROUTE_ENTRY_ATTR_META_DATA=42|SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID=oid:0x4",
+        "NULL=NULL",
+        "NULL=NULL",
+    }};
+    std::array<sai_route_entry_t, routeCount> routes{};
+    std::vector<FieldValueTuple> expectedRequest = {
+        {"SAI_OBJECT_TYPE_ROUTE_ENTRY:5", REDIS_ASIC_STATE_COMMAND_BULK_CREATE},
+    };
+    std::string expectedRecord = "C|SAI_OBJECT_TYPE_ROUTE_ENTRY";
+    for (size_t i = 0; i < routes.size(); ++i)
+    {
+        routes[i].switch_id = 1;
+        routes[i].vr_id = 2;
+        sai_deserialize_ip_prefix(prefixes[i], routes[i].destination);
+
+        const std::string routeKey = std::string(R"({"dest":")") + prefixes[i] +
+                R"(","switch_id":"oid:0x1","vr":"oid:0x2"})";
+        expectedRequest.emplace_back(routeKey, expectedAttributes[i]);
+        expectedRecord += "||" + routeKey + "|" + expectedAttributes[i];
+    }
+
+    std::array<sai_attribute_t, 2> attributes{};
+    attributes[0].id = SAI_ROUTE_ENTRY_ATTR_META_DATA;
+    attributes[0].value.u32 = 42;
+    attributes[1].id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    attributes[1].value.oid = 3;
+    const auto repeatedAttributes = attributes;
+    auto changedAttributes = attributes;
+    changedAttributes[1].value.oid = 4;
+    const uint32_t attrCounts[routeCount] = {2, 2, 2, 0, 0};
+    const sai_attribute_t* attrLists[routeCount] = {
+        attributes.data(), repeatedAttributes.data(), changedAttributes.data(), nullptr, nullptr,
+    };
+
+    const std::array<sai_status_t, routeCount> expectedStatuses = {{
+        SAI_STATUS_SUCCESS, SAI_STATUS_ITEM_ALREADY_EXISTS, SAI_STATUS_SUCCESS,
+        SAI_STATUS_TABLE_FULL, SAI_STATUS_SUCCESS,
+    }};
+    std::array<sai_status_t, routeCount> statuses;
+    statuses.fill(SAI_STATUS_NOT_EXECUTED);
+    std::vector<FieldValueTuple> response = {
+        {"SAI_STATUS_FAILURE", REDIS_ASIC_STATE_COMMAND_GETRESPONSE},
+    };
+    std::string expectedResponseRecord = "E|SAI_STATUS_FAILURE|";
+    for (const auto status : expectedStatuses)
+    {
+        const auto name = sai_serialize_status(status);
+        response.emplace_back(name, "");
+        expectedResponseRecord += "|" + name;
+    }
+    const auto responseJson = swss::JSon::buildJson(response);
+
+    auto recorder = make_shared<Recorder>();
+    sai_attribute_t outputDirectory{};
+    outputDirectory.value.s8list.count = static_cast<uint32_t>(base.size());
+    outputDirectory.value.s8list.list = reinterpret_cast<int8_t*>(directory.get());
+    ASSERT_TRUE(recorder->setRecordingOutputDirectory(outputDirectory));
+    recorder->enableRecording(true);
+    auto result = std::async(std::launch::async, [&] {
+        RedisRemoteSaiInterface sai(cc, nullptr, recorder);
+        sai.m_communicationChannel->setResponseTimeout(timeoutMs);
+        return sai.bulkCreate(routeCount, routes.data(), attrCounts, attrLists,
+                SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR, statuses.data());
+    });
+
+    std::array<char, 4096> request{};
+    const int requestSize = zmq_recv(peer.get(), request.data(), request.size(), 0);
+    ASSERT_GT(requestSize, 0) << zmq_strerror(zmq_errno());
+    ASSERT_EQ(static_cast<int>(responseJson.size()),
+            zmq_send(peer.get(), responseJson.data(), responseJson.size(), 0)) << zmq_strerror(zmq_errno());
+    ASSERT_LE(static_cast<size_t>(requestSize), request.size());
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, result.get());
+    EXPECT_EQ(expectedStatuses, statuses);
+
+    std::vector<FieldValueTuple> decodedRequest;
+    swss::JSon::readJson(std::string(request.data(), static_cast<size_t>(requestSize)), decodedRequest);
+    EXPECT_EQ(expectedRequest, decodedRequest);
+
+    recorder->enableRecording(false);
+    std::ifstream recording(base + "/sairedis.rec");
+    ASSERT_TRUE(recording.is_open());
+    const std::string contents{std::istreambuf_iterator<char>(recording), std::istreambuf_iterator<char>()};
+    EXPECT_NE(std::string::npos, contents.find("|" + expectedRecord + "\n"));
+    EXPECT_NE(std::string::npos, contents.find("|" + expectedResponseRecord + "\n"));
+}
+
+TEST(RedisRemoteSaiInterface, bulkCreateRoutesOverRedisUsesLegacyRequest)
+{
+    auto cc = makeCtx(CONTEXT_CONFIG_ZMQ_DISABLED, "bulk_routes_redis");
+    auto recorder = make_shared<Recorder>();
+    RedisRemoteSaiInterface sai(cc, nullptr, recorder);
+    auto channel = make_shared<TestRedisRemoteSaiInterfaceMockChannel>(
+            cc->m_dbAsic,
+            std::bind(&RedisRemoteSaiInterface::handleNotification,
+                      &sai,
+                      placeholders::_1,
+                      placeholders::_2,
+                      placeholders::_3));
+    sai.m_communicationChannel = channel;
+
+    sai_route_entry_t route{};
+    route.switch_id = 1;
+    route.vr_id = 2;
+    sai_deserialize_ip_prefix("192.0.2.0/24", route.destination);
+    const uint32_t attrCount = 0;
+    const sai_attribute_t* attrList = nullptr;
+    sai_status_t status = SAI_STATUS_NOT_EXECUTED;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS,
+            sai.bulkCreate(1, &route, &attrCount, &attrList, SAI_BULK_OP_ERROR_MODE_IGNORE_ERROR, &status));
+    EXPECT_EQ(SAI_STATUS_SUCCESS, status);
+    EXPECT_EQ("SAI_OBJECT_TYPE_ROUTE_ENTRY:1", channel->m_set_key);
+    EXPECT_EQ(REDIS_ASIC_STATE_COMMAND_BULK_CREATE, channel->m_set_command);
+    const std::vector<FieldValueTuple> expected = {
+        {R"({"dest":"192.0.2.0/24","switch_id":"oid:0x1","vr":"oid:0x2"})", "NULL=NULL"},
+    };
+    EXPECT_EQ(expected, channel->m_set_values);
 }
