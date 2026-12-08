@@ -301,6 +301,8 @@ protected:
 
     void installMockTranslator(const std::shared_ptr<MockDisabledRedisClient>& client)
     {
+        SWSS_LOG_ENTER();
+
         m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
                 client,
                 m_syncd->m_virtualObjectIdManager,
@@ -309,11 +311,15 @@ protected:
 
     sai_status_t removeFlexCounter(const std::string& key, bool fromAsicChannel)
     {
+        SWSS_LOG_ENTER();
+
         return m_syncd->processFlexCounterEvent(key, DEL_COMMAND, {}, fromAsicChannel);
     }
 
     swss::Table& flexCounterTable()
     {
+        SWSS_LOG_ENTER();
+
         return *m_syncd->m_flexCounterTable;
     }
 
