@@ -42,6 +42,7 @@
 #include <iterator>
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 #define DEF_SAI_WARM_BOOT_DATA_FILE "/var/warmboot/sai-warmboot.bin"
 #define SAI_FAILURE_DUMP_SCRIPT "/usr/bin/sai_failure_dump.sh"
@@ -183,8 +184,6 @@ Syncd::Syncd(
 
     m_vendorSai->setOptions(VendorSaiOptions::OPTIONS_KEY, vso);
 
-    m_manager = std::make_shared<FlexCounterManager>(m_vendorSai, m_contextConfig->m_dbCounters, m_commandLineOptions->m_supportingBulkCounterGroups, false, true);
-
     loadProfileMap();
 
     m_profileIter = m_profileMap.begin();
@@ -296,6 +295,15 @@ Syncd::Syncd(
 
     // TODO move to syncd object
     m_translator = std::make_shared<VirtualOidTranslator>(m_client, m_virtualObjectIdManager,  vendorSai);
+
+    // The m_translator object passed into FlexCounterManager will become stale if Syncd's translator gets changed
+    // TODO add an explicit method to replace m_translator gracefully, including updating all dependents
+    m_manager = std::make_shared<FlexCounterManager>(
+            m_vendorSai,
+            m_contextConfig->m_dbCounters,
+            m_commandLineOptions->m_supportingBulkCounterGroups,
+            m_translator,
+            true);
 
     m_processor->m_translator = m_translator; // TODO as param
 
@@ -2034,38 +2042,56 @@ sai_status_t Syncd::processBulkQuadEvent(
 
     std::vector<std::shared_ptr<SaiAttributeList>> attributes;
 
+    objectIds.reserve(values.size());
+    strAttributes.reserve(values.size());
+    attributes.reserve(values.size());
+
     for (const auto &fvt: values)
     {
-        std::string strObjectId = fvField(fvt);
-        std::string joined = fvValue(fvt);
+        objectIds.push_back(fvField(fvt));
 
-        // decode values
+        const std::string& joined = fvValue(fvt);
 
-        auto v = swss::tokenize(joined, '|');
-
-        objectIds.push_back(strObjectId);
+        // decode values, split on '|' as swss::tokenize splits them, but
+        // without a string stream per object
 
         std::vector<swss::FieldValueTuple> entries; // attributes per object id
 
-        for (size_t i = 0; i < v.size(); ++i)
+        for (size_t pos = 0; pos < joined.size(); )
         {
-            const std::string item = v.at(i);
+            size_t end = joined.find('|', pos);
 
-            auto start = item.find_first_of("=");
+            if (end == std::string::npos)
+            {
+                end = joined.size();
+            }
 
-            auto field = item.substr(0, start);
-            auto value = item.substr(start + 1);
+            auto itemBegin = joined.cbegin() + (std::ptrdiff_t)pos;
+            auto itemEnd = joined.cbegin() + (std::ptrdiff_t)end;
 
-            entries.emplace_back(field, value);
+            auto eq = std::find(itemBegin, itemEnd, '=');
+
+            if (eq == itemEnd)
+            {
+                // no '=', the item is both field and value
+
+                entries.emplace_back(std::string(itemBegin, itemEnd), std::string(itemBegin, itemEnd));
+            }
+            else
+            {
+                entries.emplace_back(std::string(itemBegin, eq), std::string(eq + 1, itemEnd));
+            }
+
+            pos = end + 1;
         }
-
-        strAttributes.push_back(entries);
 
         // since now we converted this to proper list, we can extract attributes
 
         auto list = std::make_shared<SaiAttributeList>(objectType, entries, false);
 
         attributes.push_back(list);
+
+        strAttributes.push_back(std::move(entries));
     }
 
     SWSS_LOG_INFO("bulk %s executing with %zu items",
@@ -4259,6 +4285,7 @@ sai_status_t Syncd::processFlexCounterEvent(
 void Syncd::syncUpdateRedisQuadEvent(
         _In_ sai_status_t status,
         _In_ sai_common_api_t api,
+        _In_ const sai_object_meta_key_t& metaKey,
         _In_ const swss::KeyOpFieldsValuesTuple &kco)
 {
     SWSS_LOG_ENTER();
@@ -4278,12 +4305,7 @@ void Syncd::syncUpdateRedisQuadEvent(
     // changes and we only want to apply changes when api succeeded. This
     // applies to init view mode and apply view mode.
 
-    const std::string& key = kfvKey(kco);
-
     auto& values = kfvFieldsValues(kco);
-
-    sai_object_meta_key_t metaKey;
-    sai_deserialize_object_meta_key(key, metaKey);
 
     const bool initView = isInitViewMode();
 
@@ -4513,7 +4535,7 @@ sai_status_t Syncd::processQuadEvent(
     {
         sai_status_t status = processQuadEventInInitViewMode(metaKey.objecttype, strObjectId, api, attr_count, attr_list);
 
-        syncUpdateRedisQuadEvent(status, api, kco);
+        syncUpdateRedisQuadEvent(status, api, metaKey, kco);
 
         return status;
     }
@@ -4609,7 +4631,7 @@ sai_status_t Syncd::processQuadEvent(
         sendApiResponse(api, status);
     }
 
-    syncUpdateRedisQuadEvent(status, api, kco);
+    syncUpdateRedisQuadEvent(status, api, metaKey, kco);
 
     return status;
 }
@@ -5892,6 +5914,9 @@ sai_status_t Syncd::applyView()
         cl->executeOperationsOnAsic(); // can throw, if so asic will be in inconsistent state
     }
 
+    // before the slow database update, so removed objects stop being polled as soon as possible
+    removeStaleFlexCounters(tempViews);
+
     updateRedisDatabase(tempViews);
 
     for (auto& cl: cls)
@@ -6024,6 +6049,50 @@ void Syncd::updateRedisDatabase(
     m_client->setVidAndRidMap(allVid2Rid);
 
     SWSS_LOG_NOTICE("updated redis database");
+}
+
+void Syncd::removeStaleFlexCounters(
+    _In_ const std::vector<std::shared_ptr<AsicView>>& temporaryViews)
+{
+    SWSS_LOG_ENTER();
+
+    /*
+     * Flex counters are registered by VID and they survive apply view.
+     * Objects matched by comparison logic took VIDs from temporary view, and
+     * objects missing in temporary view were removed, so counters registered
+     * with VIDs which are not present in the applied view will never be
+     * unregistered by the user, who knows only the new VIDs. Remove them here,
+     * otherwise they would be polled forever.
+     */
+
+    std::unordered_set<sai_object_id_t> vids;
+
+    for (auto& tv: temporaryViews)
+    {
+        for (auto& kv: tv->m_ridToVid)
+        {
+            vids.insert(kv.second);
+        }
+    }
+
+    auto removed = m_manager->removeCounters(
+            [&](sai_object_id_t vid) { return vids.find(vid) == vids.end(); });
+
+    for (auto& kv: removed)
+    {
+        auto strVid = sai_serialize_object_id(kv.second);
+
+        SWSS_LOG_INFO("removed flex counter %s:%s, VID is not present in applied view",
+                kv.first.c_str(),
+                strVid.c_str());
+
+        m_flexCounterTable->del(kv.first + ":" + strVid);
+    }
+
+    if (removed.size())
+    {
+        SWSS_LOG_NOTICE("removed %zu flex counters with VIDs not present in applied view", removed.size());
+    }
 }
 
 // TODO for future we can have each switch in separate redis db index or even

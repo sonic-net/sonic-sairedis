@@ -946,10 +946,12 @@ int SwitchVpp::vpp_set_sub_interface_state(
     return ret;
 }
 
-void SwitchVpp::vpp_resync_sub_interface_admin_state(
+std::vector<std::pair<std::string, bool>> SwitchVpp::vpp_resync_sub_interface_admin_state(
         _In_ const std::string& parent_hwif)
 {
     SWSS_LOG_ENTER();
+
+    std::vector<std::pair<std::string, bool>> applied;
 
     /*
      * The set is ordered, so the sub-interfaces of one parent ("<parent>.<vlan>")
@@ -973,7 +975,30 @@ void SwitchVpp::vpp_resync_sub_interface_admin_state(
             SWSS_LOG_ERROR("deferred admin up of %s failed (%d)", it->c_str(), ret);
         }
 
+        applied.emplace_back(*it, ret == 0);
+
         it = m_sub_if_admin_up_pending.erase(it);
+    }
+
+    return applied;
+}
+
+void SwitchVpp::deferSubInterfaceAdminUp(
+        _In_ const std::vector<std::pair<std::string, bool>>& applied)
+{
+    SWSS_LOG_ENTER();
+
+    for (const auto& sub : applied)
+    {
+        const std::string sub_hwif = sub.first;
+        const bool admin_up = sub.second;
+
+        VppTransaction::current().onRollback("deferred admin up of " + sub_hwif,
+                [this, sub_hwif, admin_up]()
+                {
+                    m_sub_if_admin_up_pending.insert(sub_hwif);
+                    return admin_up ? interface_set_state(sub_hwif.c_str(), false) : 0;
+                });
     }
 }
 
@@ -1080,16 +1105,8 @@ sai_status_t SwitchVpp::UpdatePort(
 
     if (attr_type != NULL)
     {
-        if (attr_type->value.oid == SAI_NULL_OBJECT_ID) {
-            sai_attribute_t attr;
-
-            attr.id = SAI_PORT_ATTR_INGRESS_ACL;
-            if (get(SAI_OBJECT_TYPE_PORT, object_id, 1, &attr) != SAI_STATUS_SUCCESS) {
-                aclBindUnbindPort(object_id, attr.value.oid, true, false);
-            }
-        } else {
-            aclBindUnbindPort(object_id, attr_type->value.oid, true, true);
-        }
+        CHECK_STATUS(aclSetPortTableGroup(SAI_OBJECT_TYPE_PORT, object_id,
+                    SAI_PORT_ATTR_INGRESS_ACL, attr_type->value.oid, true));
     }
 
     attr_type = sai_metadata_get_attr_by_id(SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE, attr_count, attr_list);
@@ -1110,16 +1127,8 @@ sai_status_t SwitchVpp::UpdatePort(
 
     if (attr_type != NULL)
     {
-        if (attr_type->value.oid == SAI_NULL_OBJECT_ID) {
-            sai_attribute_t attr;
-
-            attr.id = SAI_PORT_ATTR_EGRESS_ACL;
-            if (get(SAI_OBJECT_TYPE_PORT, object_id, 1, &attr) != SAI_STATUS_SUCCESS) {
-                aclBindUnbindPort(object_id, attr.value.oid, false, false);
-            }
-        } else {
-            aclBindUnbindPort(object_id, attr_type->value.oid, false, true);
-        }
+        CHECK_STATUS(aclSetPortTableGroup(SAI_OBJECT_TYPE_PORT, object_id,
+                    SAI_PORT_ATTR_EGRESS_ACL, attr_type->value.oid, false));
     }
 
     attr_type = sai_metadata_get_attr_by_id(SAI_PORT_ATTR_INGRESS_MIRROR_SESSION, attr_count, attr_list);
@@ -1647,6 +1656,10 @@ sai_status_t SwitchVpp::vpp_add_lpb_intf_ip_addr (
     SWSS_LOG_NOTICE("get_intf_name_for_prefix:%s", hostIfname.c_str());
     lpbHostIfToVppIfMap[hostIfname] = vppIfName;
 
+    // The IP2ME route carrying the address is in the loopback's virtual
+    // router. Bind the loopback to that table before the address goes on.
+    vpp_router_interface_set_vrf(route_entry.vr_id, vppIfName.c_str(), 0, hostIfname.c_str());
+
     // create lcp tap between vpp and host
     {
         init_vpp_client();
@@ -1733,23 +1746,37 @@ int SwitchVpp::vpp_add_ip_vrf (_In_ sai_object_id_t objectId, uint32_t vrf_id)
 
     std::string vrf_name = "vrf_" + std::to_string(vrf_id);
 
-    if (vrf_id && ip_vrf_add(vrf_id, vrf_name.c_str(), false) != 0) {
-        SWSS_LOG_ERROR("Failed to create IPv4 VRF table %u for %s",
-                       vrf_id, sai_serialize_object_id(objectId).c_str());
-        return -1;
+    /*
+     * Table 0 always exists. Any other table has to exist in both address
+     * families before an interface can be bound to it or a route added.
+     */
+    if (vrf_id != 0) {
+        if (ip_vrf_add(vrf_id, vrf_name.c_str(), false) != 0) {
+            SWSS_LOG_ERROR("Failed to create IPv4 VRF table %u for %s",
+                           vrf_id, sai_serialize_object_id(objectId).c_str());
+            return -1;
+        }
+        if (ip_vrf_add(vrf_id, vrf_name.c_str(), true) != 0) {
+            SWSS_LOG_ERROR("Failed to create IPv6 VRF table %u for %s",
+                           vrf_id, sai_serialize_object_id(objectId).c_str());
+            ip_vrf_del(vrf_id, vrf_name.c_str(), false);
+            return -1;
+        }
     }
     SWSS_LOG_NOTICE("VRF(%s) with id %u created in VS", sai_serialize_object_id(objectId).c_str(), vrf_id);
-    vrf_objMap[objectId] = std::make_shared<IpVrfInfo>(objectId, vrf_id, vrf_name, false);
 
     if (!has_vrf_table) {
         if (vpp_sonic_ext_copp_ip2me_addr_add_del(htonl(INADDR_BROADCAST), true) != 0) {
             SWSS_LOG_ERROR("Failed to add 255.255.255.255 to the CoPP IP2ME addresses, "
                            "so limited broadcasts reach the CPU unpoliced");
         }
-        if (m_dhcp_trap_copy) {
-            vpp_ip4_limited_broadcast_receive(vrf_id, true);
+        if (m_dhcp_trap_active &&
+                vpp_ip4_limited_broadcast_receive(vrf_id, true) != 0) {
+            return -1;
         }
     }
+
+    vrf_objMap[objectId] = std::make_shared<IpVrfInfo>(objectId, vrf_id, vrf_name, false);
 
     uint32_t hash_mask =  VPP_IP_API_FLOW_HASH_SRC_IP | VPP_IP_API_FLOW_HASH_DST_IP | \
         VPP_IP_API_FLOW_HASH_SRC_PORT | VPP_IP_API_FLOW_HASH_DST_PORT | \
@@ -1770,21 +1797,36 @@ int SwitchVpp::vpp_del_ip_vrf (_In_ sai_object_id_t objectId)
     SWSS_LOG_ENTER();
 
     auto it = vrf_objMap.find(objectId);
+    int ret = 0;
 
     if (it != vrf_objMap.end()) {
         auto sw = it->second;
         if (sw != nullptr) {
-                 SWSS_LOG_NOTICE("Deleting VRF(%s) with id %u", sai_serialize_object_id(objectId).c_str(), sw->m_vrf_id);
-           // table 0 outlives every VRF object, and other router interfaces may still use it
-           if (m_dhcp_trap_copy && sw->m_vrf_id != 0)
-           {
-               vpp_ip4_limited_broadcast_receive(sw->m_vrf_id, false);
-           }
-           ip_vrf_del(sw->m_vrf_id, sw->m_vrf_name.c_str(), sw->m_is_ipv6);
-           vrf_objMap.erase(it);
+            SWSS_LOG_NOTICE("Deleting VRF(%s) with id %u", sai_serialize_object_id(objectId).c_str(), sw->m_vrf_id);
+            if (sw->m_vrf_id != 0) {
+                if (m_dhcp_trap_active) {
+                    vpp_ip4_limited_broadcast_receive(sw->m_vrf_id, false);
+                }
+                int ret4 = ip_vrf_del(sw->m_vrf_id, sw->m_vrf_name.c_str(), false);
+                int ret6 = ip_vrf_del(sw->m_vrf_id, sw->m_vrf_name.c_str(), true);
+                if (ret4 != 0 || ret6 != 0) {
+                    SWSS_LOG_ERROR("Failed to delete VRF(%s) table %u: IPv4 %d, IPv6 %d",
+                                   sai_serialize_object_id(objectId).c_str(), sw->m_vrf_id, ret4, ret6);
+                    ret = ret4 != 0 ? ret4 : ret6;
+                }
+            }
+            /*
+             * Forget the VRF even if a delete failed: a kept entry would make
+             * vpp_add_ip_vrf() skip re-creating the family that was deleted.
+             */
+            if (sw->m_vrf_id >= vrf_table_id_base &&
+                sw->m_vrf_id < vrf_table_id_base + vrf_table_id_pool_size) {
+                vrf_table_id_pool.free(sw->m_vrf_id);
+            }
+            vrf_objMap.erase(it);
         }
     }
-    return 0;
+    return ret;
 }
 
 /*
@@ -1802,16 +1844,14 @@ int SwitchVpp::vpp_del_ip_vrf (_In_ sai_object_id_t objectId)
  * to the interface's host tap. For a VLAN that is the BVI's copy of a
  * flooded broadcast, and it is how a DHCPv4 client broadcast reaches the
  * DHCP relay when the SAI_HOSTIF_TRAP_TYPE_DHCP action is COPY (see
- * SwitchVppFdb.cpp). Under TRAP (or when no DHCP trap is configured) the
- * client broadcast is punted at the VLAN member and never reaches the BVI,
- * while routed ports keep VPP's default drop on 255.255.255.255/32 so a
- * switch without a COPY DHCP trap (such as a T1 spine) does not punt limited
- * broadcasts to the CPU.
+ * SwitchVppFdb.cpp). Under TRAP the client broadcast is punted at a VLAN
+ * member, but the same local route is required when it arrives on a routed
+ * interface. With no active DHCP trap, routed ports keep VPP's default drop.
  *
- * While COPY is active a limited broadcast is to-me traffic, and
+ * While a DHCP trap is active a limited broadcast is to-me traffic, and
  * vpp_add_ip_vrf() adds 255.255.255.255 to sonic-ext-copp-ip2me's address set
- * with the switch's own addresses so the IP2ME trap group's policer meters
- * limited broadcasts on the punt path regardless of trap mode.
+ * with the switch's own addresses. The semantic DHCP row makes copp-ip2me
+ * defer these packets to the DHCP trap-group policer at copp-ifout.
  */
 int SwitchVpp::vpp_ip4_limited_broadcast_receive(
         _In_ uint32_t vrf_id,
@@ -1854,6 +1894,219 @@ int SwitchVpp::vpp_ip4_limited_broadcast_receive(
     }
 
     return ret;
+}
+
+/*
+ * Give a virtual router created through SAI a VPP table of its own, before any
+ * router interface or route refers to it. The default virtual router is created
+ * at switch init without passing through here and keeps table 0.
+ *
+ * Nothing in SAI ties a virtual router to a kernel VRF, and saivpp programs the
+ * routes itself, so the id is allocated rather than read from the kernel. The
+ * exception is NO_LINUX_NL=n: linux-cp then syncs the kernel routes, into VPP
+ * tables keyed by the kernel table id, so the virtual router has to use that
+ * id. It is resolved per router interface by vpp_router_interface_set_vrf.
+ */
+sai_status_t SwitchVpp::vpp_create_vrf_table(
+        _In_ sai_object_id_t objectId)
+{
+    SWSS_LOG_ENTER();
+
+    if (is_ip_nbr_active() == false)
+    {
+        SWSS_LOG_NOTICE("VRF(%s) takes its table id from the kernel VRF, routes are synced by linux-cp",
+                        sai_serialize_object_id(objectId).c_str());
+        return SAI_STATUS_SUCCESS;
+    }
+
+    int id = vrf_table_id_pool.alloc();
+
+    if (id < 0)
+    {
+        SWSS_LOG_ERROR("No free VPP table id for VRF(%s)", sai_serialize_object_id(objectId).c_str());
+        return SAI_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    uint32_t vrf_id = (uint32_t)id;
+
+    if (vpp_add_ip_vrf(objectId, vrf_id) != 0)
+    {
+        vrf_table_id_pool.free(vrf_id);
+        return SAI_STATUS_FAILURE;
+    }
+
+    SWSS_LOG_NOTICE("VRF(%s) allocated VPP table %u", sai_serialize_object_id(objectId).c_str(), vrf_id);
+
+    return SAI_STATUS_SUCCESS;
+}
+
+/*
+ * Bind an interface to a table in both address families. VPP refuses to move an
+ * interface that still has an address (-114).
+ *
+ * With undo, each family's previous table is read first, a family already in
+ * the table is left alone, and each bound family records its restore at once,
+ * so a failure on the other family still moves it back.
+ */
+static int vpp_set_interface_table(
+        _In_ const char *hwif_name,
+        _In_ uint32_t sub_id,
+        _In_ uint32_t vrf_id,
+        _In_ bool undo = false)
+{
+    SWSS_LOG_ENTER();
+
+    const std::string parent = hwif_name;
+    const std::string name = sub_id ? parent + "." + std::to_string(sub_id) : parent;
+
+    for (bool is_ipv6 : {false, true})
+    {
+        const char *family = is_ipv6 ? "IPv6" : "IPv4";
+        uint32_t previous = 0;
+
+        if (undo)
+        {
+            int ret = get_interface_vrf(name.c_str(), is_ipv6, &previous);
+            if (ret != 0)
+            {
+                SWSS_LOG_ERROR("Failed to query %s VRF for %s (%d)", family, name.c_str(), ret);
+                return ret;
+            }
+
+            if (previous == vrf_id)
+            {
+                continue;
+            }
+        }
+
+        int ret = set_interface_vrf(hwif_name, sub_id, vrf_id, is_ipv6);
+        if (ret != 0)
+        {
+            SWSS_LOG_ERROR("Failed to bind %s to %s table %u: %d", name.c_str(), family, vrf_id, ret);
+            return ret;
+        }
+
+        if (undo)
+        {
+            VppTransaction::current().onRollback(std::string(family) + " VRF of " + name,
+                    [parent, sub_id, previous, is_ipv6]()
+                    {
+                        return set_interface_vrf(parent.c_str(), sub_id, previous, is_ipv6);
+                    });
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Bind the VPP interface of a router interface to its virtual router's table.
+ * Callers run this before the interface has an address; addresses arrive
+ * later, from the IP2ME routes.
+ */
+sai_status_t SwitchVpp::vpp_router_interface_set_vrf(
+        _In_ sai_object_id_t vr_oid,
+        _In_ const char *hwif_name,
+        _In_ uint32_t sub_id,
+        _In_ const char *linux_ifname,
+        _Inout_ RifCreateState *state)
+{
+    SWSS_LOG_ENTER();
+
+    if (vr_oid == SAI_NULL_OBJECT_ID || hwif_name == NULL)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    uint32_t vrf_id = 0;
+    auto vrf = vpp_get_ip_vrf(vr_oid);
+
+    // Only callers that pass state undo what they leave bound to the table,
+    // so only they may undo its registration. Table 0 always exists and is
+    // never deleted, so registering it is kept.
+    bool registered = false;
+    auto register_vrf = [&](uint32_t table)
+    {
+        int ret = vpp_add_ip_vrf(vr_oid, table);
+
+        if (ret == 0 && state != nullptr && table != 0)
+        {
+            registered = true;
+            VppTransaction::current().onRollback("registration of VRF(" + sai_serialize_object_id(vr_oid) + ")",
+                    [this, vr_oid]() { return vpp_del_ip_vrf(vr_oid); });
+        }
+
+        return ret;
+    };
+
+    if (vrf != nullptr)
+    {
+        vrf_id = vrf->m_vrf_id;
+    }
+    else
+    {
+        sai_attribute_t attr;
+        attr.id = SAI_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID;
+
+        if (get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &attr) == SAI_STATUS_SUCCESS &&
+            attr.value.oid == vr_oid)
+        {
+            // registering the default table sets its flow hash
+            if (register_vrf(0) != 0)
+            {
+                return SAI_STATUS_FAILURE;
+            }
+        }
+        else
+        {
+            /*
+             * A virtual router without a table of its own (routes synced by
+             * linux-cp): follow the kernel VRF of the host interface. Leave the
+             * virtual router unregistered when that gives nothing usable, so a
+             * later router interface can still resolve it.
+             */
+            if (linux_ifname == NULL || vpp_get_vrf_id(linux_ifname, &vrf_id) != 0 || vrf_id == 0)
+            {
+                SWSS_LOG_ERROR("VRF(%s) has no VPP table and %s is in no kernel VRF, not binding %s",
+                               sai_serialize_object_id(vr_oid).c_str(),
+                               linux_ifname ? linux_ifname : "(none)", hwif_name);
+                return SAI_STATUS_FAILURE;
+            }
+
+            if (vrf_id >= vrf_table_id_base && vrf_id < vrf_table_id_base + vrf_table_id_pool_size)
+            {
+                SWSS_LOG_ERROR("Kernel table %u of %s is inside the allocated VPP table range, not binding %s",
+                               vrf_id, linux_ifname, hwif_name);
+                return SAI_STATUS_FAILURE;
+            }
+
+            if (register_vrf(vrf_id) != 0)
+            {
+                return SAI_STATUS_FAILURE;
+            }
+        }
+    }
+
+    // An interface created by this request is normally unbound by its delete,
+    // but that runs after the table registered above is deleted.
+    const bool restore = state != nullptr && !state->interface_created;
+    const bool undo = restore || registered;
+
+    if (!undo && vrf_id == 0)
+    {
+        // a new interface is already in table 0
+        return SAI_STATUS_SUCCESS;
+    }
+
+    SWSS_LOG_NOTICE("Binding %s (sub %u) to VRF(%s) table %u",
+                    hwif_name, sub_id, sai_serialize_object_id(vr_oid).c_str(), vrf_id);
+
+    if (vpp_set_interface_table(hwif_name, sub_id, vrf_id, undo) != 0)
+    {
+        return SAI_STATUS_FAILURE;
+    }
+
+    return SAI_STATUS_SUCCESS;
 }
 
 std::shared_ptr<IpVrfInfo> SwitchVpp::vpp_get_ip_vrf (_In_ sai_object_id_t objectId)
@@ -1990,7 +2243,7 @@ sai_status_t SwitchVpp::validateLoopbackAction(
     if (packet_action != SAI_PACKET_ACTION_FORWARD &&
         packet_action != SAI_PACKET_ACTION_DROP)
     {
-        SWSS_LOG_ERROR("Unsupported RIF loopback packet action %d", packet_action);
+        SWSS_LOG_ERROR("Unsupported loopback packet action %d", packet_action);
         return SAI_STATUS_NOT_SUPPORTED;
     }
 
@@ -2016,82 +2269,64 @@ sai_status_t SwitchVpp::vpp_apply_loopback_action(
 
     int ret = vpp_iface_loopback_set_action(hwif_name.c_str(), action);
 
-    SWSS_LOG_NOTICE("RIF loopback action %s on %s (ret %d)",
+    SWSS_LOG_NOTICE("Loopback packet action %s on %s (ret %d)",
                     action ? "drop" : "forward", hwif_name.c_str(), ret);
 
     return (ret != 0) ? SAI_STATUS_FAILURE : SAI_STATUS_SUCCESS;
 }
 
-sai_status_t SwitchVpp::rollbackRifCreate(
-        _In_ const RifCreateState& state)
+/*
+ * VPP only materialises an interface's IPv6 link-local address inside
+ * ip6_link_enable() (src/vnet/ip/ip6_link.c), and the only thing that used to
+ * reach it on a BVI, a bond or a sub-interface was the *implicit*
+ * ip6_link_enable() that ip6_add_del_interface_address() performs when the
+ * first global IPv6 address lands (src/vnet/ip/ip6_forward.c). Leaning on that
+ * side effect is not reliable: a RIF that is IPv6 admin-up but carries no
+ * global IPv6 address.
+ *
+ * ip6_link_enable()/ip6_link_disable() are reference counted (ip6_link_t.
+ * il_locks), so the reference taken here composes with the address-driven
+ * enables and with the hostif-driven one in createHostif(); it is released on
+ * RIF remove. VPP reports an already-enabled interface as VALUE_EXIST and a
+ * not-enabled one as IP6_NOT_ENABLED, yet still adjusts the lock count in the
+ * first case, so both are the no-op they look like and neither is an error.
+ */
+sai_status_t SwitchVpp::vpp_rif_ip6_enable_disable(
+        _In_ const std::string& hwif_name,
+        _In_ bool enable)
 {
     SWSS_LOG_ENTER();
 
-    sai_status_t status = SAI_STATUS_SUCCESS;
-    auto check = [&](int result, const char *operation) {
-        if (result != 0)
-        {
-            SWSS_LOG_ERROR("RIF create rollback: %s failed on %s (%d)",
-                    operation, state.hwif.c_str(), result);
-            status = SAI_STATUS_FAILURE;
-        }
-    };
+    const int VPP_API_ERROR_IP6_NOT_ENABLED = -62;
+    const int VPP_API_ERROR_VALUE_EXIST = -81;
 
-    if (state.bridge_attached)
+    if (hwif_name.empty())
     {
-        check(set_sw_interface_l2_bridge(state.hwif.c_str(), state.vlan,
-                    false, VPP_API_PORT_TYPE_BVI), "detach bridge");
-    }
-    if (state.lcp_created)
-    {
-        check(configure_lcp_interface(state.hwif.c_str(), state.tap.c_str(), false),
-                "delete LCP pair");
-    }
-    if (state.interface_created)
-    {
-        int ret = state.bvi ? delete_bvi_interface(state.hwif.c_str()) :
-            delete_sub_interface(state.parent.c_str(), state.vlan);
-        check(ret, "delete interface");
-        if (ret == 0)
-        {
-            m_ifaceRegistry.remove(state.hwif);
-            if (!state.bvi)
-            {
-                m_sub_if_admin_up_pending.erase(state.hwif);
-            }
-        }
-        check(refresh_interfaces_list(), "refresh interfaces");
-    }
-    else
-    {
-        if (state.admin_changed)
-        {
-            check(interface_set_state(state.hwif.c_str(), state.previous_state.admin_up),
-                    "restore admin state");
-        }
-        if (state.loopback_applied)
-        {
-            check(vpp_apply_loopback_action(state.hwif, SAI_PACKET_ACTION_FORWARD),
-                    "restore loopback action");
-        }
-        if (state.mpls_changed)
-        {
-            check(sw_interface_set_mpls_enable(state.hwif.c_str(), state.previous_mpls),
-                    "restore MPLS state");
-        }
-        if (state.mtu_changed)
-        {
-            check(sw_interface_set_mtu_all(state.hwif.c_str(), state.previous_state.mtu),
-                    "restore MTU");
-        }
-        if (state.vrf_changed)
-        {
-            check(set_interface_vrf(state.hwif.c_str(), 0, state.previous_vrf, false),
-                    "restore IPv4 VRF");
-        }
+        SWSS_LOG_ERROR("Cannot %s IPv6: no VPP interface resolved",
+                enable ? "enable" : "disable");
+        return SAI_STATUS_FAILURE;
     }
 
-    return status;
+    int ret = sw_interface_ip6_enable_disable(hwif_name.c_str(), enable);
+
+    if (ret == VPP_API_ERROR_VALUE_EXIST || ret == VPP_API_ERROR_IP6_NOT_ENABLED)
+    {
+        SWSS_LOG_NOTICE("IPv6 already %s on router interface %s",
+                enable ? "enabled" : "disabled", hwif_name.c_str());
+        return SAI_STATUS_SUCCESS;
+    }
+
+    if (ret != 0)
+    {
+        SWSS_LOG_ERROR("Failed to %s IPv6 on router interface %s (%d)",
+                enable ? "enable" : "disable", hwif_name.c_str(), ret);
+        return SAI_STATUS_FAILURE;
+    }
+
+    SWSS_LOG_NOTICE("IPv6 %s on router interface %s",
+            enable ? "enabled" : "disabled", hwif_name.c_str());
+
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t SwitchVpp::vpp_create_router_interface(
@@ -2100,6 +2335,8 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
         _Inout_ RifCreateState& state)
 {
     SWSS_LOG_ENTER();
+
+    auto& txn = VppTransaction::current();
 
     auto attr_loopback = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_LOOPBACK_PACKET_ACTION, attr_count, attr_list);
     if (attr_loopback != nullptr)
@@ -2115,10 +2352,30 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
 
         return SAI_STATUS_FAILURE;
     }
+
+    /*
+     * SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE defaults to true, so an absent
+     * attribute means the RIF is IPv6 admin-up and VPP has to hold a link-local
+     * for it.
+     */
+    auto attr_v6_state = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE, attr_count, attr_list);
+    const bool want_ip6 = (attr_v6_state == NULL) || attr_v6_state->value.booldata;
+
     if (attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_VLAN)
     {
         SWSS_LOG_NOTICE("Invoking BVI interface create for attr type %d", attr_type->value.s32);
-        return vpp_create_bvi_interface(attr_count, attr_list, state);
+
+        CHECK_STATUS(vpp_create_bvi_interface(attr_count, attr_list, state));
+
+        // The BVI MAC is programmed by create_bvi_interface() above, so the
+        // link-local VPP derives here already matches the kernel's Vlan<N>.
+        // If a later step fails, the lock goes away with the BVI.
+        if (want_ip6 && !state.hwif.empty())
+        {
+            CHECK_STATUS(vpp_rif_ip6_enable_disable(state.hwif, true));
+        }
+
+        return SAI_STATUS_SUCCESS;
     }
     if (attr_type->value.s32 != SAI_ROUTER_INTERFACE_TYPE_SUB_PORT &&
         attr_type->value.s32 != SAI_ROUTER_INTERFACE_TYPE_PORT)
@@ -2233,11 +2490,9 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
         }
 
         const std::string subif_tap = tap_name + suffix;
+        const std::string sub_hwif = parent_hwif + suffix;
 
-        state.hwif = parent_hwif + suffix;
-        state.parent = parent_hwif;
-        state.vlan = vlan_id;
-        state.tap = subif_tap;
+        state.hwif = sub_hwif;
 
         if (create_sub_interface(parent_hwif.c_str(), vlan_id, vlan_id) != 0)
         {
@@ -2245,6 +2500,22 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
             return SAI_STATUS_FAILURE;
         }
         state.interface_created = true;
+
+        txn.onRollback("sub-interface " + sub_hwif, [this, parent_hwif, vlan_id, sub_hwif]()
+                {
+                    int ret = delete_sub_interface(parent_hwif.c_str(), vlan_id);
+
+                    // a deferred admin up is only dropped with the interface
+                    if (ret == 0)
+                    {
+                        m_ifaceRegistry.remove(sub_hwif);
+                        m_sub_if_admin_up_pending.erase(sub_hwif);
+                    }
+
+                    int refresh = refresh_interfaces_list();
+
+                    return ret != 0 ? ret : refresh;
+                });
 
         /*
          * lcp-auto-subint is disabled in VPP startup config (vlan-bvi HLD §3.6),
@@ -2254,14 +2525,16 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
          * port-channel). Without this the sub-interface will not show up in
          * `vppctl show lcp` and host punt will not work for the SUB_PORT RIF.
          */
-        const std::string sub_hwif = parent_hwif + suffix;
-
-        if (configure_lcp_interface(sub_hwif.c_str(), subif_tap.c_str(), true) != 0)
+        if (txn.run("LCP pair " + sub_hwif,
+                    [&]() { return configure_lcp_interface(sub_hwif.c_str(), subif_tap.c_str(), true); },
+                    [sub_hwif, subif_tap]()
+                    {
+                        return configure_lcp_interface(sub_hwif.c_str(), subif_tap.c_str(), false);
+                    }) != 0)
         {
             SWSS_LOG_ERROR("Failed to create LCP pair for %s", sub_hwif.c_str());
             return SAI_STATUS_FAILURE;
         }
-        state.lcp_created = true;
 
         {
             auto parent_rec = m_ifaceRegistry.findByHwif(parent_hwif);
@@ -2316,68 +2589,49 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
                         sai_serialize_object_id(vrf_obj_id).c_str());
     }
 
-    uint32_t vrf_id = 0;
-    int ret = vpp_get_vrf_id(osif_name.c_str(), &vrf_id);
-    if (ret != 0)
-    {
-        SWSS_LOG_ERROR("Failed to resolve VRF for %s (%d)", osif_name.c_str(), ret);
-        return SAI_STATUS_FAILURE;
-    }
-
-    if (!state.interface_created)
-    {
-        ret = get_interface_vrf(state.hwif.c_str(), false, &state.previous_vrf);
-        if (ret != 0)
-        {
-            SWSS_LOG_ERROR("Failed to query IPv4 VRF for %s (%d)", state.hwif.c_str(), ret);
-            return SAI_STATUS_FAILURE;
-        }
-    }
-    if (vpp_add_ip_vrf(vrf_obj_id, vrf_id) != 0)
-    {
-        SWSS_LOG_ERROR("Failed to create IPv4 VRF %u for %s", vrf_id, state.hwif.c_str());
-        return SAI_STATUS_FAILURE;
-    }
-    // New sub-interfaces start in table 0; persistent ports/LAGs may not.
-    if (vrf_id != state.previous_vrf)
-    {
-        ret = set_interface_vrf(parent_hwif.c_str(), vlan_id, vrf_id, false);
-        if (ret != 0)
-        {
-            SWSS_LOG_ERROR("Failed to set IPv4 VRF %u on %s (%d)", vrf_id, state.hwif.c_str(), ret);
-            return SAI_STATUS_FAILURE;
-        }
-        state.vrf_changed = !state.interface_created;
-    }
+    CHECK_STATUS(vpp_router_interface_set_vrf(vrf_obj_id, parent_hwif.c_str(), vlan_id, osif_name.c_str(), &state));
     auto attr_type_mtu = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_MTU, attr_count, attr_list);
     auto attr_type_mpls = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_ADMIN_MPLS_STATE, attr_count, attr_list);
     auto attr_type_v4 = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE, attr_count, attr_list);
     auto attr_type_v6 = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE, attr_count, attr_list);
     const bool program_interface = is_ip_nbr_active();
 
-    if (!state.interface_created &&
+    // Settings changed on an interface this CREATE did not make are restored
+    // on failure; a new interface is deleted instead, so it needs no snapshot.
+    const bool restore = !state.interface_created;
+    const std::string hwif = state.hwif;
+    vpp_interface_state_t previous_state{};
+    bool previous_mpls = false;
+
+    if (restore &&
         (attr_type_mpls || (program_interface && (attr_type_mtu || attr_type_v4 || attr_type_v6))))
     {
-        if (get_interface_state(state.hwif.c_str(), &state.previous_state) != 0 ||
-            (attr_type_mpls && get_interface_mpls_enabled(state.hwif.c_str(), &state.previous_mpls) != 0))
+        if (get_interface_state(hwif.c_str(), &previous_state) != 0 ||
+            (attr_type_mpls && get_interface_mpls_enabled(hwif.c_str(), &previous_mpls) != 0))
         {
-            SWSS_LOG_ERROR("Failed to snapshot interface settings for %s", state.hwif.c_str());
+            SWSS_LOG_ERROR("Failed to snapshot interface settings for %s", hwif.c_str());
             return SAI_STATUS_FAILURE;
         }
     }
 
     if (attr_type_mtu && program_interface)
     {
-        if (sw_interface_set_mtu(state.hwif.c_str(), attr_type_mtu->value.u32) != 0)
+        if (sw_interface_set_mtu(hwif.c_str(), attr_type_mtu->value.u32) != 0)
         {
-            SWSS_LOG_ERROR("Failed to set RIF MTU for %s", state.hwif.c_str());
+            SWSS_LOG_ERROR("Failed to set RIF MTU for %s", hwif.c_str());
             return SAI_STATUS_FAILURE;
         }
-        state.mtu_changed = !state.interface_created;
+        if (restore)
+        {
+            txn.onRollback("MTU of " + hwif, [hwif, previous_state]()
+                    {
+                        return sw_interface_set_mtu_all(hwif.c_str(), previous_state.mtu);
+                    });
+        }
     }
 
     // VPP counts MPLS enable references; matching state must not change that count.
-    if (attr_type_mpls != NULL && attr_type_mpls->value.booldata != state.previous_mpls)
+    if (attr_type_mpls != NULL && attr_type_mpls->value.booldata != previous_mpls)
     {
         std::string mpls_hwif_name = m_ifaceRegistry.resolveHwIfName(obj_id, vlan_id);
 
@@ -2392,7 +2646,13 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
                                mpls_hwif_name.c_str(), mpls_ret);
                 return SAI_STATUS_FAILURE;
             }
-            state.mpls_changed = !state.interface_created;
+            if (restore)
+            {
+                txn.onRollback("MPLS state of " + hwif, [hwif, previous_mpls]()
+                        {
+                            return sw_interface_set_mpls_enable(hwif.c_str(), previous_mpls);
+                        });
+            }
             bool mpls_enabled = false;
             if (get_interface_mpls_enabled(mpls_hwif_name.c_str(), &mpls_enabled) != 0)
             {
@@ -2425,7 +2685,83 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
         }
 
         CHECK_STATUS(vpp_apply_loopback_action(loopback_hwif, attr_loopback->value.s32));
-        state.loopback_applied = true;
+        if (restore)
+        {
+            txn.onRollback("loopback action of " + hwif, [hwif]()
+                    {
+                        return vpp_apply_loopback_action(hwif, SAI_PACKET_ACTION_FORWARD);
+                    });
+        }
+    }
+
+    /*
+     * Enable IPv6 explicitly, and make sure the MAC is right before doing so:
+     * ip6_link_enable() derives the EUI-64 link-local once, on the first lock,
+     * and never recomputes it. For a bond that is a real ordering hazard -
+     * create_bond_interface() asks VPP for use_custom_mac=0, so
+     * BondEthernet<N> only inherits a MAC once its first member is enslaved,
+     * which can happen after this RIF is created. Program the RIF source MAC
+     * (the switch MAC, as orchagent sends it) onto the bond first so the
+     * link-local matches the kernel's PortChannel<N>. A physical port already
+     * had its MAC set by createHostif() before that enabled IPv6 on it.
+     *
+     * A sub-interface has no MAC of its own - vnet_get_sup_sw_interface()
+     * resolves it to the parent - so a SUB_PORT RIF leaves the bond MAC alone:
+     * writing it would also change the MAC of the bond and of every sibling
+     * sub-interface.
+     */
+    if (want_ip6 && ot == SAI_OBJECT_TYPE_LAG &&
+        attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_PORT)
+    {
+        sai_mac_t rif_mac;
+
+        auto attr_mac = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS,
+                attr_count, attr_list);
+
+        if (attr_mac != NULL)
+        {
+            memcpy(rif_mac, attr_mac->value.mac, sizeof(sai_mac_t));
+        }
+        else
+        {
+            sai_attribute_t sw_attr;
+            memset(&sw_attr, 0, sizeof(sw_attr));
+            sw_attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+
+            CHECK_STATUS(get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &sw_attr));
+            memcpy(rif_mac, sw_attr.value.mac, sizeof(sai_mac_t));
+        }
+
+        if (sw_interface_set_mac(parent_hwif.c_str(), rif_mac) != 0)
+        {
+            SWSS_LOG_ERROR("Failed to set MAC %s on %s",
+                    sai_serialize_mac(rif_mac).c_str(), parent_hwif.c_str());
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    if (want_ip6)
+    {
+        CHECK_STATUS(vpp_rif_ip6_enable_disable(hwif, true));
+        if (restore)
+        {
+            // through the wrapper, so an interface something else already
+            // dropped the last lock on is not reported as a rollback failure
+            txn.onRollback("IPv6 reference on " + hwif, [this, hwif]()
+                    {
+                        return vpp_rif_ip6_enable_disable(hwif, false);
+                    });
+        }
+
+        // the route's bookkeeping outlives the interface, so it is undone even
+        // for an interface this CREATE made
+        if (m_dhcp6_trap_active &&
+            txn.run("dhcpv6 mroute on " + hwif,
+                    [&]() { return vpp_dhcp6_mroute(hwif.c_str(), true); },
+                    [this, hwif]() { return vpp_dhcp6_mroute(hwif.c_str(), false); }) != 0)
+        {
+            return SAI_STATUS_FAILURE;
+        }
     }
 
     bool v4_is_up = false, v6_is_up = false;
@@ -2441,14 +2777,20 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
 
     if (attr_type_v4 != NULL || attr_type_v6 != NULL)
     {
-        if (!state.interface_created && program_interface)
+        if (restore && program_interface)
         {
-            if (interface_set_state(state.hwif.c_str(), v4_is_up || v6_is_up) != 0)
+            const bool previous_admin_up = previous_state.admin_up;
+
+            if (txn.run("admin state of " + hwif,
+                        [&]() { return interface_set_state(hwif.c_str(), v4_is_up || v6_is_up); },
+                        [hwif, previous_admin_up]()
+                        {
+                            return interface_set_state(hwif.c_str(), previous_admin_up);
+                        }) != 0)
             {
-                SWSS_LOG_ERROR("Failed to set RIF admin state for %s", state.hwif.c_str());
+                SWSS_LOG_ERROR("Failed to set RIF admin state for %s", hwif.c_str());
                 return SAI_STATUS_FAILURE;
             }
-            state.admin_changed = true;
             // Replay child requests only after this parent CREATE commits.
             state.resync_children = v4_is_up || v6_is_up;
             return SAI_STATUS_SUCCESS;
@@ -2583,7 +2925,17 @@ sai_status_t SwitchVpp::vpp_update_router_interface(
                      sai_serialize_object_id(object_id), attr_loopback);
     }
 
-    bool v4_is_up = false, v6_is_up = false;
+    auto storedAdminState = [this, object_id](sai_attr_id_t id) {
+        sai_attribute_t stored{};
+        stored.id = id;
+        return get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, object_id, 1, &stored) !=
+            SAI_STATUS_SUCCESS || stored.value.booldata;
+    };
+
+    bool previous_v4 = storedAdminState(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE);
+    bool previous_v6 = storedAdminState(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE);
+    bool v4_is_up = previous_v4;
+    bool v6_is_up = previous_v6;
 
     auto attr_type_v4 = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE, attr_count, attr_list);
 
@@ -2600,7 +2952,135 @@ sai_status_t SwitchVpp::vpp_update_router_interface(
 
     if (attr_type_v4 != NULL || attr_type_v6 != NULL)
     {
-        return vpp_set_interface_state(obj_id, vlan_id, (v4_is_up || v6_is_up));
+        std::string hwif;
+        bool v6_changed = attr_type_v6 != NULL && previous_v6 != v6_is_up;
+        bool v6_programmed = false;
+
+        if (attr_type_v6 != NULL)
+        {
+            hwif = m_ifaceRegistry.resolveHwIfName(obj_id, vlan_id);
+            if (hwif.empty())
+            {
+                return SAI_STATUS_FAILURE;
+            }
+
+            if (v6_changed && v6_is_up)
+            {
+                /* A LAG RIF created IPv6-admin-down did not initialize the
+                 * bond MAC on CREATE. Do it before taking the first IPv6 lock:
+                 * VPP derives the link-local address once and will not rebuild
+                 * it after a later MAC change. SUB_PORT RIFs deliberately do
+                 * not rewrite their shared parent bond. */
+                if (ot == SAI_OBJECT_TYPE_LAG &&
+                        rif_type == SAI_ROUTER_INTERFACE_TYPE_PORT)
+                {
+                    sai_attribute_t mac{};
+                    mac.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
+                    if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, object_id, 1, &mac) !=
+                            SAI_STATUS_SUCCESS)
+                    {
+                        mac.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+                        CHECK_STATUS(get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &mac));
+                    }
+
+                    if (sw_interface_set_mac(hwif.c_str(), mac.value.mac) != 0)
+                    {
+                        SWSS_LOG_ERROR("Failed to set MAC %s on %s before enabling IPv6",
+                                sai_serialize_mac(mac.value.mac).c_str(), hwif.c_str());
+                        return SAI_STATUS_FAILURE;
+                    }
+                }
+
+                CHECK_STATUS(vpp_rif_ip6_enable_disable(hwif, true));
+                v6_programmed = true;
+            }
+
+            if (vpp_dhcp6_mroute(hwif.c_str(), v6_is_up && m_dhcp6_trap_active) != 0)
+            {
+                if (v6_programmed &&
+                        vpp_rif_ip6_enable_disable(hwif, false) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif.c_str());
+                }
+                return SAI_STATUS_FAILURE;
+            }
+
+            if (v6_changed && !v6_is_up)
+            {
+                if (vpp_rif_ip6_enable_disable(hwif, false) != SAI_STATUS_SUCCESS)
+                {
+                    if (previous_v6 && m_dhcp6_trap_active &&
+                            vpp_dhcp6_mroute(hwif.c_str(), true) != 0)
+                    {
+                        SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif.c_str());
+                    }
+                    return SAI_STATUS_FAILURE;
+                }
+                v6_programmed = true;
+            }
+        }
+
+        sai_status_t admin_status = vpp_set_interface_state(obj_id, vlan_id, (v4_is_up || v6_is_up));
+
+        if (admin_status != SAI_STATUS_SUCCESS)
+        {
+            if (v6_programmed)
+            {
+                if (vpp_rif_ip6_enable_disable(hwif, previous_v6) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif.c_str());
+                }
+                if (vpp_dhcp6_mroute(hwif.c_str(), previous_v6 && m_dhcp6_trap_active) != 0)
+                {
+                    SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif.c_str());
+                }
+            }
+            return admin_status;
+        }
+
+        auto restoreProgramming = [&]() {
+            vpp_set_interface_state(obj_id, vlan_id, previous_v4 || previous_v6);
+            if (v6_programmed)
+            {
+                vpp_rif_ip6_enable_disable(hwif, previous_v6);
+                vpp_dhcp6_mroute(hwif.c_str(), previous_v6 && m_dhcp6_trap_active);
+            }
+        };
+
+        const std::string sid = sai_serialize_object_id(object_id);
+        bool v4_persisted = false;
+
+        if (attr_type_v4 != NULL)
+        {
+            sai_status_t persist_status = set_internal(
+                    SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_type_v4);
+            if (persist_status != SAI_STATUS_SUCCESS)
+            {
+                restoreProgramming();
+                return persist_status;
+            }
+            v4_persisted = true;
+        }
+
+        if (attr_type_v6 != NULL)
+        {
+            sai_status_t persist_status = set_internal(
+                    SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_type_v6);
+            if (persist_status != SAI_STATUS_SUCCESS)
+            {
+                if (v4_persisted)
+                {
+                    sai_attribute_t previous_attr{};
+                    previous_attr.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+                    previous_attr.value.booldata = previous_v4;
+                    set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, &previous_attr);
+                }
+                restoreProgramming();
+                return persist_status;
+            }
+        }
+
+        return SAI_STATUS_SUCCESS;
     } else {
         return SAI_STATUS_SUCCESS;
     }
@@ -2683,6 +3163,11 @@ sai_status_t SwitchVpp::vpp_remove_router_interface(sai_object_id_t rif_id)
 
     if (rif_type != SAI_ROUTER_INTERFACE_TYPE_SUB_PORT)
     {
+        if (vpp_dhcp6_mroute(hwif_name.c_str(), false) != 0)
+        {
+            return SAI_STATUS_FAILURE;
+        }
+
         // Clear any loopback (hairpin) DROP so a persistent port/LAG whose RIF
         // is removed does not keep dropping if a later RIF is created on it
         // without the attribute. A failed clear is propagated instead of
@@ -2713,9 +3198,25 @@ sai_status_t SwitchVpp::vpp_remove_router_interface(sai_object_id_t rif_id)
          * (returns VNET_API_ERROR_ADDRESS_FOUND_FOR_INTERFACE / -114 otherwise). */
         interface_ip_address_del_all(hwif_name.c_str());
 
-        uint32_t vrf_id = 0;
-        /* For now support is only for ipv4 tables */
-        set_interface_vrf(hwif_name.c_str(), 0, vrf_id, false);
+        /*
+         * Release the IPv6 reference taken by vpp_create_router_interface().
+         * Only the port/LAG RIF needs this: a sub-port and a BVI are torn down
+         * by deleting the VPP interface itself, which drops every lock with
+         * it. The addresses are already gone above, so the only outstanding
+         * references left here are this one and - on a physical port - the one
+         * createHostif() holds, which must survive the RIF remove. Mirror the
+         * create-side default so the count stays balanced for a RIF that was
+         * created IPv6 admin-down.
+         */
+        attr.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+
+        if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_id, 1, &attr) != SAI_STATUS_SUCCESS ||
+            attr.value.booldata)
+        {
+            CHECK_STATUS(vpp_rif_ip6_enable_disable(hwif_name, false));
+        }
+
+        vpp_set_interface_table(hwif_name.c_str(), 0, 0);
 
         return SAI_STATUS_SUCCESS;
     }
@@ -2758,6 +3259,11 @@ sai_status_t SwitchVpp::vpp_remove_router_interface(sai_object_id_t rif_id)
     std::string sub_hwif = hwif_name + "." + std::to_string(vlan_id);
     std::string sub_tap = tap_name.empty() ? "" : tap_name + "." + std::to_string(vlan_id);
 
+    if (vpp_dhcp6_mroute(sub_hwif.c_str(), false) != 0)
+    {
+        return SAI_STATUS_FAILURE;
+    }
+
     configure_lcp_interface(sub_hwif.c_str(), sub_tap.c_str(), false);
 
     delete_sub_interface(hwif_name.c_str(), vlan_id);
@@ -2779,6 +3285,7 @@ sai_status_t SwitchVpp::createRouterif(
 {
     SWSS_LOG_ENTER();
 
+    auto& txn = VppTransaction::current();
     bool new_binding = m_ifaceRegistry.resolveHwIfByRifOid(object_id).empty();
     RifCreateState state;
     sai_status_t status = SAI_STATUS_SUCCESS;
@@ -2814,6 +3321,16 @@ sai_status_t SwitchVpp::createRouterif(
             status = vpp_update_router_interface(object_id, attr_count, attr_list);
         }
 
+        // recorded before the calls, which can fail after a partial update
+        if (status == SAI_STATUS_SUCCESS && new_binding)
+        {
+            txn.onRollback("RIF binding", [this, object_id]()
+                    {
+                        m_ifaceRegistry.clearRifOid(object_id);
+                        m_rifStatsBaseMap.erase(object_id);
+                        return 0;
+                    });
+        }
         if (status == SAI_STATUS_SUCCESS)
         {
             status = vpp_register_router_interface(object_id, attr_count, attr_list);
@@ -2831,9 +3348,18 @@ sai_status_t SwitchVpp::createRouterif(
         status = create_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, switch_id, attr_count, attr_list);
     }
 
+    // an enclosing scope can still roll back after this CREATE succeeds
+    if (status == SAI_STATUS_SUCCESS)
+    {
+        txn.onRollback("SAI object " + sid, [this, sid]()
+                {
+                    return remove_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid);
+                });
+    }
+
     if (status == SAI_STATUS_SUCCESS && state.resync_children)
     {
-        vpp_resync_sub_interface_admin_state(state.hwif);
+        deferSubInterfaceAdminUp(vpp_resync_sub_interface_admin_state(state.hwif));
     }
 
     if (status == SAI_STATUS_SUCCESS)
@@ -2844,18 +3370,12 @@ sai_status_t SwitchVpp::createRouterif(
         {
             m_nat.setRouterInterfaceZone(object_id, attr_zone->value.u32);
         }
-    }
 
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        if (new_binding)
+        auto attr_vr = sai_metadata_get_attr_by_id(SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID, attr_count, attr_list);
+
+        if (attr_vr != NULL)
         {
-            m_ifaceRegistry.clearRifOid(object_id);
-            m_rifStatsBaseMap.erase(object_id);
-        }
-        if (rollbackRifCreate(state) != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("Incomplete VPP cleanup after failed RIF create %s", sid.c_str());
+            m_tunnel_mgr.install_pending_decap_host_paths(attr_vr->value.oid);
         }
     }
 
@@ -2881,6 +3401,33 @@ sai_status_t SwitchVpp::removeRouterif(
 
     m_ifaceRegistry.clearRifOid(objectId);
     m_rifStatsBaseMap.erase(objectId);
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::createVrf(
+        _In_ sai_object_id_t object_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+{
+    SWSS_LOG_ENTER();
+
+    auto sid = sai_serialize_object_id(object_id);
+
+    CHECK_STATUS(create_internal(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sid, switch_id, attr_count, attr_list));
+
+    if (m_switchConfig->m_useTapDevice == true)
+    {
+        sai_status_t status = vpp_create_vrf_table(object_id);
+
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            remove_internal(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sid);
+
+            return status;
+        }
+    }
 
     return SAI_STATUS_SUCCESS;
 }

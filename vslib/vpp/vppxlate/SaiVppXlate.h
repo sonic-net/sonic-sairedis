@@ -120,6 +120,9 @@ _Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
         uint16_t dstport_or_icmpcode_last;
         uint8_t tcp_flags_mask;
         uint8_t tcp_flags_value;
+        /* Masked VLAN membership match; a zero mask matches any VLAN. */
+        uint16_t outer_vlan_id;
+        uint16_t outer_vlan_id_mask;
         uint32_t mirror_action;
         /*
          * Match only packets received on this interface. Empty for any, which
@@ -504,6 +507,7 @@ typedef enum {
     extern int delete_loopback(const char *hwif_name, uint32_t instance);
     extern int get_sw_if_idx(const char *ifname);
     extern int create_sub_interface(const char *hwif_name, uint32_t sub_id, uint16_t vlan_id);
+    extern int create_vlan_sub_interface(const char *hwif_name, uint32_t sub_id, uint16_t vlan_id);
     extern int delete_sub_interface(const char *hwif_name, uint32_t sub_id);
     extern int set_interface_vrf(const char *hwif_name, uint32_t sub_id, uint32_t vrf_id, bool is_ipv6);
     extern int get_interface_vrf(const char *hwif_name, bool is_ipv6, uint32_t *vrf_id);
@@ -519,6 +523,7 @@ typedef enum {
     extern int get_interface_mpls_enabled(const char *hwif_name, bool *enabled);
     extern int interface_set_state_by_index (uint32_t sw_if_index, bool is_up);
     extern int interface_set_promiscuous (const char *hwif_name, bool enable);
+    extern int sw_interface_set_ip_directed_broadcast (const char *hwif_name, bool enable);
     extern int hw_interface_set_mtu(const char *hwif_name, uint32_t mtu);
     extern int sw_interface_set_mtu(const char *hwif_name, uint32_t mtu);
     extern int sw_interface_set_mtu_all(const char *hwif_name, const uint32_t mtu[4]);
@@ -526,6 +531,10 @@ typedef enum {
     extern int sw_interface_set_mac(const char *hwif_name, uint8_t *mac_address);
     extern int sw_interface_set_mac_by_index(uint32_t sw_if_index, uint8_t *mac_address);
     extern int sw_interface_ip6_enable_disable(const char *hwif_name, bool enable);
+    extern int sw_interface_feature_enable_disable(const char *hwif_name, const char *arc_name,
+                                                   const char *feature_name, bool enable);
+    extern int ip6_mroute_local_add_del(uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
+                                        const char *accept_hwif, bool with_local_path, bool is_add);
     extern int ip_vrf_add(uint32_t vrf_id, const char *vrf_name, bool is_ipv6);
     extern int ip_vrf_del(uint32_t vrf_id, const char *vrf_name, bool is_ipv6);
 
@@ -543,6 +552,8 @@ typedef enum {
     extern int vpp_sonic_ext_egress_mirror_enable_disable(bool enable);
     extern int vpp_sonic_ext_mirror_encap_fixup_enable_disable(uint32_t sw_if_index,
 				      uint16_t gre_protocol, uint8_t ttl, bool enable);
+    /* Fixed outer TTL / hop limit of a tunnel's encap (SAI pipe TTL model), 0 = none */
+    extern int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl);
 
     /* CoPP policer: create/replace, delete, and read counters for a VPP
      * native policer backing a SAI_OBJECT_TYPE_POLICER. */
@@ -553,6 +564,10 @@ typedef enum {
     /* interface-output-arc ethertype -> policer binding */
     extern int vpp_sonic_ext_copp_ifout_bind(uint16_t ethertype,
             const char *policer_name, bool is_bind, bool match_ip4_ttl_expiring);
+    extern int vpp_sonic_ext_copp_neighbor_miss_bind(
+            const char *policer_name, bool is_bind);
+    extern int vpp_sonic_ext_copp_dhcp_bind(
+            const char *policer_name, bool is_ipv6, bool is_bind);
     extern int vpp_sonic_ext_copp_ip2me_addr_add_del(uint32_t addr, bool is_add);
     extern int vpp_sonic_ext_copp_ip2me_bind(const char *policer_name, bool is_bind);
     extern int vpp_sonic_ext_copp_ip2me_bind_condition(const char *policer_name, uint16_t tcp_port, bool is_bind);
@@ -561,6 +576,15 @@ typedef enum {
 				      bool is_input);
     extern int vpp_acl_interface_unbind(const char *hwif_name, uint32_t acl_index,
 					bool is_input);
+    /* Complete ordered lists, with ingress entries followed by egress entries.
+     * The VPP wire format permits at most 255 indices in total. */
+    extern int vpp_acl_interface_set_acl_list(const char *hwif_name,
+            const uint32_t *ingress_acls, uint32_t ingress_count,
+            const uint32_t *egress_acls, uint32_t egress_count);
+    /* Each output array must hold 255 indices; counts are output-only. */
+    extern int vpp_acl_interface_get_acl_list(const char *hwif_name,
+            uint32_t *ingress_acls, uint32_t *ingress_count,
+            uint32_t *egress_acls, uint32_t *egress_count);
     /*
      * PBH.  profile_index and table_index are allocated by VPP and returned;
      * pass ~0 in *table_index to create a table rather than replace one.
@@ -590,6 +614,8 @@ typedef enum {
     extern int vpp_bridge_domain_add_del(uint32_t bridge_id, bool is_add);
     extern int set_sw_interface_l2_bridge(const char *hwif_name, uint32_t bridge_id, bool l2_enable, uint32_t port_type);
     extern int set_sw_interface_l2_bridge_by_index(uint32_t sw_if_index, uint32_t bridge_id, bool l2_enable, uint32_t port_type);
+    /* shg: split horizon group; a frame is not flooded to members of the group it came from */
+    extern int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridge_id, bool l2_enable, uint32_t port_type, uint8_t shg);
     /* Per-interface ingress feature overrides. Uses the VPP_BD_FLAG_* bit
      * values; ARP_UFWD is not supported by the VPP l2_flags API. */
     extern int set_l2_interface_flags_by_index(uint32_t sw_if_index, vpp_bd_flags_t flags, bool enable);
@@ -598,12 +624,16 @@ typedef enum {
     extern int create_bvi_interface(uint8_t *mac_address, uint32_t instance);
     extern int delete_bvi_interface(const char *hwif_name);
     extern int set_bridge_domain_flags(uint32_t bd_id, vpp_bd_flags_t flag, bool enable);
+    /* Age out the learned MACs of bridge domain bd_id that send nothing for
+     * mac_age minutes (0: never). VPP reports each one as a DELETE MAC event. */
+    extern int vpp_bridge_domain_set_mac_age(uint32_t bd_id, uint8_t mac_age);
     extern int create_bond_interface(uint32_t bond_id, uint32_t mode, uint32_t lb, uint32_t *swif_idx);
     extern int delete_bond_interface(const char *hwif_name);
     extern int create_bond_member(uint32_t bond_sw_if_index, const char *hwif_name, bool is_passive, bool is_long_timeout);
     extern int delete_bond_member(const char * hwif_name);
     extern const char * vpp_get_swif_name(const uint32_t swif_idx);
     extern int l2fib_add_del(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
+    extern int l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
     extern int l2fib_flush_all();
     extern int l2fib_flush_int(const char *hwif_name);
     extern int l2fib_flush_bd(uint32_t bd_id);
@@ -694,6 +724,8 @@ typedef enum {
 
     extern int vpp_sflow_enable_disable(const char *hwif_name, bool enable);
     extern int vpp_sflow_sampling_rate_set(uint32_t sampling_n);
+    extern int vpp_sflow_drop_monitoring_set(bool enable);
+    extern int vpp_sflow_drop_policer_set(const char *policer_name);
 
     extern int vpp_sonic_ext_ip2me_enable_disable(const char *hwif_name, bool enable);
     extern int vpp_iface_loopback_set_action(const char *hwif_name, int action);

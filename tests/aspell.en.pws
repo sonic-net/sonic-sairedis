@@ -179,6 +179,8 @@ destructor
 dev
 didn
 doesn
+dropcounters
+dropstat
 dscp
 ecn
 eg
@@ -261,6 +263,7 @@ mpls
 multicast
 mutex
 mutexes
+Nexthop
 Nvidia
 NVIDIA
 namespace
@@ -321,6 +324,7 @@ saiDiscovery
 sairedis
 saiswitch
 saivs
+saivpp
 sanitycheck
 sc
 scb
@@ -466,7 +470,13 @@ desync
 rebuildable
 jitter
 jittered
+BondEthernet
+PortChannel
 VPP
+EVPN
+VNI
+VTEP
+anycast
 ARGV
 vppxlate
 PBH
@@ -475,9 +485,15 @@ subtree
 iface
 loopback
 resync
+BVI
+bvi
 DHCPv
 LLDP
 cp
 ethertype
 fixup
 nexts
+sFlow
+SVI
+VNIs
+decapsulate

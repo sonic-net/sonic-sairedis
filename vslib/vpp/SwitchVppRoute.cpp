@@ -171,7 +171,8 @@ const char* SwitchVpp::resolveNexthopMemberHwif(
 sai_status_t SwitchVpp::IpRouteAddRemove(
         _In_ const SaiObject* route_obj,
         _In_ bool is_add,
-        _Out_ uint32_t *stats_index)
+        _Out_ uint32_t *stats_index,
+        _In_ bool replace)
 {
     SWSS_LOG_ENTER();
 
@@ -286,8 +287,9 @@ sai_status_t SwitchVpp::IpRouteAddRemove(
         // remove (is_multipath=0) would clobber that coexisting route. Removing only
         // this path leaves any other contributor intact, and is equivalent to a
         // whole-prefix delete when this is the only path. ECMP (nmembers>1) is
-        // already path-based on both add and remove.
-        ip_route->is_multipath = (nxthop_group->nmembers > 1) || !is_add;
+        // already path-based on both add and remove, except for a replacing add,
+        // which swaps the route's paths for this set in one step.
+        ip_route->is_multipath = !is_add || (!replace && nxthop_group->nmembers > 1);
 
         nexthop_grp_member_t *nxt_grp_member;
 
@@ -667,15 +669,22 @@ sai_status_t SwitchVpp::addIpRoute(
         m_routeStatsIndexMap[serializedObjectId] = stats_index;
     }
 
-    status = setRouteCounterBinding(serializedObjectId, counter_oid);
-    if (status != SAI_STATUS_SUCCESS)
+    // A route being created has no committed COUNTER_ID relationship yet, so a
+    // NULL binding is already the state. Calling setRouteCounterBinding() here
+    // would only unbind, and its lookup of the not-yet-created route logs a
+    // spurious "not found" for every counter-less route.
+    if (counter_oid != SAI_NULL_OBJECT_ID)
     {
-        m_routeStatsIndexMap.erase(serializedObjectId);
-        if (removeProgrammedRoute() != SAI_STATUS_SUCCESS)
+        status = setRouteCounterBinding(serializedObjectId, counter_oid);
+        if (status != SAI_STATUS_SUCCESS)
         {
-            return SAI_STATUS_FAILURE;
+            m_routeStatsIndexMap.erase(serializedObjectId);
+            if (removeProgrammedRoute() != SAI_STATUS_SUCCESS)
+            {
+                return SAI_STATUS_FAILURE;
+            }
+            return status;
         }
-        return status;
     }
 
     status = create_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, switch_id, attr_count, attr_list);
@@ -699,18 +708,41 @@ sai_status_t SwitchVpp::addIpRoute(
     return SAI_STATUS_SUCCESS;
 }
 
+// The route attributes IpRouteAddRemove() programs into VPP: the packet action
+// (FORWARD when unset) and the next hop (SAI_NULL_OBJECT_ID when unset).
+static void getRouteForwarding(
+        _In_ const SaiObject* route_obj,
+        _Out_ sai_int32_t &packet_action,
+        _Out_ sai_object_id_t &next_hop)
+{
+    SWSS_LOG_ENTER();
+
+    sai_attribute_t attr = {};
+
+    attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+    packet_action = route_obj->get_attr(attr) == SAI_STATUS_SUCCESS ?
+        attr.value.s32 : SAI_PACKET_ACTION_FORWARD;
+
+    attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    next_hop = route_obj->get_attr(attr) == SAI_STATUS_SUCCESS ?
+        attr.value.oid : SAI_NULL_OBJECT_ID;
+}
+
 sai_status_t SwitchVpp::updateIpRoute(
         _In_ const std::string &serializedObjectId,
         _In_ const sai_attribute_t *attr)
 {
     SWSS_LOG_ENTER();
 
+    // Puts the old route back in VPP. A replaced route is swapped back in one
+    // step too, so the prefix keeps its paths.
     auto rollbackRoute = [&](
             const SaiObject* old_route_obj,
             const SaiObject* new_route_obj,
-            uint32_t old_stats_index) -> sai_status_t
+            uint32_t old_stats_index,
+            bool replace) -> sai_status_t
     {
-        if (new_route_obj)
+        if (new_route_obj && !replace)
         {
             auto delete_status = IpRouteAddRemove(new_route_obj, false, NULL);
             if (delete_status != SAI_STATUS_SUCCESS)
@@ -723,7 +755,7 @@ sai_status_t SwitchVpp::updateIpRoute(
         }
 
         uint32_t rollback_stats_index = UINT32_MAX;
-        auto rollback_status = IpRouteAddRemove(old_route_obj, true, &rollback_stats_index);
+        auto rollback_status = IpRouteAddRemove(old_route_obj, true, &rollback_stats_index, replace);
         if (rollback_status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("failed to rollback route %s, status %d",
@@ -796,6 +828,26 @@ sai_status_t SwitchVpp::updateIpRoute(
             return SAI_STATUS_FAILURE;
         }
 
+        sai_int32_t old_action, new_action;
+        sai_object_id_t old_next_hop, new_next_hop;
+        getRouteForwarding(route_db_obj.get(), old_action, old_next_hop);
+        getRouteForwarding(&route_mod_obj, new_action, new_next_hop);
+
+        // IpRouteAddRemove() programs only the packet action and, for FORWARD,
+        // the next hop. A set that changes neither, like the
+        // PACKET_ACTION=FORWARD orchagent sets before each default route next
+        // hop change, leaves VPP alone. A route to a port still goes through
+        // the delete and add, as IpRouteAddRemove() programs it only when its
+        // FORWARD is set explicitly.
+        if (old_action == new_action &&
+            (old_action != SAI_PACKET_ACTION_FORWARD ||
+             (old_next_hop == new_next_hop &&
+              RealObjectIdManager::objectTypeQuery(old_next_hop) != SAI_OBJECT_TYPE_PORT)))
+        {
+            SWSS_LOG_INFO("route %s forwarding is unchanged", serializedObjectId.c_str());
+            return set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
+        }
+
         sai_object_id_t counter_oid = getRouteBoundCounter(serializedObjectId);
         std::map<sai_stat_id_t, uint64_t> old_counter_stats;
         bool has_old_counter_stats = false;
@@ -809,6 +861,35 @@ sai_status_t SwitchVpp::updateIpRoute(
             has_old_counter_stats = true;
         }
 
+        // Whether IpRouteAddRemove() programs a FORWARD route through this next
+        // hop or next hop group as VPP paths.
+        auto has_paths = [this](sai_object_id_t next_hop) {
+            nexthop_grp_config_t *nxthop_group = NULL;
+            sai_status_t status = SAI_STATUS_FAILURE;
+            switch (RealObjectIdManager::objectTypeQuery(next_hop))
+            {
+                case SAI_OBJECT_TYPE_NEXT_HOP:
+                    status = IpRouteNexthopEntry(next_hop, &nxthop_group);
+                    break;
+                case SAI_OBJECT_TYPE_NEXT_HOP_GROUP:
+                    status = IpRouteNexthopGroupEntry(next_hop, &nxthop_group);
+                    break;
+                default:
+                    break;
+            }
+            free(nxthop_group);
+            return status == SAI_STATUS_SUCCESS;
+        };
+
+        // A FORWARD route moving to another next hop or ECMP group gets its VPP
+        // paths swapped in one step. Withdrawing the route first leaves the
+        // prefix without paths until the add, and its packets fall through to
+        // the covering route, or are dropped for the default route.
+        const bool replace = old_action == SAI_PACKET_ACTION_FORWARD &&
+            new_action == SAI_PACKET_ACTION_FORWARD &&
+            has_paths(old_next_hop) && has_paths(new_next_hop);
+
+        if (!replace)
         {
             auto status = IpRouteAddRemove(route_db_obj.get(), false, NULL);
             if (status != SAI_STATUS_SUCCESS)
@@ -818,10 +899,15 @@ sai_status_t SwitchVpp::updateIpRoute(
             m_routeStatsIndexMap.erase(serializedObjectId);
         }
 
-        auto status = IpRouteAddRemove(&route_mod_obj, true, &stats_index);
+        auto status = IpRouteAddRemove(&route_mod_obj, true, &stats_index, replace);
         if (status != SAI_STATUS_SUCCESS)
         {
-            auto rollback_status = rollbackRoute(route_db_obj.get(), NULL, old_stats_index);
+            // A failed replace leaves VPP with the old paths.
+            if (replace)
+            {
+                return status;
+            }
+            auto rollback_status = rollbackRoute(route_db_obj.get(), NULL, old_stats_index, false);
             if (rollback_status != SAI_STATUS_SUCCESS)
             {
                 return rollback_status;
@@ -835,7 +921,7 @@ sai_status_t SwitchVpp::updateIpRoute(
         }
         else if (counter_oid != SAI_NULL_OBJECT_ID)
         {
-            auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index);
+            auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index, replace);
             if (rollback_status != SAI_STATUS_SUCCESS)
             {
                 return rollback_status;
@@ -845,14 +931,18 @@ sai_status_t SwitchVpp::updateIpRoute(
             return SAI_STATUS_NOT_SUPPORTED;
         }
 
+        // A route replaced in place keeps its VPP counters, so a bound counter
+        // keeps its base. Rebasing it would drop what VPP counted meanwhile.
+        const bool kept_counters = replace && stats_index == old_stats_index;
+
         std::map<sai_stat_id_t, uint64_t> new_counter_base;
         bool has_new_counter_base = false;
-        if (counter_oid != SAI_NULL_OBJECT_ID)
+        if (counter_oid != SAI_NULL_OBJECT_ID && !kept_counters)
         {
             status = getRouteCounterStats(counter_oid, new_counter_base);
             if (status != SAI_STATUS_SUCCESS)
             {
-                auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index);
+                auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index, replace);
                 if (rollback_status != SAI_STATUS_SUCCESS)
                 {
                     return rollback_status;
@@ -865,7 +955,7 @@ sai_status_t SwitchVpp::updateIpRoute(
         status = set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
         if (status != SAI_STATUS_SUCCESS)
         {
-            auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index);
+            auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index, replace);
             if (rollback_status != SAI_STATUS_SUCCESS)
             {
                 return rollback_status;

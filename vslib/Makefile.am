@@ -85,6 +85,7 @@ libSaiVS_a_SOURCES +=\
 					  vpp/VppInterfaceRegistry.cpp \
 					  vpp/SwitchVpp.cpp \
 					  vpp/SwitchVppAcl.cpp \
+					  vpp/SwitchVppAclRules.cpp \
 					  vpp/SwitchVppPbh.cpp \
 					  vpp/SwitchVppTrim.cpp \
 					  vpp/SwitchVppPolicer.cpp \
@@ -102,7 +103,9 @@ libSaiVS_a_SOURCES +=\
 					  vpp/SwitchVppSflow.cpp \
 					  vpp/SwitchVppNat.cpp \
 					  vpp/SwitchVppMpls.cpp \
+					  vpp/SwitchVppDebugCounter.cpp \
 					  vpp/TunnelManager.cpp \
+					  vpp/VppTransaction.cpp \
 					  vpp/SaiVppLog.cpp \
 					  vpp/vppxlate/SaiVppXlate.c \
 					  vpp/vppxlate/SaiVppStats.c \

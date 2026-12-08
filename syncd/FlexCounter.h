@@ -41,6 +41,8 @@ struct PortPhySerdesAttributeData {
 
 namespace syncd
 {
+    class VirtualOidTranslator;
+
     class BaseCounterContext
     {
     public:
@@ -97,6 +99,9 @@ namespace syncd
 
         virtual bool hasObject() const = 0;
 
+        virtual void getObjectVids(
+                _Out_ std::set<sai_object_id_t> &vids) const = 0;
+
     protected:
         std::string m_name;
         std::string m_instanceId;
@@ -124,8 +129,8 @@ namespace syncd
                     _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
                     _In_ const std::string& dbCounters,
                     _In_ const bool noDoubleCheckBulkCapability=false,
-                    _In_ bool isTcpConn=false,
-                    _In_ bool authenticate=false);
+                    _In_ const std::shared_ptr<VirtualOidTranslator>& translator = nullptr,
+                    _In_ bool authenticate = false);
 
             virtual ~FlexCounter();
 
@@ -148,6 +153,11 @@ namespace syncd
 
             void removeCounter(
                     _In_ sai_object_id_t vid);
+
+            /**
+             * @brief Get VIDs of all objects that are polled by this instance.
+             */
+            std::set<sai_object_id_t> getCounterVids();
 
             bool isEmpty();
 
@@ -238,6 +248,8 @@ namespace syncd
             std::shared_ptr<sairedis::SaiInterface> m_vendorSai;
 
             std::string m_dbCounters;
+
+            std::shared_ptr<VirtualOidTranslator> m_translator;
 
             bool m_isTcpConn;
 

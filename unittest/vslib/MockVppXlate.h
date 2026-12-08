@@ -3,9 +3,11 @@
 #include "vpp/SwitchVpp.h"
 #include "vpp/vppxlate/SaiIntfStats.h"
 #include "vpp/vppxlate/SaiAclStats.h"
+#include "vpp/vppxlate/SaiRouteStats.h"
 
 #include <array>
 #include <chrono>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <set>
@@ -19,6 +21,14 @@ struct VppCall
     uint32_t id;
     uint32_t sub_id;
     bool flag;
+};
+
+struct VppRouteCall
+{
+    bool isAdd;
+    bool isMultipath;
+    uint32_t nextHopCount;
+    std::vector<std::string> nextHops;
 };
 
 /**
@@ -64,6 +74,13 @@ struct VppRuleStatsCall
     uint32_t rule_index;
 };
 
+struct VppAclListCall
+{
+    std::string hwif_name;
+    std::vector<uint32_t> ingress;
+    std::vector<uint32_t> egress;
+};
+
 /**
  * @brief One vpp_classify_session_add() call: the node a frame the session
  * matches goes to, and its match, which tells what it is for.
@@ -75,6 +92,25 @@ struct VppClassifySession
     std::vector<uint8_t> match;
 };
 
+struct VppAclListResult
+{
+    int result;
+    bool commitOnError;
+};
+
+struct VppCoppNeighborMissBindCall
+{
+    std::string policerName;
+    bool isBind;
+};
+
+struct VppCoppDhcpBindCall
+{
+    std::string policerName;
+    bool isIpv6;
+    bool isBind;
+};
+
 struct VppMock
 {
     bool loopbackEnabled = false;
@@ -82,8 +118,11 @@ struct VppMock
     unsigned int loopbackCalls = 0;
     int loopbackAction = -1;
     int loopbackResult = 0;
+    // The interfaces VPP fails to set a loopback packet action on, with that action
+    std::set<std::pair<std::string, int>> loopbackFailures;
     int featureResult = 0;
     unsigned int featureCalls = 0;
+    int featureEnableResult = 0;
     int statsResult = 0;
     int lcpResult = 0;
     unsigned int statsCalls = 0;
@@ -95,8 +134,11 @@ struct VppMock
     int kernelLinkResult = 0;
     std::vector<std::string> kernelCommands;
     std::set<std::string> kernelInterfaces;
+    std::function<int(const std::string&, std::string&)> execHook;
     int getVrfResult = 0;
     int setVrfResult = 0;
+    // fail only IPv6 binds with setVrfResult, after IPv4 succeeds
+    bool setVrfFailsIpv6Only = false;
     unsigned int vrfSetCalls = 0;
     uint32_t nextSwIfIndex = 200;
     int settingsResult = 0;
@@ -107,6 +149,33 @@ struct VppMock
     int mplsResult = 0;
     int adminResult = 0;
     int deleteResult = 0;
+    // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
+    int vrfDelResult = 0;
+    bool vrfDelFailsIpv6 = false;
+    // sw_interface_ip6_enable_disable() result, and the per-interface lock count
+    // VPP keeps for IPv6 (ip6_link_t.il_locks), so a test can check that the
+    // enables a RIF takes are released again.
+    int ip6EnableResult = 0;
+    std::map<std::string, int> ip6Locks;
+    // sw_interface_set_mac() result, and the MAC each interface carries.
+    int macResult = 0;
+    std::map<std::string, std::string> macs;
+    // sw_interface_set_ip_directed_broadcast() result, for the ref-counted
+    // directed-broadcast flag of the sub-net broadcast neighbors.
+    int directedBcastResult = 0;
+    uint32_t routeStatsIndex = 42;
+    std::vector<int> routeResults;
+    // Results returned by ip_route_add_del(), consumed in call order.
+    std::vector<int> ipRouteResults;
+    std::vector<VppRouteCall> routeCalls;
+    // Run by ip_route_add_del_get_stats(), e.g. to count packets while a route
+    // is being updated.
+    std::function<void()> routeHook;
+    // Route counters per stats index, for vpp_route_stats_query() and
+    // vpp_route_stats_dump_all().
+    std::map<uint32_t, vpp_route_stats_t> routeStats;
+    // Active FIB next hop sw_if_index list per (table, prefix)
+    std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
 
     // sonic-ext features reported as enabled. "iface-loopback" keeps its own
     // flag because the loopback tests predate this set.
@@ -118,6 +187,12 @@ struct VppMock
     std::map<std::string, uint32_t> nodeNexts;
     uint32_t nextClassifyTable = 0;
     std::vector<VppClassifySession> classifySessions;
+
+    // Semantic trap rows supplied by sonic_ext_copp.api.
+    int coppNeighborMissBindResult = 0;
+    int coppDhcpBindResult = 0;
+    std::vector<VppCoppNeighborMissBindCall> coppNeighborMissBindCalls;
+    std::vector<VppCoppDhcpBindCall> coppDhcpBindCalls;
 
     // Policy Based Hashing.
     int pbhProfileResult = 0;
@@ -135,19 +210,37 @@ struct VppMock
     std::vector<uint32_t> pbhTableDels;
     std::vector<VppPbhAttachCall> pbhAttachCalls;
     std::vector<VppRuleStatsCall> ruleStatsCalls;
+    int aclListResult = 0;
+    int aclListReadResult = 0;
+    std::vector<VppAclListResult> aclListResults;
+    std::vector<VppAclListCall> aclListCalls;
+    std::vector<bool> aclListAdminUp;
+    std::map<std::string, VppAclListCall> aclLists;
 
+    // IPv4 and IPv6 table of each interface; VPP binds the families separately
     std::map<std::string, uint32_t> interfaceVrfs;
+    std::map<std::string, uint32_t> interfaceVrfs6;
     std::set<uint32_t> vrfTables;
     std::map<std::string, vpp_interface_stats_t> interfaceStats;
     std::map<std::string, int> actions;
     std::set<std::string> interfaces;
+    std::set<std::string> missingInterfaces;
     std::set<std::string> lcpPairs;
     std::set<std::string> bridgePorts;
+    // VPP's bridge domains: the interfaces in each, a VLAN's bridge virtual
+    // interface included, and the MAC age set on each (none: 0, VPP's default).
+    // A bridge domain exists from its first interface until it is deleted.
+    std::map<uint32_t, std::set<std::string>> bdMembers;
+    std::map<uint32_t, uint8_t> bdMacAges;
+    // the bridge domains VPP fails to set the MAC age of
+    std::set<uint32_t> macAgeFailures;
     std::vector<VppCall> calls;
     std::map<std::string, bool> adminUp;
     std::map<std::string, std::array<uint32_t, 4>> mtus;
     std::map<std::string, unsigned int> mplsReferences;
     int l2fibDumpResult = 0;
+    // the next dumps that fail, before l2fibDumpResult applies
+    unsigned int l2fibDumpFailures = 0;
     unsigned int l2fibDumpCalls = 0;
     std::vector<vpp_l2fib_entry_t> l2fib;
     // Link state VPP reports, by interface name. Missing is down.
@@ -158,6 +251,26 @@ struct VppMock
     bool natSupported = true;
     // NAT sessions VPP reports, by inside address (network order)
     std::map<uint32_t, std::vector<vpp_nat44_session_t>> natSessions;
+    // sw_if_index vpp_get_swif_idx_by_name() returns for these names; any
+    // other name gets the next nextSwIfIndex
+    std::map<std::string, uint32_t> swIfIndexByName;
+    // /sonic-ext/drop-reason/<reason> counters: reason -> sw_if_index ->
+    // one value per VPP thread
+    std::map<std::string, std::map<uint32_t, std::vector<uint64_t>>> dropReasonStats;
+    int dropReasonDumpResult = 0;
+    unsigned int dropReasonDumpCalls = 0;
+    // Names of the interfaces the mock creates, by sw_if_index: IP-in-IP tunnels
+    std::map<uint32_t, std::string> swifNames;
+    // vpp_ipip_tunnel_del() result: on failure, VPP keeps the tunnel
+    int ipipDelResult = 0;
+    // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
+    int findByIpResult = -1;
+    // Encap TTL of the interfaces that have one, by name
+    std::map<std::string, uint8_t> encapTtls;
+    // The interfaces VPP fails to set an encap TTL on, with that TTL
+    std::set<std::pair<std::string, int>> encapTtlFailures;
+    // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
+    std::map<std::string, uint8_t> ipipFlags;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;

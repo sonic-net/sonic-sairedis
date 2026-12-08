@@ -11,12 +11,12 @@ FlexCounterManager::FlexCounterManager(
         _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
         _In_ const std::string& dbCounters,
         _In_ const std::string& supportingBulkInstances,
-        _In_ bool isTcpConn,
+        _In_ const std::shared_ptr<VirtualOidTranslator>& translator,
         _In_ bool authenticate):
     m_vendorSai(vendorSai),
     m_dbCounters(dbCounters),
+    m_translator(translator),
     m_supportingBulkGroups(supportingBulkInstances),
-    m_isTcpConn(isTcpConn),
     m_authenticate(authenticate)
 {
     SWSS_LOG_ENTER();
@@ -34,8 +34,8 @@ std::shared_ptr<FlexCounter> FlexCounterManager::getInstance(
     if (m_flexCounters.count(instanceId) == 0)
     {
         bool supportingBulk = (m_supportingBulkGroups.find(instanceId) != std::string::npos);
-        auto counter = std::make_shared<FlexCounter>(instanceId, m_vendorSai, m_dbCounters, supportingBulk,
-                                                     m_isTcpConn, m_authenticate);
+        auto counter = std::make_shared<FlexCounter>(
+                instanceId, m_vendorSai, m_dbCounters, supportingBulk, m_translator, m_authenticate);
 
         m_flexCounters[instanceId] = counter;
     }
@@ -142,3 +142,40 @@ void FlexCounterManager::removeCounter(
     }
 }
 
+std::vector<std::pair<std::string, sai_object_id_t>> FlexCounterManager::removeCounters(
+        _In_ const std::function<bool(sai_object_id_t)>& shouldRemove)
+{
+    SWSS_LOG_ENTER();
+
+    std::map<std::string, std::shared_ptr<FlexCounter>> flexCounters;
+
+    {
+        MUTEX;
+
+        flexCounters = m_flexCounters;
+    }
+
+    std::vector<std::pair<std::string, sai_object_id_t>> removed;
+
+    for (auto& kv: flexCounters)
+    {
+        auto& fc = kv.second;
+
+        for (auto vid: fc->getCounterVids())
+        {
+            if (shouldRemove(vid))
+            {
+                fc->removeCounter(vid);
+
+                removed.emplace_back(kv.first, vid);
+            }
+        }
+
+        if (fc->isDiscarded())
+        {
+            removeInstance(kv.first);
+        }
+    }
+
+    return removed;
+}
