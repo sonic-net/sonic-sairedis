@@ -18,6 +18,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 
+#include <cerrno>
 #include <list>
 #include <vector>
 #include <tuple>
@@ -438,11 +439,11 @@ sai_status_t SwitchVpp::acl_rule_field_update(
         break;
 
     case SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION:
-        // MIRROR action is sticky: if a prior MIRROR_INGRESS/EGRESS already set the
-        // rule to PERMIT_MIRROR, do not let PACKET_ACTION clobber it (attribute order
-        // is not guaranteed). The mirror-action path forwards the original packet
-        // regardless, so the combination behaves as "forward + clone".
-        if (rule->action != VPP_ACL_ACTION_PERMIT_MIRROR) {
+        // MIRROR action is sticky: if a prior MIRROR_INGRESS/EGRESS already made
+        // the rule a mirrored permit, do not let PACKET_ACTION clobber it (attribute
+        // order is not guaranteed). The mirror-action path forwards the original
+        // packet regardless, so the combination behaves as "forward + clone".
+        if (!rule->mirror) {
             acl_rule_set_action(value, rule);
         }
         break;
@@ -463,21 +464,15 @@ sai_status_t SwitchVpp::acl_rule_field_update(
                 SWSS_LOG_ERROR("Mirror session %s not found for ACL mirror action", sai_serialize_object_id(oid).c_str());
                 return SAI_STATUS_FAILURE;
             }
-            if (it->second.sw_if_index > VPP_ACL_MIRROR_SW_IF_INDEX_MASK) {
-                SWSS_LOG_ERROR("Mirror session %s sw_if_index %u exceeds packed-action limit %u",
-                               sai_serialize_object_id(oid).c_str(), it->second.sw_if_index,
-                               VPP_ACL_MIRROR_SW_IF_INDEX_MASK);
-                return SAI_STATUS_INVALID_PARAMETER;
-            }
-            uint32_t mirror_flags =
+            rule->action = VPP_ACL_ACTION_API_PERMIT;
+            rule->mirror = true;
+            rule->mirror_sw_if_index = it->second.sw_if_index;
+            rule->mirror_flags =
                 (attr_id == SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS) ?
                     VPP_ACL_MIRROR_F_DEFERRED : 0;
-            rule->action = VPP_ACL_ACTION_PERMIT_MIRROR;
-            rule->mirror_action = it->second.sw_if_index |
-                (mirror_flags << VPP_ACL_MIRROR_FLAGS_SHIFT);
-            SWSS_LOG_INFO("ACL mirror action set: session %s -> mirror_action 0x%08x stage %s (rule proto so far %d)",
-                          sai_serialize_object_id(oid).c_str(), rule->mirror_action,
-                          mirror_flags ? "egress" : "ingress",
+            SWSS_LOG_INFO("ACL mirror action set: session %s -> sw_if_index %u stage %s (rule proto so far %d)",
+                          sai_serialize_object_id(oid).c_str(), rule->mirror_sw_if_index,
+                          rule->mirror_flags ? "egress" : "ingress",
                           rule->proto);
         }
         break;
@@ -966,15 +961,14 @@ sai_status_t SwitchVpp::fill_acl_rules(
     uint32_t tunterm_rule_index = 0;
     deferred_mirror_count = 0;
 
-    // An IN_PORTS scope is compiled into the rule's in_sw_if_index, which the
-    // ACL plugin compares against sw_if_index[VLIB_RX] only for an ACL bound
-    // inbound; bound outbound the same 5-tuple slot holds sw_if_index[VLIB_TX].
-    // Programming an ingress scope into an egress table would therefore match
-    // the egress port while still reporting the ingress port that was asked for.
+    // An IN_PORTS scope is compiled into the rule's sonic_ext IN_PORT
+    // extension, which VPP accepts only on an ACL bound inbound: bound outbound
+    // there is no ingress interface to compare, and the binding is rejected.
+    // An egress table therefore drops its IN_PORTS entries, and a deferred
+    // mirror becomes an immediate one, so its other entries still program.
     //
-    // Resolved lazily, and only for an entry that actually carries IN_PORTS, so
-    // a table with no scoped entry keeps behaving exactly as it did before this
-    // feature.  An unreadable stage is treated as not-egress: the attribute is
+    // Resolved lazily, and only for an entry that needs it, so a table with no
+    // such entry keeps behaving exactly as it did before this feature.  An unreadable stage is treated as not-egress: the attribute is
     // MANDATORY_ON_CREATE on a table we are in the middle of programming, so
     // this should be unreachable, and failing here would take the whole table
     // down for a check that is only a guard.
@@ -1102,14 +1096,20 @@ sai_status_t SwitchVpp::fill_acl_rules(
                 }
             }
 
-            if (rule.action == VPP_ACL_ACTION_PERMIT_MIRROR) {
+            if (rule.mirror) {
+                // A deferred clone is taken on interface-output for an ingress
+                // binding; VPP rejects it on an egress binding, where the ACL
+                // node already sees the post-rewrite packet and an immediate
+                // clone gives the same copy.
+                if ((rule.mirror_flags & VPP_ACL_MIRROR_F_DEFERRED) && table_is_egress()) {
+                    rule.mirror_flags &= ~VPP_ACL_MIRROR_F_DEFERRED;
+                }
                 SWSS_LOG_INFO("Mirror ACL rule built (ace index %u, priority %u): proto=%d, "
-                              "src_af=%d, dst_af=%d, mirror_action=0x%08x",
+                              "src_af=%d, dst_af=%d, mirror sw_if_index=%u flags=0x%x",
                               ace.index, ace.priority, rule.proto,
                               rule.src_prefix.sa_family, rule.dst_prefix.sa_family,
-                              rule.mirror_action);
-                if ((rule.mirror_action >> VPP_ACL_MIRROR_FLAGS_SHIFT) &
-                    VPP_ACL_MIRROR_F_DEFERRED) {
+                              rule.mirror_sw_if_index, rule.mirror_flags);
+                if (rule.mirror_flags & VPP_ACL_MIRROR_F_DEFERRED) {
                     deferred_mirror_count++;
                 }
             }
@@ -1154,16 +1154,16 @@ sai_status_t SwitchVpp::fill_acl_rules(
 
                 if (table_is_egress()) {
                     /*
-                     * The scope would silently become an egress one here, so
-                     * emit no rule for this entry rather than a rule that
-                     * enforces something other than what was asked for. The
+                     * VPP rejects an IN_PORT rule on an egress binding, which
+                     * would fail the whole table, so emit no rule for this
+                     * entry rather than one that cannot be bound. The
                      * rest of the table still programs: failing it outright
                      * would take the table's unrelated entries down with it,
                      * and the entry cannot be un-programmed afterwards.
                      */
                     SWSS_LOG_ERROR("ACL entry %s in egress table %s carries IN_PORTS, which "
-                                   "would match the egress interface rather than the ingress "
-                                   "one; no rule is emitted for this entry",
+                                   "VPP supports on ingress bindings only; no rule is "
+                                   "emitted for this entry",
                                    sai_serialize_object_id(ace.ace_oid).c_str(),
                                    sai_serialize_object_id(tbl_oid).c_str());
                     in_hwifs.clear();
@@ -1367,6 +1367,10 @@ sai_status_t SwitchVpp::acl_add_replace(
     }
 
     status = vpp_acl_add_replace(acl, &acl_swindex, acl_replace);
+    if (status == -ENOTSUP) {
+        // An entry needs the sonic_ext ACL API (in-port, outer VLAN, mirror).
+        status = SAI_STATUS_NOT_SUPPORTED;
+    }
     if (status == SAI_STATUS_SUCCESS) {
         m_acl_swindex_map[tbl_oid] = acl_swindex;
         for (auto ace: ordered_aces) {

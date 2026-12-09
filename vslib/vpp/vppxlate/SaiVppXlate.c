@@ -77,6 +77,9 @@
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_types.h>
 
+#include <vpp_plugins/sonic_ext/sonic_ext_acl.api_enum.h>
+#include <vpp_plugins/sonic_ext/sonic_ext_acl.api_types.h>
+
 #include <vlibmemory/vlib.api_types.h>
 #include <vlibmemory/memclnt.api_enum.h>
 
@@ -262,6 +265,24 @@
 
 #define vl_api_version(n, v) static u32 sonic_ext_tunnel_api_version = v;
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api.h>
+#undef vl_api_version
+
+/* sonic_ext ACL rule extension API inclusion */
+
+#define vl_typedefs
+#include <vpp_plugins/sonic_ext/sonic_ext_acl.api.h>
+#undef vl_typedefs
+
+#define vl_endianfun
+#include <vpp_plugins/sonic_ext/sonic_ext_acl.api.h>
+#undef vl_endianfun
+
+#define vl_calcsizefun
+#include <vpp_plugins/sonic_ext/sonic_ext_acl.api.h>
+#undef vl_calcsizefun
+
+#define vl_api_version(n, v) static u32 sonic_ext_acl_api_version = v;
+#include <vpp_plugins/sonic_ext/sonic_ext_acl.api.h>
 #undef vl_api_version
 
 /* interface API inclusion */
@@ -2560,6 +2581,8 @@ static void vpp_base_vpe_init(void)
 
 static u16 ip_msg_id_base, ip_nbr_msg_id_base, lcp_msg_id_base;
 static u16 acl_msg_id_base;
+/* ~0 when sonic_ext has no ACL extension API; see vpp_acl_add_replace(). */
+static u16 sonic_ext_acl_msg_id_base = (u16) ~0;
 static u16 sflow_msg_id_base;
 /*
  * ~0 when VPP runs without nat_plugin.so: the NAT44 calls then fail with
@@ -2620,6 +2643,20 @@ static void vl_api_lcp_ethertype_enable_reply_t_handler(vl_api_lcp_ethertype_ena
 }
 
 static void vl_api_acl_add_replace_reply_t_handler(vl_api_acl_add_replace_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+
+    uint32_t *acl_index = (uint32_t *) get_index_ptr(msg->context);
+    if (!acl_index) {
+        return;
+    }
+    set_reply_status(retval);
+    *acl_index = ntohl(msg->acl_index);
+
+    release_index(msg->context);
+}
+
+static void vl_api_sonic_acl_add_replace_reply_t_handler(vl_api_sonic_acl_add_replace_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
 
@@ -2788,6 +2825,12 @@ vl_api_sonic_ext_pbh_interface_attach_detach_reply_t_handler (vl_api_sonic_ext_p
 #define SONIC_EXT_TRIM_MSG_ID(id) \
     (VL_API_##id + sonic_ext_trim_msg_id_base)
 
+#define SONIC_EXT_ACL_MSG_ID(id) \
+    (VL_API_##id + sonic_ext_acl_msg_id_base)
+
+#define foreach_vpe_sonic_ext_acl_api_reply_msg                         \
+    _(SONIC_EXT_ACL_MSG_ID(SONIC_ACL_ADD_REPLACE_REPLY), sonic_acl_add_replace_reply)
+
 #define SONIC_EXT_TUNNEL_MSG_ID(id) \
     (VL_API_##id + sonic_ext_tunnel_msg_id_base)
 
@@ -2900,6 +2943,26 @@ static void vpp_nat44_ed_vpe_init(void)
 #undef _
 }
 
+static void vpp_sonic_ext_acl_vpe_init(void)
+{
+    if (sonic_ext_acl_msg_id_base == (u16) ~0)
+        return;
+
+#define _(N,n)                                                  \
+    vl_msg_api_set_handlers(N,                                  \
+                            #n,                                 \
+                            vl_api_##n##_t_handler,             \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_endian,              \
+                            sizeof(vl_api_##n##_t), 1,          \
+                            vl_noop_handler,                    \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_calc_size);
+
+    foreach_vpe_sonic_ext_acl_api_reply_msg;
+#undef _
+}
+
 static void get_base_msg_id()
 {
     u8 *msg_base_lookup_name = format (0, "interface_%08x%c", interface_api_version, 0);
@@ -3009,6 +3072,12 @@ static void get_base_msg_id()
     nat44_ed_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     if (nat44_ed_msg_id_base == (u16) ~0) {
         SAIVPP_WARN("VPP has no nat44_ed API (nat_plugin.so not loaded): NAT is not supported");
+    }
+
+    msg_base_lookup_name = format (0, "sonic_ext_acl_%08x%c", sonic_ext_acl_api_version, 0);
+    sonic_ext_acl_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
+    if (sonic_ext_acl_msg_id_base == (u16) ~0) {
+        SAIVPP_WARN("VPP has no sonic_ext_acl API: ACL in-port, outer-VLAN and mirror are not supported");
     }
 }
 
@@ -3532,6 +3601,7 @@ int init_vpp_client()
         vpp_ext_vpe_init();
         vpp_plugin_vpe_init();
         vpp_nat44_ed_vpe_init();
+        vpp_sonic_ext_acl_vpe_init();
 
         rc = api_sw_interface_dump(vam);
         if (rc == 0) {
@@ -4304,88 +4374,73 @@ static unsigned int ipv6_mask_len (uint8_t *mask)
     return (unsigned int) len;
 }
 
-/*
- * acl_index is set with the index returned by the VPP API reply.
- */
-int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace)
+static void vpp_acl_prefix_encode (const vpp_ip_addr_t *addr, const vpp_ip_addr_t *mask,
+                                   vl_api_prefix_t *prefix)
 {
-    u32 idx, acl_count;
-    vat_main_t *vam = &vat_main;
-    vpp_ip_addr_t *addr;
-    vpp_acl_rule_t *in_rule;
-    vl_api_address_t *api_addr;
-    vl_api_acl_rule_t *vpp_rule;
-    vl_api_acl_add_replace_t *mp;
-    int ret;
+    vl_api_address_t *api_addr = &prefix->address;
 
-    init_vpp_client();
-
-    VPP_LOCK();
-
-    acl_count = in_acl->count;
-
-    __plugin_msg_base = acl_msg_id_base;
-
-    M22 (ACL_ADD_REPLACE, mp, sizeof (vl_api_acl_rule_t) * acl_count);
-
-    mp->count = htonl(acl_count);
-
-    if (is_replace) {
-        mp->acl_index = htonl(*acl_index);
+    if (addr->sa_family == AF_INET) {
+        api_addr->af = ADDRESS_IP4;
+        memcpy(api_addr->un.ip4, &addr->addr.ip4.sin_addr.s_addr, sizeof(api_addr->un.ip4));
+        prefix->len = (u8)ipv4_mask_len(mask->addr.ip4.sin_addr.s_addr);
+    } else if (addr->sa_family == AF_INET6) {
+        api_addr->af = ADDRESS_IP6;
+        memcpy(api_addr->un.ip6, &addr->addr.ip6.sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
+        prefix->len = (u8)ipv6_mask_len((uint8_t *) mask->addr.ip6.sin6_addr.s6_addr);
     } else {
-        mp->acl_index = htonl((uint32_t)~0);
+        memset(api_addr, 0, sizeof(*api_addr));
+        prefix->len = 0;
     }
-    strncpy((char *)mp->tag, in_acl->acl_name, sizeof (mp->tag) - 1);
-    for (idx = 0; idx < acl_count; idx++) {
-        in_rule = &in_acl->rules[idx];
-        vpp_rule = &mp->r[idx];
+}
 
-        addr = &in_rule->src_prefix;
-        api_addr = &vpp_rule->src_prefix.address;
+/* Whether a rule needs a sonic_ext extension: qualifiers or a mirror. */
+static bool vpp_acl_rule_has_ext (const vpp_acl_rule_t *in_rule)
+{
+    return in_rule->in_hwif_name[0] != '\0' || in_rule->outer_vlan_id_mask != 0 ||
+           in_rule->mirror;
+}
 
-        if (addr->sa_family == AF_INET) {
-            struct sockaddr_in *ip4 = &addr->addr.ip4;
-            api_addr->af = ADDRESS_IP4;
-            memcpy(api_addr->un.ip4, &ip4->sin_addr.s_addr, sizeof(api_addr->un.ip4));
-            vpp_rule->src_prefix.len = (u8)ipv4_mask_len(in_rule->src_prefix_mask.addr.ip4.sin_addr.s_addr);
-        } else if (addr->sa_family == AF_INET6) {
-            struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
-            api_addr->af = ADDRESS_IP6;
-            memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
-            vpp_rule->src_prefix.len = (u8)ipv6_mask_len(in_rule->src_prefix_mask.addr.ip6.sin6_addr.s6_addr);
-        } else {
-            memset(api_addr, 0, sizeof(*api_addr));
-            vpp_rule->src_prefix.len = 0;
+/*
+ * Encode one rule into its upstream part and, if vpp_ext is not NULL, its
+ * sonic_ext extension. An extension flag is set only when its field is used,
+ * so a rule without one has upstream semantics. Called with VPP_LOCK held.
+ */
+static int vpp_acl_rule_encode (vat_main_t *vam, uint32_t idx, const vpp_acl_rule_t *in_rule,
+                                vl_api_acl_rule_t *vpp_rule, vl_api_sonic_acl_ext_t *vpp_ext)
+{
+    u32 ext_flags = 0;
+
+    vpp_acl_prefix_encode(&in_rule->src_prefix, &in_rule->src_prefix_mask, &vpp_rule->src_prefix);
+    vpp_acl_prefix_encode(&in_rule->dst_prefix, &in_rule->dst_prefix_mask, &vpp_rule->dst_prefix);
+
+    vpp_rule->proto = in_rule->proto;
+    vpp_rule->srcport_or_icmptype_first = htons(in_rule->srcport_or_icmptype_first);
+    vpp_rule->srcport_or_icmptype_last = htons(in_rule->srcport_or_icmptype_last);
+    vpp_rule->dstport_or_icmpcode_first = htons(in_rule->dstport_or_icmpcode_first);
+    vpp_rule->dstport_or_icmpcode_last = htons(in_rule->dstport_or_icmpcode_last);
+
+    if (vpp_rule->proto != 0) {
+        if (vpp_rule->srcport_or_icmptype_first == 0 && vpp_rule->srcport_or_icmptype_last == 0) {
+            vpp_rule->srcport_or_icmptype_first = htons(0);
+            vpp_rule->srcport_or_icmptype_last = htons(0xFFFF);
         }
-
-        addr = &in_rule->dst_prefix;
-        api_addr = &vpp_rule->dst_prefix.address;
-
-        if (addr->sa_family == AF_INET) {
-            struct sockaddr_in *ip4 = &addr->addr.ip4;
-            api_addr->af = ADDRESS_IP4;
-            memcpy(api_addr->un.ip4, &ip4->sin_addr.s_addr, sizeof(api_addr->un.ip4));
-            vpp_rule->dst_prefix.len = (u8)ipv4_mask_len(in_rule->dst_prefix_mask.addr.ip4.sin_addr.s_addr);
-        } else if (addr->sa_family == AF_INET6) {
-            struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
-            api_addr->af = ADDRESS_IP6;
-            memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
-            vpp_rule->dst_prefix.len = (u8)ipv6_mask_len(in_rule->dst_prefix_mask.addr.ip6.sin6_addr.s6_addr);
-        } else {
-            memset(api_addr, 0, sizeof(*api_addr));
-            vpp_rule->dst_prefix.len = 0;
+        if (vpp_rule->dstport_or_icmpcode_first == 0 && vpp_rule->dstport_or_icmpcode_last == 0) {
+            vpp_rule->dstport_or_icmpcode_first = htons(0);
+            vpp_rule->dstport_or_icmpcode_last = htons(0xFFFF);
         }
+    }
 
-        vpp_rule->proto = in_rule->proto;
-        vpp_rule->srcport_or_icmptype_first = htons(in_rule->srcport_or_icmptype_first);
-        vpp_rule->srcport_or_icmptype_last = htons(in_rule->srcport_or_icmptype_last);
-        vpp_rule->dstport_or_icmpcode_first = htons(in_rule->dstport_or_icmpcode_first);
-        vpp_rule->dstport_or_icmpcode_last = htons(in_rule->dstport_or_icmpcode_last);
+    vpp_rule->tcp_flags_mask = in_rule->tcp_flags_mask;
+    vpp_rule->tcp_flags_value = in_rule->tcp_flags_value;
+    vpp_rule->is_permit = (vl_api_acl_action_t)in_rule->action;
+
+    if (vpp_ext) {
+        clib_memset(vpp_ext, 0, sizeof(*vpp_ext));
 
         /*
          * Ingress interface match. Resolved here rather than by the caller so
          * the SAI layer keeps working in interface names, as it does for
-         * binding. 0 means any, which is what the ACL plugin expects.
+         * binding. No name means any interface.
          */
         if (in_rule->in_hwif_name[0] != '\0') {
             u32 in_idx = get_swif_idx(vam, in_rule->in_hwif_name);
@@ -4393,53 +4448,123 @@ int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace
             if (in_idx == (u32) -1) {
                 SAIVPP_ERROR("Unable to get sw_index for %s in acl rule\n",
                              in_rule->in_hwif_name);
-                VPP_UNLOCK();
                 return -EINVAL;
             }
-            vpp_rule->in_sw_if_index = htonl(in_idx);
+            ext_flags |= SONIC_ACL_EXT_IN_PORT;
+            vpp_ext->in_sw_if_index = htonl(in_idx);
+        }
+
+        /* A zero mask matches any VLAN. */
+        if (in_rule->outer_vlan_id_mask) {
+            ext_flags |= SONIC_ACL_EXT_OUTER_VLAN;
+            vpp_ext->outer_vlan_id = htons(in_rule->outer_vlan_id);
+            vpp_ext->outer_vlan_id_mask = htons(in_rule->outer_vlan_id_mask);
+        }
+
+        if (in_rule->mirror) {
+            ext_flags |= SONIC_ACL_EXT_MIRROR;
+            vpp_ext->mirror_sw_if_index = htonl(in_rule->mirror_sw_if_index);
+            vpp_ext->mirror_flags =
+                (vl_api_sonic_acl_mirror_flags_t) htonl(in_rule->mirror_flags);
+        }
+        vpp_ext->flags = (vl_api_sonic_acl_ext_flags_t) htonl(ext_flags);
+    }
+
+    SAIVPP_INFO("VPP Rule %u: proto: %u, "
+                 "srcport/icmptype: %u-%u, dstport/icmpcode: %u-%u, "
+                 "tcp_flags: mask=0x%x, value=0x%x, ext: 0x%x, action: %s",
+                 idx,
+                 vpp_rule->proto,
+                 ntohs(vpp_rule->srcport_or_icmptype_first),
+                 ntohs(vpp_rule->srcport_or_icmptype_last),
+                 ntohs(vpp_rule->dstport_or_icmpcode_first),
+                 ntohs(vpp_rule->dstport_or_icmpcode_last),
+                 vpp_rule->tcp_flags_mask,
+                 vpp_rule->tcp_flags_value,
+                 ext_flags,
+                 vpp_rule->is_permit ? "permit" : "deny");
+    return 0;
+}
+
+/*
+ * acl_index is set with the index returned by the VPP API reply.
+ *
+ * Rules go through the sonic_ext sonic_acl_add_replace message: the upstream
+ * ACL rule plus a SONiC extension for the ingress-port and outer-VLAN
+ * qualifiers and the mirror action. Binding, deletion and the ACL index
+ * space stay with the ACL plugin. Without the sonic_ext ACL API, an ACL
+ * whose rules need no extension goes through upstream acl_add_replace, and
+ * one that does fails: dropping a qualifier would widen what the rule hits.
+ */
+int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace)
+{
+    u32 idx, acl_count;
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_acl_add_replace_t *ext_mp = NULL;
+    vl_api_acl_add_replace_t *mp = NULL;
+    void *msg;
+    u32 *mp_context;
+    bool use_ext = sonic_ext_acl_msg_id_base != (u16) ~0;
+    int ret;
+
+    acl_count = in_acl->count;
+
+    if (!use_ext) {
+        for (idx = 0; idx < acl_count; idx++) {
+            if (vpp_acl_rule_has_ext(&in_acl->rules[idx])) {
+                SAIVPP_ERROR("%s: ACL %s rule %u needs the sonic_ext ACL API, which VPP lacks",
+                             __func__, in_acl->acl_name, idx);
+                return -ENOTSUP;
+            }
+        }
+    }
+
+    init_vpp_client();
+
+    VPP_LOCK();
+
+#define ACL_ADD_REPLACE_FILL_HDR(m)                                        \
+    do {                                                                \
+        (m)->count = htonl(acl_count);                                  \
+        (m)->acl_index = htonl(is_replace ? *acl_index : (uint32_t)~0); \
+        strncpy((char *)(m)->tag, in_acl->acl_name, sizeof ((m)->tag) - 1); \
+    } while (0)
+
+    if (use_ext) {
+        __plugin_msg_base = sonic_ext_acl_msg_id_base;
+        M22 (SONIC_ACL_ADD_REPLACE, ext_mp, sizeof (vl_api_sonic_acl_rule_t) * acl_count);
+        ACL_ADD_REPLACE_FILL_HDR(ext_mp);
+        msg = ext_mp;
+        mp_context = &ext_mp->context;
+    } else {
+        __plugin_msg_base = acl_msg_id_base;
+        M22 (ACL_ADD_REPLACE, mp, sizeof (vl_api_acl_rule_t) * acl_count);
+        ACL_ADD_REPLACE_FILL_HDR(mp);
+        msg = mp;
+        mp_context = &mp->context;
+    }
+#undef ACL_ADD_REPLACE_FILL_HDR
+
+    for (idx = 0; idx < acl_count; idx++) {
+        if (use_ext) {
+            ret = vpp_acl_rule_encode(vam, idx, &in_acl->rules[idx],
+                                      &ext_mp->r[idx].rule, &ext_mp->r[idx].ext);
         } else {
-            vpp_rule->in_sw_if_index = 0;
+            ret = vpp_acl_rule_encode(vam, idx, &in_acl->rules[idx], &mp->r[idx], NULL);
         }
-
-        if (vpp_rule->proto != 0) {
-            if (vpp_rule->srcport_or_icmptype_first == 0 && vpp_rule->srcport_or_icmptype_last == 0) {
-                vpp_rule->srcport_or_icmptype_first = htons(0);
-                vpp_rule->srcport_or_icmptype_last = htons(0xFFFF);
-            }
-            if (vpp_rule->dstport_or_icmpcode_first == 0 && vpp_rule->dstport_or_icmpcode_last == 0) {
-                vpp_rule->dstport_or_icmpcode_first = htons(0);
-                vpp_rule->dstport_or_icmpcode_last = htons(0xFFFF);
-            }
+        if (ret) {
+            VPP_UNLOCK();
+            return ret;
         }
-
-        vpp_rule->tcp_flags_mask = in_rule->tcp_flags_mask;
-        vpp_rule->tcp_flags_value = in_rule->tcp_flags_value;
-        vpp_rule->outer_vlan_id = htons(in_rule->outer_vlan_id);
-        vpp_rule->outer_vlan_id_mask = htons(in_rule->outer_vlan_id_mask);
-        vpp_rule->is_permit = (vl_api_acl_action_t)in_rule->action;
-        vpp_rule->mirror_action = htonl(in_rule->mirror_action);
-
-        SAIVPP_INFO("VPP Rule %u: proto: %u, "
-                     "srcport/icmptype: %u-%u, dstport/icmpcode: %u-%u, "
-                     "tcp_flags: mask=0x%x, value=0x%x, action: %s",
-                     idx,
-                     vpp_rule->proto,
-                     ntohs(vpp_rule->srcport_or_icmptype_first),
-                     ntohs(vpp_rule->srcport_or_icmptype_last),
-                     ntohs(vpp_rule->dstport_or_icmpcode_first),
-                     ntohs(vpp_rule->dstport_or_icmpcode_last),
-                     vpp_rule->tcp_flags_mask,
-                     vpp_rule->tcp_flags_value,
-                     vpp_rule->is_permit ? "permit" : "deny");
     }
     uint32_t context = store_ptr(acl_index);
     if (context == 0) {
         VPP_UNLOCK();
         return -ENOMEM;
     }
-    mp->context = context;
+    *mp_context = context;
 
-    S (mp);
+    S (msg);
 
     WR (ret);
 
