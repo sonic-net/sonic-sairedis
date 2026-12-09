@@ -1232,6 +1232,13 @@ namespace saivs
                     _Out_ uint32_t *stats_index = nullptr,
                     _In_ bool replace = false);
 
+            // For an undo: adds the route back, and its stats index, keeping
+            // old_stats_index when VPP returns none. Returns 0 on success.
+            int restoreIpRoute(
+                    _In_ const SaiObject* route_obj,
+                    _In_ uint32_t old_stats_index,
+                    _In_ bool replace);
+
             sai_status_t IpRoutePathAddRemove(
                     _In_ const SaiObject* route_obj,
                     _In_ nexthop_grp_member_t *member,
