@@ -7,7 +7,6 @@
 
 #include "swss/logger.h"
 #include "swss/select.h"
-#include <swss/exec.h>
 
 #include "vppxlate/SaiVppXlate.h"
 
@@ -39,7 +38,7 @@ sai_status_t SwitchVpp::bfd_session_add(
 
 }
 
-static bool vpp_get_ifname_from_ip_address (
+bool SwitchVpp::vpp_get_ifname_from_ip_address (
     sai_ip_address_t& ip_addr,
     std::string& ifname) {
     SWSS_LOG_ENTER();
@@ -79,7 +78,7 @@ static bool vpp_get_ifname_from_ip_address (
         cmd << IP_CMD << " addr show " << " to " << prefix.to_string();
         cmd << " scope global | awk -F':' '/[0-9]+: [a-zA-Z]+/ { printf \"%s\", $2 }' | cut -d' ' -f2 -z | sed 's/@[a-zA-Z].*//g'";
     }
-    int ret = swss::exec(cmd.str(), ifname);
+    int ret = exec(cmd.str(), ifname);
     if (ret)
     {
         SWSS_LOG_ERROR("Command '%s' failed with rc %d", cmd.str().c_str(), ret);

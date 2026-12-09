@@ -867,6 +867,14 @@ namespace saivs
 
         private: // VPP // BFD related
 
+            /*
+             * Kernel netdev name that owns ip_addr, looked up with "ip addr
+             * show" through exec().
+             */
+            bool vpp_get_ifname_from_ip_address(
+                    _In_ sai_ip_address_t& ip_addr,
+                    _Out_ std::string& ifname);
+
             typedef struct _vpp_bfd_info_t // TODO to separate file
             {
                 //uint32_t sw_if_index;
