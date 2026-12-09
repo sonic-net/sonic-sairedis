@@ -607,3 +607,77 @@ TEST_F(SwitchVppBfdTest, TosVppRejectsIsSetAgainForTheNextSession)
 
     EXPECT_EQ(std::vector<uint8_t>{31}, vppMock().bfdTosCalls);
 }
+
+TEST_F(SwitchVppBfdTest, SessionVppRejectsIsNotCreatedAndCanBeRetried)
+{
+    auto session = newSession();
+    auto attrs = sessionAttrs("10.0.0.1", "10.0.0.2");
+
+    addPort(attrs, m_port);
+
+    vppMock().bfdAddResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, create(session, attrs));
+
+    EXPECT_FALSE(exists(session));
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, trackedSession("10.0.0.1", "10.0.0.2", false));
+    ASSERT_EQ(1u, vppMock().bfdCalls.size());
+    EXPECT_TRUE(vppMock().bfdCalls[0].is_add);
+
+    // orchagent creates it again
+    vppMock().bfdAddResult = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, create(session, attrs));
+
+    EXPECT_TRUE(exists(session));
+    EXPECT_EQ(session, trackedSession("10.0.0.1", "10.0.0.2", false));
+}
+
+TEST_F(SwitchVppBfdTest, SessionVppRejectsRestoresTheTosOfTheOtherSessions)
+{
+    createWithTos(7);
+
+    vppMock().bfdTosCalls.clear();
+    vppMock().bfdAddResult = -1;
+
+    auto attrs = sessionAttrs("10.0.0.3", "10.0.0.4");
+
+    addPort(attrs, m_port);
+    addTos(attrs, 9);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, create(newSession(), attrs));
+
+    EXPECT_EQ((std::vector<uint8_t>{9, 7}), vppMock().bfdTosCalls);
+
+    // VPP has TOS 7 again, so the next TOS 7 session sets none
+    vppMock().bfdAddResult = 0;
+    vppMock().bfdTosCalls.clear();
+
+    createWithTos(7);
+
+    EXPECT_TRUE(vppMock().bfdTosCalls.empty());
+}
+
+TEST_F(SwitchVppBfdTest, SessionIsRemovedFromVppWhenItsSaiObjectCannotBeCreated)
+{
+    auto session = newSession();
+    auto attrs = sessionAttrs("10.0.0.1", "10.0.0.2");
+
+    addPort(attrs, m_port);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, create(session, attrs));
+
+    // the same object again, for other addresses: VPP adds the session, the
+    // SAI object is not created
+    attrs = sessionAttrs("10.0.0.3", "10.0.0.4");
+
+    addPort(attrs, m_port);
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, create(session, attrs));
+
+    ASSERT_EQ(3u, vppMock().bfdCalls.size());
+    expectCall(vppMock().bfdCalls[1], true, false, PORT_HWIF, "10.0.0.3", "10.0.0.4");
+    expectCall(vppMock().bfdCalls[2], false, false, PORT_HWIF, "10.0.0.3", "10.0.0.4");
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, trackedSession("10.0.0.3", "10.0.0.4", false));
+    EXPECT_EQ(session, trackedSession("10.0.0.1", "10.0.0.2", false));
+}
