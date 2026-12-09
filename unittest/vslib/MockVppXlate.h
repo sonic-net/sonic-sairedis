@@ -92,6 +92,23 @@ struct VppClassifySession
     std::vector<uint8_t> match;
 };
 
+/**
+ * @brief One bfd_udp_add() or bfd_udp_del() call. The interface is empty
+ * when none was passed, as for a multihop session; the timers are only set
+ * for an add.
+ */
+struct VppBfdCall
+{
+    bool is_add;
+    bool multihop;
+    std::string hwif;
+    std::string local;
+    std::string peer;
+    uint8_t detect_mult;
+    uint32_t min_tx;
+    uint32_t min_rx;
+};
+
 struct VppAclListResult
 {
     int result;
@@ -248,6 +265,13 @@ struct VppMock
     int bfdDumpResult = 0;
     unsigned int bfdDumpCalls = 0;
     std::vector<vpp_bfd_state_notif_t> bfdSessions;
+    // Results of bfd_udp_add(), bfd_udp_del() and bfd_udp_set_tos(), and
+    // the calls made, in order
+    int bfdAddResult = 0;
+    int bfdDelResult = 0;
+    int bfdTosResult = 0;
+    std::vector<VppBfdCall> bfdCalls;
+    std::vector<uint8_t> bfdTosCalls;
     bool natSupported = true;
     // NAT sessions VPP reports, by inside address (network order)
     std::map<uint32_t, std::vector<vpp_nat44_session_t>> natSessions;
