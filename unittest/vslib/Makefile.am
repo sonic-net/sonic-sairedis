@@ -63,6 +63,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				TestSwitchVppSflow.cpp \
 				TestSwitchVppFdb.cpp \
 				TestSwitchVppIpIp.cpp \
+				TestSwitchVppMpls.cpp \
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
@@ -93,7 +94,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_classify_session_add vpp_classify_session_del \
 				ip_route_add_del ip6_mroute_local_add_del vpp_sonic_ext_copp_ip2me_addr_add_del \
 				sw_interface_set_mtu sw_interface_set_mtu_all get_interface_state interface_get_state \
-				sw_interface_set_mpls_enable get_interface_mpls_enabled mpls_table_add_del \
+				sw_interface_set_mpls_enable get_interface_mpls_enabled mpls_table_add_del mpls_route_add_del \
 				vpp_sonic_ext_trim_global_set vpp_sonic_ext_trim_queue_set \
 				vpp_sonic_ext_trim_dscp_map_set \
 				vpp_pbh_profile_add_del vpp_pbh_table_add_replace vpp_pbh_table_del \
