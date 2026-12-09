@@ -4361,7 +4361,7 @@ static unsigned int ipv4_mask_len (uint32_t mask)
     return (unsigned int) count_set_bits(val);
 }
 
-static unsigned int ipv6_mask_len (uint8_t *mask)
+static unsigned int ipv6_mask_len (const uint8_t *mask)
 {
     u64 val = 0, len;
 
@@ -4386,7 +4386,7 @@ static void vpp_acl_prefix_encode (const vpp_ip_addr_t *addr, const vpp_ip_addr_
     } else if (addr->sa_family == AF_INET6) {
         api_addr->af = ADDRESS_IP6;
         memcpy(api_addr->un.ip6, &addr->addr.ip6.sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
-        prefix->len = (u8)ipv6_mask_len((uint8_t *) mask->addr.ip6.sin6_addr.s6_addr);
+        prefix->len = (u8)ipv6_mask_len(mask->addr.ip6.sin6_addr.s6_addr);
     } else {
         memset(api_addr, 0, sizeof(*api_addr));
         prefix->len = 0;
@@ -4503,7 +4503,6 @@ int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace
     vl_api_sonic_acl_add_replace_t *ext_mp = NULL;
     vl_api_acl_add_replace_t *mp = NULL;
     void *msg;
-    u32 *mp_context;
     bool use_ext = sonic_ext_acl_msg_id_base != (u16) ~0;
     int ret;
 
@@ -4535,13 +4534,11 @@ int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace
         M22 (SONIC_ACL_ADD_REPLACE, ext_mp, sizeof (vl_api_sonic_acl_rule_t) * acl_count);
         ACL_ADD_REPLACE_FILL_HDR(ext_mp);
         msg = ext_mp;
-        mp_context = &ext_mp->context;
     } else {
         __plugin_msg_base = acl_msg_id_base;
         M22 (ACL_ADD_REPLACE, mp, sizeof (vl_api_acl_rule_t) * acl_count);
         ACL_ADD_REPLACE_FILL_HDR(mp);
         msg = mp;
-        mp_context = &mp->context;
     }
 #undef ACL_ADD_REPLACE_FILL_HDR
 
@@ -4562,7 +4559,11 @@ int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace
         VPP_UNLOCK();
         return -ENOMEM;
     }
-    *mp_context = context;
+    if (use_ext) {
+        ext_mp->context = context;
+    } else {
+        mp->context = context;
+    }
 
     S (msg);
 
