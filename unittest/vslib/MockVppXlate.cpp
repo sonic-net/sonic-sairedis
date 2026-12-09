@@ -184,10 +184,11 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         vpp_ip_route_t *route, bool is_add, uint32_t *stats_index)
 {
     SWSS_LOG_ENTER();
-    char next_hop[INET6_ADDRSTRLEN] = {};
-    if (route->nexthop_cnt)
+    std::vector<std::string> next_hops;
+    for (uint32_t i = 0; i < route->nexthop_cnt; i++)
     {
-        const auto& address = route->nexthop[0].addr;
+        char next_hop[INET6_ADDRSTRLEN] = {};
+        const auto& address = route->nexthop[i].addr;
         if (address.sa_family == AF_INET)
         {
             inet_ntop(AF_INET, &address.addr.ip4.sin_addr, next_hop, sizeof(next_hop));
@@ -196,10 +197,15 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         {
             inet_ntop(AF_INET6, &address.addr.ip6.sin6_addr, next_hop, sizeof(next_hop));
         }
+        next_hops.push_back(next_hop);
     }
     auto& mock = vppMock();
+    if (mock.routeHook)
+    {
+        mock.routeHook();
+    }
     auto index = mock.routeCalls.size();
-    mock.routeCalls.push_back({is_add, route->is_multipath, route->nexthop_cnt, next_hop});
+    mock.routeCalls.push_back({is_add, route->is_multipath, route->nexthop_cnt, next_hops});
     int result = index < mock.routeResults.size() ? mock.routeResults[index] : 0;
     if (result == 0 && stats_index)
     {
@@ -253,6 +259,24 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         }
     }
     return result;
+}
+
+extern "C" int __wrap_vpp_route_stats_query(uint32_t stats_index, vpp_route_stats_t *stats)
+{
+    SWSS_LOG_ENTER();
+    auto it = vppMock().routeStats.find(stats_index);
+    *stats = it == vppMock().routeStats.end() ? vpp_route_stats_t{} : it->second;
+    return 0;
+}
+
+extern "C" int __wrap_vpp_route_stats_dump_all(vpp_route_stats_cb cb, void *data)
+{
+    SWSS_LOG_ENTER();
+    for (const auto& stats : vppMock().routeStats)
+    {
+        cb(stats.first, stats.second.packets, stats.second.bytes, data);
+    }
+    return 0;
 }
 
 int TestableSwitchVpp::exec(const std::string& command, std::string& output)
@@ -354,6 +378,14 @@ extern "C" int __wrap_vpp_sonic_ext_feature_get(const char *feature, bool *enabl
             ? vppMock().loopbackEnabled
             : vppMock().enabledFeatures.count(vppMock().queriedFeature) != 0;
     return vppMock().featureResult;
+}
+
+extern "C" int __wrap_sw_interface_feature_enable_disable(const char *name, const char *arc,
+        const char *feature, bool enable)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({std::string(arc) + "/" + feature, name, 0, 0, enable});
+    return vppMock().featureEnableResult;
 }
 
 extern "C" int __wrap_vpp_sonic_ext_copp_neighbor_miss_bind(

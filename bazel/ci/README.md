@@ -108,7 +108,10 @@ of `Asan.cpp`; `AsanCtor.cpp` is only linked in ASAN daemon builds. See the
 Through upstream `d2377db5`, the Makefile updates add VPP debug-counter sources,
 the sFlow unit test and linker wrappers under `if USE_VPP`. With VPP disabled,
 the Make source lists still match the 373 target/source pairs audited at
-`c41b95c` with the same SAI gitlink.
+`c41b95c` with the same SAI gitlink. The BVI admin state change adds one more
+VPP test linker wrapper, `sw_interface_feature_enable_disable`, under the same
+`if USE_VPP`. The in-place route update adds two more, `vpp_route_stats_query`
+and `vpp_route_stats_dump_all`.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.
