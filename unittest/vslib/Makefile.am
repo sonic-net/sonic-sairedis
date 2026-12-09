@@ -66,7 +66,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
-				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp
+				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp TestSwitchVppMirror.cpp
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
@@ -103,7 +103,10 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_nat44_forwarding_enable_disable vpp_nat44_ed_output_interface_add_del \
 				vpp_nat44_static_mapping_add_del vpp_nat44_user_sessions_dump \
 				vpp_sflow_drop_monitoring_set vpp_sflow_drop_policer_set vpp_drop_reason_stats_dump \
-				sw_interface_feature_enable_disable
+				sw_interface_feature_enable_disable \
+				vpp_span_enable_disable vpp_gre_tunnel_add_del \
+				vpp_sonic_ext_mirror_encap_fixup_enable_disable \
+				interface_set_state_by_index get_sw_if_idx
 tests_LDFLAGS = $(foreach symbol,$(VPP_TEST_WRAPS),-Wl,--wrap=$(symbol))
 
 check_PROGRAMS = sai_vpp_xlate_tests

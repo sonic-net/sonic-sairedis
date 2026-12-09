@@ -111,6 +111,33 @@ struct VppCoppDhcpBindCall
     bool isBind;
 };
 
+struct VppSpanCall
+{
+    uint32_t from;
+    uint32_t to;
+    uint32_t state;
+    bool is_l2;
+};
+
+struct VppGreTunnelCall
+{
+    bool is_add;
+    uint8_t type;
+    uint32_t instance;
+    uint32_t outer_table_id;
+    std::string src;
+    std::string dst;
+    uint32_t sw_if_index;
+};
+
+struct VppMirrorFixupCall
+{
+    uint32_t sw_if_index;
+    uint16_t gre_protocol;
+    uint8_t ttl;
+    bool enable;
+};
+
 struct VppMock
 {
     bool loopbackEnabled = false;
@@ -149,6 +176,8 @@ struct VppMock
     int mplsResult = 0;
     int adminResult = 0;
     int deleteResult = 0;
+    // ip_vrf_add() result; on failure the table is not created
+    int vrfAddResult = 0;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
@@ -271,6 +300,17 @@ struct VppMock
     std::set<std::pair<std::string, int>> encapTtlFailures;
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
+
+    // SPAN / ERSPAN. Results are consumed in call order; empty means success.
+    std::vector<int> spanResults;
+    std::vector<VppSpanCall> spanCalls;
+    std::vector<int> greTunnelResults;
+    std::vector<VppGreTunnelCall> greTunnelCalls;
+    // Active GRE tunnels keyed by (src, dst, outer_table_id, type)
+    std::map<std::string, uint32_t> greTunnels;
+    std::vector<int> fixupResults;
+    std::vector<VppMirrorFixupCall> fixupCalls;
+    std::vector<int> interfaceSetStateByIndexResults;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
