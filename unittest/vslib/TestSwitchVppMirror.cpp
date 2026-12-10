@@ -369,10 +369,13 @@ TEST_F(SwitchVppMirrorTest, spanRemoveWithCountZeroReturnsFailure)
 
 TEST_F(SwitchVppMirrorTest, unsupportedRemoteAndSflowTypesFail)
 {
-    for (int32_t type : {
-            SAI_MIRROR_SESSION_TYPE_REMOTE,
-            SAI_MIRROR_SESSION_TYPE_SFLOW,
-            99})
+    const int32_t unsupportedTypes[] = {
+        SAI_MIRROR_SESSION_TYPE_REMOTE,
+        SAI_MIRROR_SESSION_TYPE_SFLOW,
+        99
+    };
+
+    for (int32_t type : unsupportedTypes)
     {
         auto oid = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_MIRROR_SESSION, m_switchId);
 
