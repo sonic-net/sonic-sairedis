@@ -8,6 +8,7 @@
 #include "vppxlate/SaiVppXlate.h"
 
 #include <cstring>
+#include <string>
 #include <tuple>
 
 using namespace saivs;
@@ -151,6 +152,26 @@ sai_status_t SwitchVpp::programVppMacsecPortAndSc(
         }
 
         port->vpp_programmed = true;
+
+        VppTransaction::current().onRollback(
+                "MACsec port sw_if " + std::to_string(sc.sw_if_index),
+                [this, sw_if_index = sc.sw_if_index, direction = sc.direction]()
+                {
+                    int r = vpp_macsec_port_add_del(
+                            sw_if_index, direction, 0, 0, 0, 0, false);
+
+                    for (auto &kv : m_vppMacsecPorts)
+                    {
+                        if (kv.second.sw_if_index == sw_if_index
+                                && kv.second.direction == direction)
+                        {
+                            kv.second.vpp_programmed = false;
+                            break;
+                        }
+                    }
+
+                    return r;
+                });
     }
     else if (!port)
     {
@@ -180,6 +201,39 @@ sai_status_t SwitchVpp::programVppMacsecPortAndSc(
         }
 
         sc.vpp_programmed = true;
+
+        VppTransaction::current().onRollback(
+                "MACsec SC sw_if " + std::to_string(sc.sw_if_index),
+                [this,
+                 sw_if_index = sc.sw_if_index,
+                 direction = sc.direction,
+                 sci = sc.sci,
+                 cipher_suite = sc.cipher_suite,
+                 send_sci = sc.send_sci,
+                 conf_offset = sc.conf_offset]()
+                {
+                    int r = vpp_macsec_sc_add_del(
+                            sw_if_index,
+                            direction,
+                            sci,
+                            cipher_suite,
+                            send_sci,
+                            conf_offset,
+                            false);
+
+                    for (auto &kv : m_vppMacsecScs)
+                    {
+                        if (kv.second.sw_if_index == sw_if_index
+                                && kv.second.direction == direction
+                                && kv.second.sci == sci)
+                        {
+                            kv.second.vpp_programmed = false;
+                            break;
+                        }
+                    }
+
+                    return r;
+                });
     }
 
     return SAI_STATUS_SUCCESS;
@@ -414,24 +468,6 @@ sai_status_t SwitchVpp::createMACsecSC(
 
     if (status != SAI_STATUS_SUCCESS)
     {
-        if (sc.vpp_programmed)
-        {
-            int ret = vpp_macsec_sc_add_del(
-                    sc.sw_if_index,
-                    sc.direction,
-                    sc.sci,
-                    sc.cipher_suite,
-                    sc.send_sci,
-                    sc.conf_offset,
-                    false);
-
-            if (ret != 0)
-            {
-                SWSS_LOG_WARN("vpp_macsec_sc_add_del(del) rollback failed ret %d sw_if %u sci 0x%llx",
-                              ret, sc.sw_if_index, (unsigned long long)sc.sci);
-            }
-        }
-
         m_vppMacsecScs.erase(object_id);
     }
 

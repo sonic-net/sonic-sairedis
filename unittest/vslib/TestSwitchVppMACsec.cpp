@@ -560,7 +560,7 @@ TEST_F(SwitchVppMACsecTest, removePortDeletesVppPort)
 
 TEST_F(SwitchVppMACsecTest, createInternalFailureRollsBackSc)
 {
-    createMacsecPort(m_port, SAI_MACSEC_DIRECTION_EGRESS);
+    auto macsecPort = createMacsecPort(m_port, SAI_MACSEC_DIRECTION_EGRESS);
     auto flow = createMacsecFlow(SAI_MACSEC_DIRECTION_EGRESS);
     auto oid = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_MACSEC_SC, m_switchId);
 
@@ -584,18 +584,73 @@ TEST_F(SwitchVppMACsecTest, createInternalFailureRollsBackSc)
               create(SAI_OBJECT_TYPE_MACSEC_SC, oid,
                      {attrs[0], attrs[1], attrs[2], attrs[3]}));
     EXPECT_EQ(0u, m_sw->m_vppMacsecScs.count(oid));
+    EXPECT_FALSE(m_sw->m_vppMacsecPorts[macsecPort].vpp_programmed);
 
-    bool sawDel = false;
+    bool sawScDel = false;
+    bool sawPortDel = false;
 
     for (auto &c : vppMock().macsecScCalls)
     {
         if (!c.is_add)
         {
-            sawDel = true;
+            sawScDel = true;
         }
     }
 
-    EXPECT_TRUE(sawDel);
+    for (auto &c : vppMock().macsecPortCalls)
+    {
+        if (!c.is_add)
+        {
+            sawPortDel = true;
+        }
+    }
+
+    EXPECT_TRUE(sawScDel);
+    EXPECT_TRUE(sawPortDel);
+}
+
+TEST_F(SwitchVppMACsecTest, scAddFailureRollsBackPort)
+{
+    auto macsecPort = createMacsecPort(m_port, SAI_MACSEC_DIRECTION_EGRESS);
+    auto flow = createMacsecFlow(SAI_MACSEC_DIRECTION_EGRESS);
+    auto oid = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_MACSEC_SC, m_switchId);
+
+    sai_attribute_t attrs[4] = {};
+
+    attrs[0].id = SAI_MACSEC_SC_ATTR_MACSEC_DIRECTION;
+    attrs[0].value.s32 = SAI_MACSEC_DIRECTION_EGRESS;
+    attrs[1].id = SAI_MACSEC_SC_ATTR_FLOW_ID;
+    attrs[1].value.oid = flow;
+    attrs[2].id = SAI_MACSEC_SC_ATTR_MACSEC_SCI;
+    attrs[2].value.u64 = kSci;
+    attrs[3].id = SAI_MACSEC_SC_ATTR_MACSEC_CIPHER_SUITE;
+    attrs[3].value.s32 = SAI_MACSEC_CIPHER_SUITE_GCM_AES_128;
+
+    vppMock().macsecScResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+              create(SAI_OBJECT_TYPE_MACSEC_SC, oid,
+                     {attrs[0], attrs[1], attrs[2], attrs[3]}));
+    EXPECT_EQ(0u, m_sw->m_vppMacsecScs.count(oid));
+    EXPECT_FALSE(m_sw->m_vppMacsecPorts[macsecPort].vpp_programmed);
+
+    bool sawPortAdd = false;
+    bool sawPortDel = false;
+
+    for (auto &c : vppMock().macsecPortCalls)
+    {
+        if (c.is_add)
+        {
+            sawPortAdd = true;
+        }
+        else
+        {
+            sawPortDel = true;
+        }
+    }
+
+    EXPECT_TRUE(sawPortAdd);
+    EXPECT_TRUE(sawPortDel);
 }
 
 TEST_F(SwitchVppMACsecTest, aclMacsecFlowSetIsBookkeepingOnly)
