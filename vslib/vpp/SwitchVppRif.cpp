@@ -3555,7 +3555,20 @@ sai_status_t SwitchVpp::createRouterif(
         {
             status = initializeRifStats(object_id);
         }
-        if (status == SAI_STATUS_SUCCESS && new_binding)
+        auto attr_type = sai_metadata_get_attr_by_id(
+                SAI_ROUTER_INTERFACE_ATTR_TYPE, attr_count, attr_list);
+        const bool realized_rif = attr_type != nullptr &&
+            (attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_PORT ||
+             attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_SUB_PORT ||
+             attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_VLAN);
+
+        /*
+         * LOOPBACK and other logical RIFs intentionally have no registry
+         * binding. Only RIF shapes materialized as VPP interfaces can own
+         * provider OSPF receive paths. Keep the missing-binding failure for
+         * every realized shape so partial registration still rolls back.
+         */
+        if (status == SAI_STATUS_SUCCESS && new_binding && realized_rif)
         {
             const std::string hwif = m_ifaceRegistry.resolveHwIfByRifOid(object_id);
 
