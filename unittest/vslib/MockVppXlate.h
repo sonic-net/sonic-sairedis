@@ -92,6 +92,28 @@ struct VppClassifySession
     std::vector<uint8_t> match;
 };
 
+struct VppL2ClassifyBinding
+{
+    uint32_t swIfIndex;
+    std::array<uint32_t, 3> tables;
+    bool isInput;
+};
+
+struct VppIpv4NeighborCall
+{
+    uint32_t swIfIndex;
+    std::array<uint8_t, 6> mac;
+    bool noFibEntry;
+    bool isAdd;
+};
+
+struct VppVxlanTunnelCall
+{
+    vpp_vxlan_tunnel_t request;
+    uint32_t swIfIndex;
+    bool isAdd;
+};
+
 struct VppAclListResult
 {
     int result;
@@ -187,6 +209,9 @@ struct VppMock
     std::map<std::string, uint32_t> nodeNexts;
     uint32_t nextClassifyTable = 0;
     std::vector<VppClassifySession> classifySessions;
+    std::vector<VppL2ClassifyBinding> l2ClassifyBindings;
+    std::vector<VppIpv4NeighborCall> ipv4NeighborCalls;
+    std::vector<VppVxlanTunnelCall> vxlanCalls;
 
     // Semantic trap rows supplied by sonic_ext_copp.api.
     int coppNeighborMissBindResult = 0;
@@ -265,6 +290,8 @@ struct VppMock
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+    uint32_t findByIpSwIfIndex = 1;
+    int setUnnumberedResult = 0;
     // Encap TTL of the interfaces that have one, by name
     std::map<std::string, uint8_t> encapTtls;
     // The interfaces VPP fails to set an encap TTL on, with that TTL

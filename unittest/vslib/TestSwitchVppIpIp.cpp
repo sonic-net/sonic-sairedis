@@ -47,6 +47,8 @@ namespace
     const char LOCAL_IP[] = "10.1.0.32";
     const char PEER_IP[] = "10.1.0.33";
     const char OTHER_PEER_IP[] = "10.1.0.34";
+    const char UNNUMBERED_SOURCE[] = "192.0.2.81";
+    const char UNNUMBERED_PEER[] = "198.51.100.82";
     // TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_HOP_LIMIT
     const uint8_t ENCAP_COPY_HOP_LIMIT = 0x40;
 
@@ -105,7 +107,8 @@ namespace
             /* An IP-in-IP P2P tunnel from this switch, with the extra attributes given */
             sai_status_t createTunnel(
                     sai_object_id_t& tunnel,
-                    std::vector<sai_attribute_t> extra = {})
+                    std::vector<sai_attribute_t> extra = {},
+                    const char* source = LOCAL_IP)
             {
                 SWSS_LOG_ENTER();
 
@@ -117,7 +120,7 @@ namespace
                 attrs[2].id = SAI_TUNNEL_ATTR_PEER_MODE;
                 attrs[2].value.s32 = SAI_TUNNEL_PEER_MODE_P2P;
                 attrs[3].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
-                sai_deserialize_ip_address(LOCAL_IP, attrs[3].value.ipaddr);
+                sai_deserialize_ip_address(source, attrs[3].value.ipaddr);
                 attrs.insert(attrs.end(), extra.begin(), extra.end());
 
                 return create(SAI_OBJECT_TYPE_TUNNEL, tunnel, attrs);
@@ -140,6 +143,18 @@ namespace
                 attrs[2].value.oid = tunnel;
 
                 return create(SAI_OBJECT_TYPE_NEXT_HOP, nexthop, attrs);
+            }
+
+            sai_status_t addUnderlayAddress(const std::string& prefix)
+            {
+                SWSS_LOG_ENTER();
+
+                sai_route_entry_t route{};
+                route.switch_id = m_switchId;
+                route.vr_id = m_defaultVr;
+                sai_deserialize_ip_prefix(prefix, route.destination);
+                return m_sw->vpp_interface_ip_address_update(
+                        "loop0", sai_serialize_route_entry(route), true);
             }
 
             /* A decap term for the packets of the peer switch: P2P, or P2MP as dual top-of-rack decap tunnels have */
@@ -302,6 +317,59 @@ namespace
 
             sai_object_id_t m_overlayRif = SAI_NULL_OBJECT_ID;
     };
+}
+
+TEST_F(SwitchVppIpIpTest, PendingUnnumberedRetriesWhenItsSourceAddressAppears)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t nextHop;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel, {}, UNNUMBERED_SOURCE));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(nextHop, tunnel, UNNUMBERED_PEER));
+    const auto tunnelAdds = vppCallsTo("vpp_ipip_tunnel_add");
+    ASSERT_EQ(1u, tunnelAdds.size());
+    const std::string prefix = std::string(UNNUMBERED_SOURCE) + "/32";
+    EXPECT_TRUE(vppCallsTo("sw_interface_set_unnumbered").empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addUnderlayAddress(prefix));
+    EXPECT_TRUE(vppCallsTo("sw_interface_set_unnumbered").empty());
+
+    auto& mock = vppMock();
+    mock.findByIpResult = 0;
+    mock.findByIpSwIfIndex = 42;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addUnderlayAddress("192.0.2.83/32"));
+    EXPECT_TRUE(vppCallsTo("sw_interface_set_unnumbered").empty());
+
+    mock.setUnnumberedResult = -1;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addUnderlayAddress(prefix));
+    ASSERT_EQ(1u, vppCallsTo("sw_interface_set_unnumbered").size());
+
+    mock.setUnnumberedResult = 0;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addUnderlayAddress(prefix));
+    const auto calls = vppCallsTo("sw_interface_set_unnumbered");
+    ASSERT_EQ(2u, calls.size());
+    for (const auto& call : calls)
+    {
+        EXPECT_EQ(tunnelAdds.front().id, call.id);
+        EXPECT_EQ(42u, call.sub_id);
+        EXPECT_TRUE(call.flag);
+    }
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addUnderlayAddress(prefix));
+    EXPECT_EQ(2u, vppCallsTo("sw_interface_set_unnumbered").size());
+}
+
+TEST_F(SwitchVppIpIpTest, PendingUnnumberedIsDiscardedWhenItsTunnelIsRemoved)
+{
+    sai_object_id_t tunnel;
+    sai_object_id_t nextHop;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTunnel(tunnel, {}, UNNUMBERED_SOURCE));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(nextHop, tunnel, UNNUMBERED_PEER));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_NEXT_HOP, nextHop));
+    ASSERT_EQ(1u, vppCallsTo("vpp_ipip_tunnel_del").size());
+
+    vppMock().findByIpResult = 0;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, addUnderlayAddress(std::string(UNNUMBERED_SOURCE) + "/32"));
+    EXPECT_TRUE(vppCallsTo("sw_interface_set_unnumbered").empty());
 }
 
 TEST_F(SwitchVppIpIpTest, encapNexthopTakesDropOfItsTunnel)

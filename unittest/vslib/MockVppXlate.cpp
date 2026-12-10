@@ -616,9 +616,28 @@ extern "C" int __wrap_vpp_sw_interface_find_by_ip(vpp_ip_addr_t *, uint32_t, uin
     SWSS_LOG_ENTER();
     if (vppMock().findByIpResult == 0 && out_sw_if_index != nullptr)
     {
-        *out_sw_if_index = 1;
+        *out_sw_if_index = vppMock().findByIpSwIfIndex;
     }
     return vppMock().findByIpResult;
+}
+
+extern "C" int __wrap_sw_interface_set_unnumbered(uint32_t tunnelIndex, uint32_t ownerIndex, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    auto& mock = vppMock();
+    mock.calls.push_back({"sw_interface_set_unnumbered", "", tunnelIndex, ownerIndex, is_add});
+    return mock.setUnnumberedResult;
+}
+
+extern "C" int __wrap_vpp_classify_set_interface_l2_tables_by_index(uint32_t sw_if_index,
+        uint32_t ip4_table_index, uint32_t ip6_table_index, uint32_t other_table_index, bool is_input)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().l2ClassifyBindings.push_back(
+            {sw_if_index, {ip4_table_index, ip6_table_index, other_table_index}, is_input});
+    return 0;
 }
 
 extern "C" int __wrap_vpp_intf_stats_query(const char *name, vpp_interface_stats_t *stats)
@@ -993,6 +1012,13 @@ int __wrap_ip4_nbr_add_del(const char *hwif_name, uint32_t sw_if_index, struct s
 
     vppMock().calls.push_back({"ip4_nbr_add_del", hwif_name ? hwif_name : "",
             addr ? addr->sin_addr.s_addr : 0, 0, is_add});
+
+    VppIpv4NeighborCall call{sw_if_index, {}, no_fib_entry, is_add};
+    if (mac)
+    {
+        std::copy_n(mac, call.mac.size(), call.mac.begin());
+    }
+    vppMock().ipv4NeighborCalls.push_back(call);
 
     return 0;
 }
