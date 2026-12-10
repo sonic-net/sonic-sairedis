@@ -3410,6 +3410,47 @@ TEST_F(SwitchVppOspfTrap, TrapFirstProgramsAndRemovesAPublicRifWithoutATap)
     removeTrap(trap);
 }
 
+TEST_F(SwitchVppOspfTrap, LoopbackRifCreateRemoveDoesNotOwnRoutes)
+{
+    registerVrf(m_defaultVr, 29);
+    auto ospf = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    auto ospf6 = createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+    auto rif = m_mgr->allocateNewObjectId(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
+    sai_attribute_t attrs[4]{};
+    attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+    attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_LOOPBACK;
+    attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+    attrs[1].value.oid = m_defaultVr;
+    attrs[2].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+    attrs[2].value.booldata = true;
+    attrs[3].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+    attrs[3].value.booldata = true;
+
+    m_sw->m_switchConfig->m_useTapDevice = true;
+    g_ospfMrouteResults = {-1};
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(rif), m_switchId, 4, attrs));
+    EXPECT_TRUE(m_sw->m_ifaceRegistry.resolveHwIfByRifOid(rif).empty());
+    EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+    EXPECT_TRUE(m_sw->m_ospf6_mroute_ifaces.empty());
+    EXPECT_EQ(1u, g_ospfMrouteResults.size());
+    expectNoOspfRoutes();
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(rif)));
+    EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+    EXPECT_TRUE(m_sw->m_ospf6_mroute_ifaces.empty());
+    EXPECT_EQ(1u, g_ospfMrouteResults.size());
+    expectNoOspfRoutes();
+
+    g_ospfMrouteResults.clear();
+    removeTrap(ospf);
+    removeTrap(ospf6);
+}
+
 TEST_F(SwitchVppOspfTrap, OverlappingTrapOwnersCoverCreateSetAndRemove)
 {
     registerVrf(m_defaultVr, 31);
