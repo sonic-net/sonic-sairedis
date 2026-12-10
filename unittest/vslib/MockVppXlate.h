@@ -31,6 +31,18 @@ struct VppRouteCall
     std::vector<std::string> nextHops;
 };
 
+struct VppMySidCall
+{
+    vpp_my_sid_entry_t entry;
+    bool isDelete;
+};
+
+struct VppSrSteerCall
+{
+    vpp_sr_steer_t steer;
+    bool isDelete;
+};
+
 /**
  * @brief One vpp_pbh_profile_add_del() call, carrying the field vector exactly
  * as the SAI translation produced it.
@@ -176,6 +188,14 @@ struct VppMock
     std::map<uint32_t, vpp_route_stats_t> routeStats;
     // Active FIB next hop sw_if_index list per (table, prefix)
     std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
+
+    // SRv6 arguments copied at the call boundary.
+    std::vector<VppMySidCall> mySidCalls;
+    std::vector<vpp_sidlist_t> sidlistAdds;
+    std::vector<vpp_ip_addr_t> sidlistDeletes;
+    std::vector<VppSrSteerCall> srSteerCalls;
+    std::vector<vpp_ip_addr_t> srEncapSources;
+    int srEncapSourceResult = 0;
 
     // sonic-ext features reported as enabled. "iface-loopback" keeps its own
     // flag because the loopback tests predate this set.

@@ -621,6 +621,45 @@ extern "C" int __wrap_vpp_sw_interface_find_by_ip(vpp_ip_addr_t *, uint32_t, uin
     return vppMock().findByIpResult;
 }
 
+extern "C" int __wrap_vpp_my_sid_entry_add_del(vpp_my_sid_entry_t *entry, bool is_del)
+{
+    SWSS_LOG_ENTER();
+    vppMock().mySidCalls.push_back({*entry, is_del});
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sidlist_add(vpp_sidlist_t *sidlist)
+{
+    SWSS_LOG_ENTER();
+    vppMock().sidlistAdds.push_back(*sidlist);
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sidlist_del(vpp_ip_addr_t *bsid)
+{
+    SWSS_LOG_ENTER();
+    vppMock().sidlistDeletes.push_back(*bsid);
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sr_steer_add_del(vpp_sr_steer_t *steer, bool is_del)
+{
+    SWSS_LOG_ENTER();
+    auto& mock = vppMock();
+    mock.srSteerCalls.push_back({*steer, is_del});
+    mock.calls.push_back({"vpp_sr_steer_add_del", "", 0, 0, !is_del});
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sr_set_encap_source(vpp_ip_addr_t *source)
+{
+    SWSS_LOG_ENTER();
+    auto& mock = vppMock();
+    mock.srEncapSources.push_back(*source);
+    mock.calls.push_back({"vpp_sr_set_encap_source", "", 0, 0, false});
+    return mock.srEncapSourceResult;
+}
+
 extern "C" int __wrap_vpp_intf_stats_query(const char *name, vpp_interface_stats_t *stats)
 {
     SWSS_LOG_ENTER();
