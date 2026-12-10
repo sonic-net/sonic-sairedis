@@ -168,6 +168,73 @@ const char* SwitchVpp::resolveNexthopMemberHwif(
     return NULL;
 }
 
+static sai_object_id_t routeVirtualRouter(
+        _In_ const std::string &serializedObjectId)
+{
+    SWSS_LOG_ENTER();
+
+    sai_route_entry_t route_entry;
+    sai_deserialize_route_entry(serializedObjectId, route_entry);
+    return route_entry.vr_id;
+}
+
+bool SwitchVpp::resolveCrossVrfRifTable(
+        _In_ sai_object_id_t route_vr_id,
+        _In_ sai_object_id_t rif_oid,
+        _Out_ uint32_t &target_vrf_id)
+{
+    SWSS_LOG_ENTER();
+
+    if (RealObjectIdManager::objectTypeQuery(rif_oid) != SAI_OBJECT_TYPE_ROUTER_INTERFACE)
+    {
+        return false;
+    }
+
+    sai_attribute_t rif_attr;
+    rif_attr.id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+    if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_oid, 1, &rif_attr) != SAI_STATUS_SUCCESS)
+    {
+        return false;
+    }
+
+    sai_object_id_t rif_vr_id = rif_attr.value.oid;
+    if (rif_vr_id == SAI_NULL_OBJECT_ID || rif_vr_id == route_vr_id)
+    {
+        return false;
+    }
+
+    // The default virtual router is table 0 whether or not it is registered.
+    // Any other router without a table must not resolve to table 0.
+    auto vr_table = [this](sai_object_id_t vr_id, uint32_t &table) {
+        auto vrf = vpp_get_ip_vrf(vr_id);
+        if (vrf != nullptr)
+        {
+            table = vrf->m_vrf_id;
+            return true;
+        }
+        sai_attribute_t attr;
+        attr.id = SAI_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID;
+        if (get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &attr) == SAI_STATUS_SUCCESS &&
+            attr.value.oid == vr_id)
+        {
+            table = 0;
+            return true;
+        }
+        SWSS_LOG_ERROR("VRF(%s) has no VPP table", sai_serialize_object_id(vr_id).c_str());
+        return false;
+    };
+
+    uint32_t src_table = 0;
+    uint32_t dst_table = 0;
+    if (!vr_table(route_vr_id, src_table) || !vr_table(rif_vr_id, dst_table) || src_table == dst_table)
+    {
+        return false;
+    }
+
+    target_vrf_id = dst_table;
+    return true;
+}
+
 sai_status_t SwitchVpp::IpRouteAddRemove(
         _In_ const SaiObject* route_obj,
         _In_ bool is_add,
@@ -260,6 +327,41 @@ sai_status_t SwitchVpp::IpRouteAddRemove(
         if (IpRouteNexthopGroupEntry(next_hop_oid, &nxthop_group) == SAI_STATUS_SUCCESS)
         {
             config_ip_route = true;
+        }
+    }
+    else if (SAI_OBJECT_TYPE_ROUTER_INTERFACE == RealObjectIdManager::objectTypeQuery(next_hop_oid))
+    {
+        // A route leaked from another VRF through one of that VRF's router
+        // interfaces is looked up again in that VRF's table. A router interface
+        // in the route's own VRF is a connected route and is not programmed.
+        uint32_t target_vrf_id = 0;
+        if (resolveCrossVrfRifTable(route_entry.vr_id, next_hop_oid, target_vrf_id))
+        {
+            std::shared_ptr<IpVrfInfo> vrf = vpp_get_ip_vrf(route_entry.vr_id);
+            uint32_t vrf_id = vrf == nullptr ? 0 : vrf->m_vrf_id;
+            vpp_ip_route_t *ip_route = (vpp_ip_route_t *)
+                calloc(1, sizeof(vpp_ip_route_t) + sizeof(vpp_ip_nexthop_t));
+            if (!ip_route) {
+                return SAI_STATUS_FAILURE;
+            }
+
+            create_route_prefix_entry(&route_entry, ip_route);
+            ip_route->vrf_id = vrf_id;
+            ip_route->is_multipath = !is_add;
+            ip_route->nexthop_cnt = 1;
+            ip_route->nexthop[0].addr.sa_family = ip_route->prefix_addr.sa_family;
+            ip_route->nexthop[0].sw_if_index = (uint32_t)~0;
+            ip_route->nexthop[0].weight = 1;
+            ip_route->nexthop[0].type = VPP_NEXTHOP_TABLE_LOOKUP;
+            ip_route->nexthop[0].nh_table_id = target_vrf_id;
+
+            ret = ip_route_add_del_get_stats(ip_route, is_add, is_add ? stats_index : NULL);
+            free(ip_route);
+
+            SWSS_LOG_NOTICE("%s ip route in VS %s status %d table %u via lookup in table %u",
+                            is_add ? "Add" : "Remove",
+                            serializedObjectId.c_str(), ret, vrf_id, target_vrf_id);
+            return ret == 0 ? SAI_STATUS_SUCCESS : SAI_STATUS_FAILURE;
         }
     }
 
@@ -575,9 +677,10 @@ sai_status_t SwitchVpp::addIpRoute(
         }
     }
 
-    /* Check if route has a NEXT_HOP_ID pointing to a real nexthop (NH or NHG).
-     * Routes pointing to PORT or ROUTER_INTERFACE (e.g. Loopback0 IP2ME routes)
-     * still need the loopback check. */
+    /* Check if route has a NEXT_HOP_ID pointing to a real nexthop (NH or NHG,
+     * or a router interface in another VRF). Routes pointing to PORT or a
+     * ROUTER_INTERFACE in their own VRF (e.g. Loopback0 IP2ME routes) still
+     * need the loopback check. */
     {
         sai_attribute_t nh_attr;
         nh_attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
@@ -585,8 +688,14 @@ sai_status_t SwitchVpp::addIpRoute(
             nh_attr.value.oid != SAI_NULL_OBJECT_ID)
         {
             auto oid_type = RealObjectIdManager::objectTypeQuery(nh_attr.value.oid);
+            uint32_t target_vrf_id = 0;
             if (oid_type == SAI_OBJECT_TYPE_NEXT_HOP ||
                 oid_type == SAI_OBJECT_TYPE_NEXT_HOP_GROUP)
+            {
+                hasNexthopAttr = true;
+            }
+            else if (oid_type == SAI_OBJECT_TYPE_ROUTER_INTERFACE &&
+                     resolveCrossVrfRifTable(routeVirtualRouter(serializedObjectId), nh_attr.value.oid, target_vrf_id))
             {
                 hasNexthopAttr = true;
             }
@@ -863,9 +972,11 @@ sai_status_t SwitchVpp::updateIpRoute(
 
         // Whether IpRouteAddRemove() programs a FORWARD route through this next
         // hop or next hop group as VPP paths.
-        auto has_paths = [this](sai_object_id_t next_hop) {
+        const sai_object_id_t route_vr_id = routeVirtualRouter(serializedObjectId);
+        auto has_paths = [this, route_vr_id](sai_object_id_t next_hop) {
             nexthop_grp_config_t *nxthop_group = NULL;
             sai_status_t status = SAI_STATUS_FAILURE;
+            uint32_t target_vrf_id = 0;
             switch (RealObjectIdManager::objectTypeQuery(next_hop))
             {
                 case SAI_OBJECT_TYPE_NEXT_HOP:
@@ -874,6 +985,8 @@ sai_status_t SwitchVpp::updateIpRoute(
                 case SAI_OBJECT_TYPE_NEXT_HOP_GROUP:
                     status = IpRouteNexthopGroupEntry(next_hop, &nxthop_group);
                     break;
+                case SAI_OBJECT_TYPE_ROUTER_INTERFACE:
+                    return resolveCrossVrfRifTable(route_vr_id, next_hop, target_vrf_id);
                 default:
                     break;
             }
@@ -1029,8 +1142,14 @@ sai_status_t SwitchVpp::removeIpRoute(
             attr.value.oid != SAI_NULL_OBJECT_ID)
         {
             auto oid_type = RealObjectIdManager::objectTypeQuery(attr.value.oid);
+            uint32_t target_vrf_id = 0;
             if (oid_type == SAI_OBJECT_TYPE_NEXT_HOP ||
                 oid_type == SAI_OBJECT_TYPE_NEXT_HOP_GROUP)
+            {
+                hasNexthopAttr = true;
+            }
+            else if (oid_type == SAI_OBJECT_TYPE_ROUTER_INTERFACE &&
+                     resolveCrossVrfRifTable(routeVirtualRouter(serializedObjectId), attr.value.oid, target_vrf_id))
             {
                 hasNexthopAttr = true;
             }

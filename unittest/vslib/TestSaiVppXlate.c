@@ -3,6 +3,8 @@
 #include "../../vslib/vpp/vppxlate/SaiVppXlate.c"
 
 static void *request_message;
+static int request_bytes;
+static u8 route_request[1024];
 static int reply_status;
 static int check_cache_locks;
 static unsigned int cache_updates;
@@ -64,6 +66,7 @@ void *__wrap_vl_socket_client_msg_alloc(int nbytes)
 {
     assert(request_message == NULL);
     request_message = calloc(1, nbytes);
+    request_bytes = nbytes;
     assert(request_message != NULL);
     return request_message;
 }
@@ -75,16 +78,29 @@ int __wrap_vl_socket_client_write(void)
 
 int __wrap_vl_socket_client_read(int wait)
 {
-    vl_api_create_subif_t *request = request_message;
-    assert(request != NULL);
-    if (ntohs(request->_vl_msg_id) == VL_API_CREATE_SUBIF) {
+    uint16_t msg_id = 0;
+    assert(request_message != NULL);
+    assert(request_bytes >= (int)sizeof(msg_id));
+    memcpy(&msg_id, request_message, sizeof(msg_id));
+    msg_id = ntohs(msg_id);
+    if (msg_id == VL_API_IP_ROUTE_ADD_DEL + ip_msg_id_base) {
+        assert(request_bytes >= (int)sizeof(vl_api_ip_route_add_del_t));
+        assert(request_bytes <= (int)sizeof(route_request));
+        memcpy(route_request, request_message, (size_t)request_bytes);
+        const vl_api_ip_route_add_del_t *route_req = request_message;
+        vl_api_ip_route_add_del_reply_t reply = {0};
+        reply.context = route_req->context;
+        reply.stats_index = htonl(7);
+        vl_api_ip_route_add_del_reply_t_handler(&reply);
+    } else if (msg_id == VL_API_CREATE_SUBIF) {
+        const vl_api_create_subif_t *subif_req = request_message;
         vl_api_create_subif_reply_t reply = {0};
-        reply.context = request->context;
+        reply.context = subif_req->context;
         reply.retval = htonl((uint32_t)reply_status);
         reply.sw_if_index = htonl(139);
         vl_api_create_subif_reply_t_handler(&reply);
     } else {
-        assert(ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF);
+        assert(msg_id == VL_API_DELETE_SUBIF);
         vl_api_delete_subif_reply_t reply = {0};
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_delete_subif_reply_t_handler(&reply);
@@ -159,6 +175,81 @@ static int test_subinterface_cache(void)
                 unlocked_cache_updates, cache_updates);
         return 10;
     }
+    return 0;
+}
+
+static void set_address(vpp_ip_addr_t *addr, int family, const char *text)
+{
+    addr->sa_family = family;
+    if (family == AF_INET)
+        assert(inet_pton(AF_INET, text, &addr->addr.ip4.sin_addr) == 1);
+    else
+        assert(inet_pton(AF_INET6, text, &addr->addr.ip6.sin6_addr) == 1);
+}
+
+/*
+ * A table lookup path carries no interface and no next hop address, only the
+ * table to look the packet up in again; VPP builds an ip4/ip6-lookup-in-table
+ * path from that. A normal path next to it keeps table 0.
+ */
+static int test_table_lookup_route(int family, const char *prefix, const char *next_hop)
+{
+    memset(route_request, 0, sizeof(route_request));
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    /* Keep IP message ids clear of the interface ones the read stub also answers. */
+    ip_msg_id_base = 1000;
+
+    vpp_ip_route_t *route = calloc(1, sizeof(*route) + 2 * sizeof(vpp_ip_nexthop_t));
+    assert(route != NULL);
+    set_address(&route->prefix_addr, family, prefix);
+    route->prefix_len = family == AF_INET ? 24 : 64;
+    route->vrf_id = 5;
+    route->nexthop_cnt = 2;
+
+    vpp_ip_nexthop_t *lookup = &route->nexthop[0];
+    set_address(&lookup->addr, family, next_hop);
+    lookup->sw_if_index = 9;
+    lookup->type = VPP_NEXTHOP_TABLE_LOOKUP;
+    lookup->nh_table_id = 12;
+    lookup->weight = 1;
+
+    vpp_ip_nexthop_t *normal = &route->nexthop[1];
+    set_address(&normal->addr, family, next_hop);
+    normal->sw_if_index = 3;
+    normal->type = VPP_NEXTHOP_NORMAL;
+    normal->nh_table_id = 12;
+    normal->weight = 1;
+
+    uint32_t stats_index = 0;
+    int rc = ip_route_add_del_get_stats(route, true, &stats_index);
+    free(route);
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    ip_msg_id_base = 0;
+    if (rc || stats_index != 7)
+        return 20;
+
+    vl_api_ip_route_add_del_t *mp = (vl_api_ip_route_add_del_t *)route_request;
+    vl_api_fib_path_t *paths = mp->route.paths;
+    const u32 proto = family == AF_INET ? FIB_API_PATH_NH_PROTO_IP4 : FIB_API_PATH_NH_PROTO_IP6;
+    vl_api_address_union_t zero = {0};
+
+    if (!mp->is_add || mp->route.n_paths != 2 || ntohl(mp->route.table_id) != 5)
+        return 21;
+    if (ntohl(paths[0].type) != FIB_API_PATH_TYPE_NORMAL ||
+        ntohl(paths[0].sw_if_index) != (u32)~0 ||
+        memcmp(&paths[0].nh.address, &zero, sizeof(zero)) ||
+        ntohl(paths[0].proto) != proto ||
+        ntohl(paths[0].table_id) != 12)
+        return 22;
+    if (ntohl(paths[1].type) != FIB_API_PATH_TYPE_NORMAL ||
+        ntohl(paths[1].sw_if_index) != 3 ||
+        !memcmp(&paths[1].nh.address, &zero, sizeof(zero)) ||
+        ntohl(paths[1].proto) != proto ||
+        paths[1].table_id != 0)
+        return 23;
     return 0;
 }
 
@@ -301,5 +392,11 @@ int main(void)
     if (!vat_main.result_ready || vat_main.retval)
         return 15;
 
-    return test_subinterface_cache();
+    int rc = test_subinterface_cache();
+    if (rc)
+        return rc;
+    rc = test_table_lookup_route(AF_INET, "203.0.113.0", "192.0.2.1");
+    if (rc)
+        return rc;
+    return test_table_lookup_route(AF_INET6, "2001:db8:44::", "2001:db8::1");
 }

@@ -29,6 +29,11 @@ struct VppRouteCall
     bool isMultipath;
     uint32_t nextHopCount;
     std::vector<std::string> nextHops;
+    uint32_t vrfId;
+    // Per path, in the order of nextHops.
+    std::vector<vpp_nexthop_type_e> nextHopTypes;
+    std::vector<uint32_t> nextHopSwIfIndexes;
+    std::vector<uint32_t> nextHopTableIds;
 };
 
 /**
