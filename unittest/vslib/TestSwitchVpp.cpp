@@ -4687,6 +4687,8 @@ class SwitchVppVxlanTest : public SwitchVppTunnelNexthop
 
         void createStaticTerm(sai_object_id_t& term)
         {
+            SWSS_LOG_ENTER();
+
             const uint16_t vlanId = 905;
             const auto vlan = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN, m_switchId);
             sai_attribute_t vlanAttr{};
