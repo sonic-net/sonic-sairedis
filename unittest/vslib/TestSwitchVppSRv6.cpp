@@ -25,6 +25,8 @@ constexpr uint32_t SteeringTable = 42;
 
 void expectAddress(const vpp_ip_addr_t& address, const char* expected, int family = AF_INET6)
 {
+    SWSS_LOG_ENTER();
+
     ASSERT_EQ(family, address.sa_family);
     const void* bytes = family == AF_INET
         ? static_cast<const void*>(&address.addr.ip4.sin_addr)
@@ -36,6 +38,8 @@ void expectAddress(const vpp_ip_addr_t& address, const char* expected, int famil
 
 void expectBindingSid(const vpp_ip_addr_t& bsid, sai_object_id_t sidlist)
 {
+    SWSS_LOG_ENTER();
+
     ASSERT_EQ(AF_INET6, bsid.sa_family);
     EXPECT_EQ(AF_INET6, bsid.addr.ip6.sin6_family);
     std::array<uint8_t, sizeof(sai_ip6_t)> expected{0xfe, 0xc0};
@@ -52,6 +56,8 @@ protected:
     sai_status_t createObject(sai_object_type_t type, sai_object_id_t& oid,
             std::initializer_list<sai_attribute_t> attrs)
     {
+        SWSS_LOG_ENTER();
+
         oid = m_mgr->allocateNewObjectId(type, m_switchId);
         return m_sw->create(type, sai_serialize_object_id(oid), m_switchId,
                 static_cast<uint32_t>(attrs.size()), attrs.begin());
@@ -59,6 +65,8 @@ protected:
 
     sai_status_t createSidlist(sai_object_id_t& oid, sai_srv6_sidlist_type_t type)
     {
+        SWSS_LOG_ENTER();
+
         sai_ip6_t segments[2] = {};
         sai_deserialize_ipv6(FirstSegment, segments[0]);
         sai_deserialize_ipv6(SecondSegment, segments[1]);
@@ -74,6 +82,8 @@ protected:
 
     void createSteeringNextHop(sai_object_id_t sidlist, const char* source, sai_object_id_t& nextHop)
     {
+        SWSS_LOG_ENTER();
+
         sai_object_id_t rif = SAI_NULL_OBJECT_ID;
         sai_attribute_t rifType = {};
         rifType.id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
@@ -115,6 +125,8 @@ protected:
 
     std::string routeKey(sai_object_id_t vr, const char* prefix) const
     {
+        SWSS_LOG_ENTER();
+
         sai_route_entry_t route = {};
         route.switch_id = m_switchId;
         route.vr_id = vr;
@@ -124,6 +136,8 @@ protected:
 
     sai_status_t createRoute(const std::string& key, sai_object_id_t nextHop)
     {
+        SWSS_LOG_ENTER();
+
         m_sw->nbr_env_read = true;
         m_sw->nbr_active = true;
 
@@ -147,6 +161,8 @@ class SwitchVppSrv6MySidTest : public SwitchVppSrv6Test, public ::testing::WithP
 protected:
     void createAdjacency(sai_object_id_t& nextHop)
     {
+        SWSS_LOG_ENTER();
+
         // Local SID resolution needs the RIF attributes and the port's VPP interface mapping.
         const auto port = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_PORT, m_switchId);
         ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(

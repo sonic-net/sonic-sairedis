@@ -189,7 +189,7 @@ struct VppMock
     // Active FIB next hop sw_if_index list per (table, prefix)
     std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
 
-    // SRv6 arguments copied at the call boundary.
+    // Segment routing arguments copied at the call boundary.
     std::vector<VppMySidCall> mySidCalls;
     std::vector<vpp_sidlist_t> sidlistAdds;
     std::vector<vpp_ip_addr_t> sidlistDeletes;
