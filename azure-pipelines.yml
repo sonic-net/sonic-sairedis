@@ -13,6 +13,7 @@ trigger:
   branches:
     include:
     - master
+    - gh-readonly-queue/master/*
     - 202???
     - 201???
 
@@ -62,12 +63,13 @@ variables:
 
 stages:
 - stage: Build
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')))
 
   jobs:
   - template: .azure-pipelines/build-template.yml
     parameters:
       arch: amd64
-      pool: sonicso1ES-amd64
+      pool: sonicso1ES-amd64-submod
       artifact_name: sonic-sairedis-${{ parameters.debian_version }}
       syslog_artifact_name: sonic-sairedis.syslog
       run_unit_test: true
@@ -76,12 +78,13 @@ stages:
       vpp_run_id: ${{ parameters.vpp_run_id }}
 
 - stage: BuildAsan
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')))
   dependsOn: []
   jobs:
   - template: .azure-pipelines/build-template.yml
     parameters:
       arch: amd64
-      pool: sonicso1ES-amd64
+      pool: sonicso1ES-amd64-submod
       artifact_name: sonic-sairedis-asan-${{ parameters.debian_version }}
       syslog_artifact_name: sonic-sairedis-asan.syslog
       asan: true
@@ -93,25 +96,44 @@ stages:
 - stage: BuildArm
   dependsOn: []
   jobs:
-  - template: .azure-pipelines/build-template.yml
-    parameters:
-      arch: armhf
-      timeout: 180
-      pool: sonicso1ES-armhf
-      artifact_name: sonic-sairedis-${{ parameters.debian_version }}.armhf
-      syslog_artifact_name: sonic-sairedis.syslog.armhf
-      debian_version: ${{ parameters.debian_version }}
+  - ${{ if startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/') }}:
+    - job: MergeQueue_armhf
+      displayName: armhf
+      pool: server
+      timeoutInMinutes: 5
+      steps:
+      - task: Delay@1
+        inputs:
+          delayForMinutes: '0'
+    - job: MergeQueue_arm64
+      displayName: arm64
+      pool: server
+      timeoutInMinutes: 5
+      steps:
+      - task: Delay@1
+        inputs:
+          delayForMinutes: '0'
+  - ${{ else }}:
+    - template: .azure-pipelines/build-template.yml
+      parameters:
+        arch: armhf
+        timeout: 180
+        pool: sonicso1ES-armhf
+        artifact_name: sonic-sairedis-${{ parameters.debian_version }}.armhf
+        syslog_artifact_name: sonic-sairedis.syslog.armhf
+        debian_version: ${{ parameters.debian_version }}
 
-  - template: .azure-pipelines/build-template.yml
-    parameters:
-      arch: arm64
-      timeout: 180
-      pool: sonicso1ES-arm64
-      artifact_name: sonic-sairedis-${{ parameters.debian_version }}.arm64
-      syslog_artifact_name: sonic-sairedis.syslog.arm64
-      debian_version: ${{ parameters.debian_version }}
+    - template: .azure-pipelines/build-template.yml
+      parameters:
+        arch: arm64
+        timeout: 180
+        pool: sonicso1ES-arm64
+        artifact_name: sonic-sairedis-${{ parameters.debian_version }}.arm64
+        syslog_artifact_name: sonic-sairedis.syslog.arm64
+        debian_version: ${{ parameters.debian_version }}
 
 - stage: BuildTrixie
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')))
   dependsOn: []
   jobs:
   - job: ResolveVpp
@@ -172,7 +194,7 @@ stages:
   - template: .azure-pipelines/build-template.yml
     parameters:
       arch: amd64
-      pool: sonicso1ES-amd64
+      pool: sonicso1ES-amd64-submod
       depends_on: ResolveVpp
       staged_upstreams:
       - artifact: vpp-resolved-trixie
@@ -203,7 +225,7 @@ stages:
 
 - stage: BuildSaiTestVpp
   dependsOn: BuildTrixie
-  condition: succeeded('BuildTrixie')
+  condition: and(not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')), succeeded('BuildTrixie'))
   variables:
     VPP_RUN_ID: $[ stageDependencies.BuildTrixie.ResolveVpp.outputs['resolveVppRun.VPP_RUN_ID'] ]
   jobs:
@@ -218,7 +240,7 @@ stages:
 
 - stage: TestSaiVpp
   dependsOn: BuildSaiTestVpp
-  condition: succeeded('BuildSaiTestVpp')
+  condition: and(not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')), succeeded('BuildSaiTestVpp'))
   jobs:
   - template: .azure-pipelines/test-sai-vpp-template.yml
     parameters:
@@ -227,41 +249,61 @@ stages:
 
 - stage: BuildSwss
   dependsOn: Build
-  condition: succeeded('Build')
+  condition: or(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/'), succeeded('Build'))
   jobs:
-  - template: .azure-pipelines/build-template.yml@sonic-swss
-    parameters:
-      repo: sonic-swss
-      arch: amd64
-      timeout: 90
-      pool: sonicso1ES-amd64
-      artifact_name: sonic-swss-${{ parameters.debian_version }}
-      debian_version: ${{ parameters.debian_version }}
-      staged_upstreams:
-        - artifact: sonic-sairedis-${{ parameters.debian_version }}
-          name: sonic-sairedis
+  - ${{ if startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/') }}:
+    - job: MergeQueue_amd64
+      displayName: amd64
+      pool: server
+      timeoutInMinutes: 5
+      steps:
+      - task: Delay@1
+        inputs:
+          delayForMinutes: '0'
+  - ${{ else }}:
+    - template: .azure-pipelines/build-template.yml@sonic-swss
+      parameters:
+        repo: sonic-swss
+        arch: amd64
+        timeout: 90
+        pool: sonicso1ES-amd64-submod
+        artifact_name: sonic-swss-${{ parameters.debian_version }}
+        debian_version: ${{ parameters.debian_version }}
+        staged_upstreams:
+          - artifact: sonic-sairedis-${{ parameters.debian_version }}
+            name: sonic-sairedis
 
 - stage: BuildDocker
   dependsOn: BuildSwss
-  condition: succeeded('BuildSwss')
+  condition: or(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/'), succeeded('BuildSwss'))
   jobs:
-  - template: .azure-pipelines/build-docker-sonic-vs-template.yml@sonic-swss
-    parameters:
-      repo: sonic-swss
-      swss_common_artifact_name: sonic-swss-common-${{ parameters.debian_version }}
-      sairedis_artifact_name: sonic-sairedis-${{ parameters.debian_version }}
-      sairedis_current_run: true
-      swss_artifact_name: sonic-swss-${{ parameters.debian_version }}
-      artifact_name: docker-sonic-vs
-      debug_pkg: libsairedis-dbgsym
-      include_gcov: false
-      include_vpp: true
+  - ${{ if startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/') }}:
+    - job: MergeQueue_amd64
+      displayName: amd64
+      pool: server
+      timeoutInMinutes: 5
+      steps:
+      - task: Delay@1
+        inputs:
+          delayForMinutes: '0'
+  - ${{ else }}:
+    - template: .azure-pipelines/build-docker-sonic-vs-template.yml@sonic-swss
+      parameters:
+        repo: sonic-swss
+        swss_common_artifact_name: sonic-swss-common-${{ parameters.debian_version }}
+        sairedis_artifact_name: sonic-sairedis-${{ parameters.debian_version }}
+        sairedis_current_run: true
+        swss_artifact_name: sonic-swss-${{ parameters.debian_version }}
+        artifact_name: docker-sonic-vs
+        debug_pkg: libsairedis-dbgsym
+        include_gcov: false
+        include_vpp: true
 
 - stage: BuildDockerAsan
   dependsOn:
     - BuildAsan
     - BuildSwss
-  condition: and(succeeded('BuildAsan'), succeeded('BuildSwss'))
+  condition: and(not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')), and(succeeded('BuildAsan'), succeeded('BuildSwss')))
   jobs:
   - template: .azure-pipelines/build-docker-sonic-vs-template.yml@sonic-swss
     parameters:
@@ -278,18 +320,28 @@ stages:
 
 - stage: Test
   dependsOn: BuildDocker
-  condition: succeeded('BuildDocker')
+  condition: or(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/'), succeeded('BuildDocker'))
   jobs:
-  - template: .azure-pipelines/test-docker-sonic-vs-template.yml@sonic-swss
-    parameters:
-      repo: sonic-swss
-      timeout: 360
-      log_artifact_name: log
-      debian_version: ${{ parameters.debian_version }}
+  - ${{ if startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/') }}:
+    - job: MergeQueue_vstest
+      displayName: vstest
+      pool: server
+      timeoutInMinutes: 5
+      steps:
+      - task: Delay@1
+        inputs:
+          delayForMinutes: '0'
+  - ${{ else }}:
+    - template: .azure-pipelines/test-docker-sonic-vs-template.yml@sonic-swss
+      parameters:
+        repo: sonic-swss
+        timeout: 360
+        log_artifact_name: log
+        debian_version: ${{ parameters.debian_version }}
 
 - stage: TestAsan
   dependsOn: BuildDockerAsan
-  condition: succeeded('BuildDockerAsan')
+  condition: and(not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/master/')), succeeded('BuildDockerAsan'))
   jobs:
   - template: .azure-pipelines/test-docker-sonic-vs-template.yml@sonic-swss
     parameters:
