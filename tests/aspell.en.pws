@@ -36,6 +36,7 @@ EIO
 ENI
 ENOENT
 ETERM
+ERSPAN
 ecmp
 ECMP
 FDB
@@ -175,6 +176,7 @@ deserialize
 deserialized
 deserializer
 dest
+dst
 destructor
 dev
 didn
