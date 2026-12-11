@@ -63,7 +63,7 @@ namespace saivs_test
         scc->insert(sc);
 
         m_mgr = std::make_shared<RealObjectIdManager>(0, scc);
-        m_sw = std::make_shared<SwitchVpp>(m_switchId, m_mgr, sc);
+        m_sw = makeSwitch(sc);
 
         ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_default_virtual_router());
 
@@ -90,6 +90,14 @@ namespace saivs_test
         SWSS_LOG_ENTER();
 
         return false;
+    }
+
+    std::shared_ptr<SwitchVpp> SwitchVppTest::makeSwitch(
+            const std::shared_ptr<SwitchConfig>& sc)
+    {
+        SWSS_LOG_ENTER();
+
+        return std::make_shared<SwitchVpp>(m_switchId, m_mgr, sc);
     }
 
     sai_status_t SwitchVppTest::setSwitch(

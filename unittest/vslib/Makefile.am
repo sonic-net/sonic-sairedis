@@ -66,7 +66,8 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
-				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp
+				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp \
+				TestSwitchVppBfd.cpp
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
@@ -82,6 +83,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				ip6_nbr_add_del \
 				set_sw_interface_l2_bridge interface_set_state refresh_interfaces_list \
 				vpp_set_mac_event_cb vpp_l2fib_dump vpp_bfd_session_dump vpp_ip_flow_hash_set set_interface_vrf \
+				bfd_udp_add bfd_udp_del bfd_udp_set_tos \
 				get_interface_vrf ip_vrf_add ip_vrf_del interface_ip_address_del_all \
 				init_vpp_client vpp_wait_for_events vpp_drain_events vpp_sync_for_events vpp_ev_dequeue \
 				interface_set_promiscuous set_l2_interface_vlan_tag_rewrite set_bridge_domain_flags \

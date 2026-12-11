@@ -499,3 +499,5 @@ sFlow
 SVI
 VNIs
 decapsulate
+TOS
+multihop
