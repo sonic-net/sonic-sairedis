@@ -111,7 +111,9 @@ the Make source lists still match the 373 target/source pairs audited at
 `c41b95c` with the same SAI gitlink. The BVI admin state change adds one more
 VPP test linker wrapper, `sw_interface_feature_enable_disable`, under the same
 `if USE_VPP`. The in-place route update adds two more, `vpp_route_stats_query`
-and `vpp_route_stats_dump_all`.
+and `vpp_route_stats_dump_all`. The MPLS in-segment tests add the
+`TestSwitchVppMpls.cpp` unit test and the `mpls_route_add_del` wrapper under the
+same `if USE_VPP`.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.

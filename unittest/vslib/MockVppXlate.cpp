@@ -360,10 +360,32 @@ extern "C" int __wrap_sw_interface_set_mpls_enable(const char *name, bool enable
     return ret;
 }
 
-extern "C" int __wrap_mpls_table_add_del(uint32_t, bool)
+extern "C" int __wrap_mpls_table_add_del(uint32_t table_id, bool)
 {
     SWSS_LOG_ENTER();
-    return 0;
+    vppMock().mplsTableCalls.push_back(table_id);
+    return vppMock().mplsTableResult;
+}
+
+extern "C" int __wrap_mpls_route_add_del(vpp_mpls_route_t *route, bool is_add)
+{
+    SWSS_LOG_ENTER();
+    auto& mock = vppMock();
+    const auto& nh = route->nexthop[0];
+    char next_hop[INET6_ADDRSTRLEN] = {};
+    if (nh.addr.sa_family == AF_INET)
+    {
+        inet_ntop(AF_INET, &nh.addr.addr.ip4.sin_addr, next_hop, sizeof(next_hop));
+    }
+    else
+    {
+        inet_ntop(AF_INET6, &nh.addr.addr.ip6.sin6_addr, next_hop, sizeof(next_hop));
+    }
+    auto index = mock.mplsRouteCalls.size();
+    mock.mplsRouteCalls.push_back({is_add, route->table_id, route->label, route->eos,
+            route->eos_proto_af, next_hop, nh.sw_if_index, nh.hwif_name ? nh.hwif_name : "",
+            std::vector<vpp_mpls_label_t>(nh.label_stack, nh.label_stack + nh.n_labels)});
+    return index < mock.mplsRouteResults.size() ? mock.mplsRouteResults[index] : 0;
 }
 
 extern "C" int __wrap_vpp_sonic_ext_feature_get(const char *feature, bool *enabled)

@@ -74,6 +74,23 @@ struct VppRuleStatsCall
     uint32_t rule_index;
 };
 
+/**
+ * @brief One mpls_route_add_del() call, with the path of its single next hop.
+ * hwifName is empty when the caller left the path recursive.
+ */
+struct VppMplsRouteCall
+{
+    bool isAdd;
+    uint32_t tableId;
+    uint32_t label;
+    uint8_t eos;
+    int eosProtoAf;
+    std::string nextHop;
+    uint32_t swIfIndex;
+    std::string hwifName;
+    std::vector<vpp_mpls_label_t> labels;
+};
+
 struct VppAclListCall
 {
     std::string hwif_name;
@@ -238,6 +255,12 @@ struct VppMock
     std::map<std::string, bool> adminUp;
     std::map<std::string, std::array<uint32_t, 4>> mtus;
     std::map<std::string, unsigned int> mplsReferences;
+    // mpls_table_add_del() result, and the tables it was called for
+    int mplsTableResult = 0;
+    std::vector<uint32_t> mplsTableCalls;
+    // Results returned by mpls_route_add_del(), consumed in call order; 0 past the end.
+    std::vector<int> mplsRouteResults;
+    std::vector<VppMplsRouteCall> mplsRouteCalls;
     int l2fibDumpResult = 0;
     // the next dumps that fail, before l2fibDumpResult applies
     unsigned int l2fibDumpFailures = 0;
