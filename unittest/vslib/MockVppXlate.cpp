@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 
@@ -1149,6 +1150,174 @@ int __wrap_vpp_nat44_user_sessions_dump(struct in_addr inside_addr, uint32_t vrf
         cb(&s, ctx);
     }
 
+    return 0;
+}
+
+int __wrap_get_sw_if_idx(const char *ifname)
+{
+    SWSS_LOG_ENTER();
+
+    if (ifname == nullptr)
+    {
+        return -1;
+    }
+
+    ++vppMock().interfaceLookups;
+
+    if (vppMock().missingInterfaces.count(ifname))
+    {
+        return -1;
+    }
+
+    auto it = vppMock().swIfIndexByName.find(ifname);
+
+    if (it != vppMock().swIfIndexByName.end())
+    {
+        return static_cast<int>(it->second);
+    }
+
+    uint32_t idx = vppMock().nextSwIfIndex++;
+    vppMock().swIfIndexByName[ifname] = idx;
+    return static_cast<int>(idx);
+}
+
+int __wrap_vpp_macsec_port_add_del(uint32_t sw_if_index, uint8_t direction,
+                                   uint8_t encrypt, uint8_t send_sci,
+                                   uint8_t replay_protect, uint32_t replay_window,
+                                   bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().macsecPortCalls.push_back(
+            {sw_if_index, direction, encrypt, send_sci, replay_protect,
+             replay_window, is_add});
+    vppMock().calls.push_back(
+            {"vpp_macsec_port_add_del", "", sw_if_index, direction, is_add});
+
+    if (is_add && encrypt == 0)
+    {
+        return -9;
+    }
+
+    return vppMock().macsecPortResult;
+}
+
+int __wrap_vpp_macsec_sc_add_del(uint32_t sw_if_index, uint8_t direction,
+                                 uint64_t sci, uint8_t cipher_suite,
+                                 uint8_t explicit_sci, uint8_t conf_offset,
+                                 bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().macsecScCalls.push_back(
+            {sw_if_index, direction, sci, cipher_suite, explicit_sci,
+             conf_offset, is_add});
+    vppMock().calls.push_back(
+            {"vpp_macsec_sc_add_del", "", sw_if_index, direction, is_add});
+    return vppMock().macsecScResult;
+}
+
+int __wrap_vpp_macsec_sc_set_encoding_an(uint32_t sw_if_index, uint64_t sci,
+                                         uint8_t an)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().macsecEncodingAnCalls.push_back({sw_if_index, sci, an});
+    vppMock().calls.push_back(
+            {"vpp_macsec_sc_set_encoding_an", "", sw_if_index, an, false});
+    return 0;
+}
+
+int __wrap_vpp_macsec_sa_add_del(uint32_t sw_if_index, uint8_t direction,
+                                 uint64_t sci, uint8_t an, const uint8_t sak[32],
+                                 uint8_t sak_len, const uint8_t salt[12],
+                                 uint32_t ssci, uint8_t xpn_en, uint64_t init_xpn,
+                                 bool is_add, uint32_t *sa_index)
+{
+    SWSS_LOG_ENTER();
+
+    VppMacsecSaCall call{};
+
+    call.sw_if_index = sw_if_index;
+    call.direction = direction;
+    call.sci = sci;
+    call.an = an;
+    call.sak_len = sak_len;
+    call.ssci = ssci;
+    call.xpn_en = xpn_en;
+    call.init_xpn = init_xpn;
+    call.is_add = is_add;
+
+    if (sak)
+    {
+        memcpy(call.sak, sak, sizeof(call.sak));
+    }
+
+    if (salt)
+    {
+        memcpy(call.salt, salt, sizeof(call.salt));
+    }
+
+    if (vppMock().macsecSaResult != 0)
+    {
+        vppMock().macsecSaCalls.push_back(call);
+        return vppMock().macsecSaResult;
+    }
+
+    if (is_add)
+    {
+        call.sa_index = vppMock().nextMacsecSaIndex++;
+        if (sa_index)
+        {
+            *sa_index = call.sa_index;
+        }
+    }
+
+    vppMock().macsecSaCalls.push_back(call);
+    vppMock().calls.push_back(
+            {"vpp_macsec_sa_add_del", "", sw_if_index, an, is_add});
+    return 0;
+}
+
+int __wrap_vpp_macsec_sa_set_xpn(uint32_t sw_if_index, uint8_t direction,
+                                 uint64_t sci, uint8_t an, uint64_t xpn)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().macsecXpnCalls.push_back({sw_if_index, direction, sci, an, xpn});
+    vppMock().calls.push_back(
+            {"vpp_macsec_sa_set_xpn", "", sw_if_index, an, false});
+    return vppMock().macsecXpnResult;
+}
+
+int __wrap_vpp_macsec_sa_get_stats(uint32_t sa_index, vpp_macsec_sa_stats_t *stats)
+{
+    SWSS_LOG_ENTER();
+
+    if (stats == nullptr)
+    {
+        return -1;
+    }
+
+    auto it = vppMock().macsecSaStats.find(sa_index);
+
+    if (it == vppMock().macsecSaStats.end())
+    {
+        memset(stats, 0, sizeof(*stats));
+        return 0;
+    }
+
+    *stats = it->second;
+    return 0;
+}
+
+int __wrap_vpp_macsec_sa_clear_stats(uint32_t sw_if_index, uint8_t direction,
+                                     uint64_t sci, uint8_t an)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back(
+            {"vpp_macsec_sa_clear_stats", "", sw_if_index, an, false});
     return 0;
 }
 
