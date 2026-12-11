@@ -2579,6 +2579,36 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
 
     if (attr_mac != NULL)
     {
+        SaiAttrBackup backup;
+        CHECK_STATUS(backupAttr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_mac->id, backup));
+
+        // Put back the stored MAC attribute and the MAC it gave the BVI.
+        auto restore_prev_mac = [&]()
+        {
+            restoreAttr(backup);
+            sai_mac_t prev_mac;
+            bool have_prev_mac = false;
+            if (backup.m_value)
+            {
+                memcpy(prev_mac, backup.m_value->getAttr()->value.mac, sizeof(sai_mac_t));
+                have_prev_mac = true;
+            }
+            else
+            {
+                sai_attribute_t sw_mac_attr{};
+                sw_mac_attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+                if (get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &sw_mac_attr) == SAI_STATUS_SUCCESS)
+                {
+                    memcpy(prev_mac, sw_mac_attr.value.mac, sizeof(sai_mac_t));
+                    have_prev_mac = true;
+                }
+            }
+            if (have_prev_mac)
+            {
+                sw_interface_set_mac(hwif_name, prev_mac);
+            }
+        };
+
         sai_mac_t mac_addr;
         memcpy(mac_addr, attr_mac->value.mac, sizeof(sai_mac_t));
 
@@ -2593,7 +2623,27 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
 
         SWSS_LOG_INFO("Set MAC %s on BVI %s",
                       sai_serialize_mac(attr_mac->value.mac).c_str(), hwif_name);
-        set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_mac);
+        sai_status_t set_status = set_internal(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid, attr_mac);
+        if (set_status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("failed to store MAC %s for router interface %s (status %d)",
+                           sai_serialize_mac(attr_mac->value.mac).c_str(), sid.c_str(), set_status);
+            restore_prev_mac();
+            return set_status;
+        }
+
+        sai_attribute_t vr_attr{};
+        vr_attr.id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+        if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_obj_id, 1, &vr_attr) == SAI_STATUS_SUCCESS)
+        {
+            sai_status_t refresh_status = m_tunnel_mgr.refresh_l3_vni_router_mac(vr_attr.value.oid);
+            if (refresh_status != SAI_STATUS_SUCCESS)
+            {
+                restore_prev_mac();
+                m_tunnel_mgr.refresh_l3_vni_router_mac(vr_attr.value.oid);
+                return refresh_status;
+            }
+        }
     }
 
     // Apply the MTU update

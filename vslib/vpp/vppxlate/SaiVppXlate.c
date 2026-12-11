@@ -1467,6 +1467,13 @@ vl_api_sw_interface_set_mac_address_reply_t_handler (vl_api_sw_interface_set_mac
 }
 
 static void
+vl_api_sw_interface_add_del_mac_address_reply_t_handler (vl_api_sw_interface_add_del_mac_address_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
 vl_api_sw_interface_set_unnumbered_reply_t_handler (vl_api_sw_interface_set_unnumbered_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
@@ -2510,6 +2517,7 @@ static void vpp_base_vpe_init(void)
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_MTU_REPLY), sw_interface_set_mtu_reply) \
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_LINK_SPEED_REPLY), sw_interface_set_link_speed_reply) \
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_MAC_ADDRESS_REPLY), sw_interface_set_mac_address_reply) \
+    _(INTERFACE_MSG_ID(SW_INTERFACE_ADD_DEL_MAC_ADDRESS_REPLY), sw_interface_add_del_mac_address_reply) \
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_UNNUMBERED_REPLY), sw_interface_set_unnumbered_reply) \
     _(INTERFACE_MSG_ID(HW_INTERFACE_SET_MTU_REPLY), hw_interface_set_mtu_reply) \
     _(INTERFACE_MSG_ID(WANT_INTERFACE_EVENTS_REPLY), want_interface_events_reply) \
@@ -6897,6 +6905,49 @@ int sw_interface_set_mac_by_index (uint32_t sw_if_index, uint8_t *mac_address)
     return ret;
 }
 
+int sw_interface_add_del_mac_address (const char *hwif_name, const uint8_t *mac_address, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sw_interface_add_del_mac_address_t *mp;
+    u32 idx;
+    int ret;
+
+    if (hwif_name == NULL || mac_address == NULL) {
+        SAIVPP_ERROR("hwif_name and mac address can't be NULL");
+        return -EINVAL;
+    }
+
+    VPP_LOCK();
+
+    idx = get_swif_idx(vam, hwif_name);
+    if (idx == (u32) -1) {
+        SAIVPP_ERROR("Unable to get sw_index for %s\n", hwif_name);
+        VPP_UNLOCK();
+        return -EINVAL;
+    }
+
+    __plugin_msg_base = interface_msg_id_base;
+
+    M (SW_INTERFACE_ADD_DEL_MAC_ADDRESS, mp);
+
+    mp->sw_if_index = htonl(idx);
+    memcpy(mp->addr, mac_address, sizeof(mp->addr));
+    mp->is_add = is_add;
+
+    S (mp);
+
+    WR (ret);
+
+    ret = vpp_normalize_ret(ret, !is_add, __func__);
+
+    if (ret) { SAIVPP_ERROR("%s failed(%d) %s is_add %d", __func__, ret, hwif_name, is_add); }
+    else { SAIVPP_INFO("%s %s is_add %d", __func__, hwif_name, is_add); }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
 int hw_interface_set_mtu (const char *hwif_name, uint32_t mtu)
 {
     vat_main_t *vam = &vat_main;
@@ -7573,6 +7624,62 @@ int l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint32_t bd
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) sw_if_index %u bd_id %u is_add %d", __func__, ret, sw_if_index, bd_id, is_add); }
     else { SAIVPP_INFO("%s sw_if_index %u bd_id %u is_add %d", __func__, sw_if_index, bd_id, is_add); }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
+int l2fib_add_del_bvi(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_l2fib_add_del_t* mp;
+    u32 idx;
+    int ret;
+
+    if (hwif_name == NULL || mac == NULL)
+    {
+        return -EINVAL;
+    }
+
+    if (bd_id == 0 || bd_id == (uint32_t)~0)
+    {
+        SAIVPP_ERROR("Invalid bridge id for add/del\n");
+        return -EINVAL;
+    }
+
+    VPP_LOCK();
+
+    idx = get_swif_idx(vam, hwif_name);
+    if (idx == (u32) -1)
+    {
+        SAIVPP_ERROR("Unable to get sw_index for %s\n", hwif_name);
+        VPP_UNLOCK();
+        return -EINVAL;
+    }
+
+    __plugin_msg_base = l2_msg_id_base;
+
+    M (L2FIB_ADD_DEL, mp);
+
+    mp->sw_if_index = htonl(idx);
+    memcpy(mp->mac, mac, sizeof(mp->mac));
+    mp->bd_id = htonl(bd_id);
+    mp->is_add = is_add;
+    /* A BVI entry hands frames to the BVI's L3 input (l2_to_bvi), which
+     * accepts a destination MAC that is the BVI's own or one of its
+     * secondary MAC addresses. */
+    mp->static_mac = 1;
+    mp->bvi_mac = 1;
+
+    S (mp);
+
+    WR (ret);
+
+    ret = vpp_normalize_ret(ret, !is_add, __func__);
+
+    if (ret) { SAIVPP_ERROR("%s failed(%d) %s bd_id %u is_add %d", __func__, ret, hwif_name, bd_id, is_add); }
+    else { SAIVPP_INFO("%s %s bd_id %u is_add %d", __func__, hwif_name, bd_id, is_add); }
 
     VPP_UNLOCK();
 

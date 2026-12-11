@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <map>
 #include <set>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -160,6 +161,13 @@ struct VppMock
     // sw_interface_set_mac() result, and the MAC each interface carries.
     int macResult = 0;
     std::map<std::string, std::string> macs;
+    // sw_interface_add_del_mac_address() and l2fib_add_del_bvi() results, and
+    // per interface, the secondary MAC addresses and the BVI L2FIB entries
+    // (MAC address and bridge domain) VPP holds.
+    int secondaryMacResult = 0;
+    int l2fibBviResult = 0;
+    std::map<std::string, std::set<std::string>> secondaryMacs;
+    std::map<std::string, std::set<std::string>> bviFibEntries;
     // sw_interface_set_ip_directed_broadcast() result, for the ref-counted
     // directed-broadcast flag of the sub-net broadcast neighbors.
     int directedBcastResult = 0;
@@ -271,6 +279,14 @@ struct VppMock
     std::set<std::pair<std::string, int>> encapTtlFailures;
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
+    // When true, vpp_vxlan_tunnel_add_del rejects duplicate (source, destination, ports, VNI) adds
+    bool rejectDuplicateVxlanTunnels = false;
+    std::set<std::string> activeVxlanTunnels;
+    int vxlanTunnelDelResult = 0;
+    int nbrAddDelResult = 0;
+    // IPv4 neighbor adds (true) or deletes (false) VPP fails, by address in
+    // network order and sw_if_index
+    std::set<std::tuple<uint32_t, uint32_t, bool>> ip4NbrFailures;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
