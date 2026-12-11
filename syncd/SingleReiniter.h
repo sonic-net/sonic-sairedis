@@ -4,6 +4,7 @@
 #include "VirtualOidTranslator.h"
 #include "BaseRedisClient.h"
 #include "NotificationHandler.h"
+#include "GearboxMdioAccess.h"
 
 #include "meta/SaiInterface.h"
 #include "meta/SaiAttributeList.h"
@@ -31,6 +32,7 @@ namespace syncd
                     _In_ std::shared_ptr<VirtualOidTranslator> translator,
                     _In_ std::shared_ptr<sairedis::SaiInterface> sai,
                     _In_ std::shared_ptr<NotificationHandler> handler,
+                    _In_ std::shared_ptr<GearboxMdioAccess> gearboxMdioAccess,
                     _In_ const ObjectIdMap& vidToRidMap,
                     _In_ const ObjectIdMap& ridToVidMap,
                     _In_ const std::vector<std::string>& asicKeys);
@@ -153,5 +155,7 @@ namespace syncd
             std::shared_ptr<BaseRedisClient> m_client;
 
             std::shared_ptr<NotificationHandler> m_handler;
+
+            std::shared_ptr<GearboxMdioAccess> m_gearboxMdioAccess;
     };
 }

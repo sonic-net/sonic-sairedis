@@ -13,11 +13,13 @@ HardReiniter::HardReiniter(
         _In_ std::shared_ptr<BaseRedisClient> client,
         _In_ std::shared_ptr<VirtualOidTranslator> translator,
         _In_ std::shared_ptr<sairedis::SaiInterface> sai,
-        _In_ std::shared_ptr<NotificationHandler> handler):
+        _In_ std::shared_ptr<NotificationHandler> handler,
+        _In_ std::shared_ptr<GearboxMdioAccess> gearboxMdioAccess):
     m_vendorSai(sai),
     m_translator(translator),
     m_client(client),
-    m_handler(handler)
+    m_handler(handler),
+    m_gearboxMdioAccess(gearboxMdioAccess)
 {
     SWSS_LOG_ENTER();
 
@@ -97,6 +99,7 @@ std::map<sai_object_id_t, std::shared_ptr<syncd::SaiSwitch>> HardReiniter::hardR
                 m_translator,
                 m_vendorSai,
                 m_handler,
+                m_gearboxMdioAccess,
                 m_switchVidToRid.at(kvp.first),
                 m_switchRidToVid.at(kvp.first),
                 kvp.second);

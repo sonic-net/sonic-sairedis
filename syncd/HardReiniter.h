@@ -5,6 +5,7 @@
 #include "VirtualOidTranslator.h"
 #include "BaseRedisClient.h"
 #include "NotificationHandler.h"
+#include "GearboxMdioAccess.h"
 
 #include <string>
 #include <unordered_map>
@@ -27,7 +28,8 @@ namespace syncd
                     _In_ std::shared_ptr<BaseRedisClient> client,
                     _In_ std::shared_ptr<VirtualOidTranslator> translator,
                     _In_ std::shared_ptr<sairedis::SaiInterface> sai,
-                    _In_ std::shared_ptr<NotificationHandler> handler);
+                    _In_ std::shared_ptr<NotificationHandler> handler,
+                    _In_ std::shared_ptr<GearboxMdioAccess> gearboxMdioAccess);
 
             virtual ~HardReiniter();
 
@@ -59,5 +61,7 @@ namespace syncd
             std::shared_ptr<BaseRedisClient> m_client;
 
             std::shared_ptr<NotificationHandler> m_handler;
+
+            std::shared_ptr<GearboxMdioAccess> m_gearboxMdioAccess;
     };
 }
