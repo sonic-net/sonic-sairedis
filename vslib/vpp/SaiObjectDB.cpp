@@ -38,7 +38,8 @@ std::map<sai_object_type_t, std::vector<SaiChildRelation>> sai_child_relation_de
      * in order to re-bind the L2 punt classify tables on every member when
      * SAI_VLAN_ATTR_{BROADCAST,UNKNOWN_MULTICAST}_FLOOD_CONTROL_TYPE changes.
      */
-    {SAI_OBJECT_TYPE_VLAN_MEMBER, {{SAI_OBJECT_TYPE_VLAN, SAI_VLAN_MEMBER_ATTR_VLAN_ID, SAI_ATTR_VALUE_TYPE_OBJECT_ID}}},
+    {SAI_OBJECT_TYPE_VLAN_MEMBER, {{SAI_OBJECT_TYPE_VLAN, SAI_VLAN_MEMBER_ATTR_VLAN_ID, SAI_ATTR_VALUE_TYPE_OBJECT_ID},
+                                   {SAI_OBJECT_TYPE_BRIDGE_PORT, SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID, SAI_ATTR_VALUE_TYPE_OBJECT_ID}}},
 };
 
 static std::vector<std::string>

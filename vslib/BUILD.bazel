@@ -163,6 +163,7 @@ cc_library(
             "vpp/SwitchVppDebugCounter.cpp",
             "vpp/SwitchVppFdb.cpp",
             "vpp/SwitchVppHostif.cpp",
+            "vpp/SwitchVppIsolation.cpp",
             "vpp/SwitchVppMirror.cpp",
             "vpp/SwitchVppMpls.cpp",
             "vpp/SwitchVppNbr.cpp",

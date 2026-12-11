@@ -711,6 +711,10 @@ extern "C" int __wrap_configure_lcp_interface(const char *name, const char *host
 extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_id, bool add, uint32_t port_type)
 {
     SWSS_LOG_ENTER();
+    if (add && name && vppMock().l2BridgeAddFailures.count(name))
+    {
+        return -1;
+    }
     if (add)
     {
         vppMock().bridgePorts.insert(name);
@@ -723,6 +727,48 @@ extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_i
     }
     vppMock().calls.push_back({"set_sw_interface_l2_bridge", name ? name : "", bd_id, port_type, add});
     return 0;
+}
+
+extern "C" int __wrap_set_l2_interface_flags(const char *name, vpp_bd_flags_t flags, bool enable)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"set_l2_interface_flags", name, (uint32_t)flags, 0, enable});
+    return vppMock().l2FlagsResult;
+}
+
+extern "C" int __wrap_vpp_isolation_group_add_del(uint32_t group_id, bool is_add)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"vpp_isolation_group_add_del", "", group_id, 0, is_add});
+    return !is_add && vppMock().isolationGroupDelFailures.count(group_id) ? -1 : 0;
+}
+
+extern "C" int __wrap_vpp_isolation_group_member_add_del(uint32_t group_id, const char *name, bool is_add)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"vpp_isolation_group_member_add_del", name, group_id, 0, is_add});
+    return is_add && vppMock().isolationMemberAddFailures.count(name) ? -1 : 0;
+}
+
+extern "C" int __wrap_vpp_isolation_group_member_add_del_by_index(uint32_t group_id, uint32_t sw_if_index, bool is_add)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"vpp_isolation_group_member_add_del_by_index", "", group_id, sw_if_index, is_add});
+    return is_add && vppMock().isolationMemberAddIndexFailures.count(sw_if_index) ? -1 : 0;
+}
+
+extern "C" int __wrap_vpp_isolation_group_bind(const char *name, uint32_t group_id)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"vpp_isolation_group_bind", name, group_id, 0, true});
+    return vppMock().isolationBindFailures.count({name, group_id}) ? -1 : 0;
+}
+
+extern "C" int __wrap_vpp_isolation_group_bind_by_index(uint32_t sw_if_index, uint32_t group_id)
+{
+    SWSS_LOG_ENTER();
+    vppMock().calls.push_back({"vpp_isolation_group_bind_by_index", "", group_id, sw_if_index, true});
+    return vppMock().isolationBindIndexFailures.count({sw_if_index, group_id}) ? -1 : 0;
 }
 
 extern "C" int __wrap_refresh_interfaces_list() {
