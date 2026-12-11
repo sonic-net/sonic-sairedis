@@ -86,7 +86,7 @@ Use `set -o pipefail` when running that pipeline in an interactive shell so a
 Bazel failure is preserved. Add `--config=aarch64` to the Bazel command in a
 native Trixie ARM64 environment.
 
-The source manifest contains 369 distinct source paths and 377 reviewed
+The source manifest contains 372 distinct source paths and 380 reviewed
 target/source pairs. Each pair must occur once. This prevents a test compile
 from hiding a missing production compile of the same source. Generated
 metadata, SAI entry stubs, and the Python wrapper must come from their declared
