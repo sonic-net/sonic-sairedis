@@ -20,6 +20,7 @@ cc_binary(
     testonly = True,
     srcs = [
         "TestDisabledRedisClient.cpp",
+        "TestRedisClient.cpp",
         "TestSyncdBrcm.cpp",
         "TestSyncdLib.cpp",
         "TestSyncdLinkEventDamping.cpp",

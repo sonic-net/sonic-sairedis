@@ -12,7 +12,7 @@
       "SAI/meta/saimetadatatest.c, generated but not compiled by this Make reference"
     ],
     "expected_exclusions_within_make_inventory": [],
-    "source_ownership": "Every reviewed main non-exec label/source pair must occur exactly once; a separate comparison checks the 365 unique Make sources.",
+    "source_ownership": "Every reviewed main non-exec label/source pair must occur exactly once; a separate comparison checks the 368 unique Make sources.",
     "target": "//:canonical_outputs"
   },
   "expected_generated_sources": [
@@ -146,6 +146,7 @@
     ],
     "//syncd/tests:tests_binary": [
       "syncd/tests/TestDisabledRedisClient.cpp",
+      "syncd/tests/TestRedisClient.cpp",
       "syncd/tests/TestSyncdBrcm.cpp",
       "syncd/tests/TestSyncdLib.cpp",
       "syncd/tests/TestSyncdLinkEventDamping.cpp",
@@ -186,6 +187,8 @@
       "syncd/PortMapParser.cpp",
       "syncd/PortStateChangeHandler.cpp",
       "syncd/RedisClient.cpp",
+      "syncd/RedisCommandArgs.cpp",
+      "syncd/RedisConnectionPipeline.cpp",
       "syncd/RedisNotificationProducer.cpp",
       "syncd/RequestShutdownCommandLineOptions.cpp",
       "syncd/SaiAttr.cpp",
@@ -591,6 +594,8 @@
     "syncd/PortMapParser.cpp",
     "syncd/PortStateChangeHandler.cpp",
     "syncd/RedisClient.cpp",
+    "syncd/RedisCommandArgs.cpp",
+    "syncd/RedisConnectionPipeline.cpp",
     "syncd/RedisNotificationProducer.cpp",
     "syncd/RequestShutdown.cpp",
     "syncd/RequestShutdownCommandLineOptions.cpp",
@@ -619,6 +624,7 @@
     "syncd/syncd_request_shutdown.cpp",
     "syncd/tests.cpp",
     "syncd/tests/TestDisabledRedisClient.cpp",
+    "syncd/tests/TestRedisClient.cpp",
     "syncd/tests/TestSyncdBrcm.cpp",
     "syncd/tests/TestSyncdLib.cpp",
     "syncd/tests/TestSyncdLinkEventDamping.cpp",
@@ -875,8 +881,8 @@
       "saidump/Makefile.am": "73ef37408c951d51608d7759d1c9508868d4cfe4bebdbc01696d5bc31570b4e5",
       "saiplayer/Makefile.am": "df4811c28b163fa70615e3ab1f096fd04bc90d3d588a614470ab7321af8b99af",
       "saisdkdump/Makefile.am": "b2938b364b013ee86dc663e31a52529806107431b54b4cfac844c4ac482f08ea",
-      "syncd/Makefile.am": "7c9ef05266a3c03dc3924edeb6e734bdb980d9e39bd71de5103c63a18b1ae35a",
-      "syncd/tests/Makefile.am": "9e535a80c8ae42131dfd6a4dcd5b793f55d29343e96ac143fa4c080bf4774a09",
+      "syncd/Makefile.am": "666de3bf59929acefdbd3db77f30a0c479e8df6ef52484cc0578ece3e9b6b6d5",
+      "syncd/tests/Makefile.am": "6da11e0d3f12a7e2da7c5247ee5dd30f269ac7d8fe6c6b2ee09c7467968f5900",
       "tests/Makefile.am": "a59313a152cbde6be182b237806a7f027bde647a24f1a18b33c198caf3b2d2ba",
       "unittest/Makefile.am": "182ab7caafa6aa0152dc656f6cd71ae1db8c878c6bf8126e3235be7cbe24eaa7",
       "unittest/lib/Makefile.am": "5b981442319313af4b5147cd708fd0f64505928722e1d06cda7800cdd13146fb",
@@ -1028,9 +1034,9 @@
       },
       "//syncd/tests:tests_binary": {
         "build_file": "syncd/tests/BUILD.bazel",
-        "expected_pair_count": 8,
+        "expected_pair_count": 9,
         "make_source_variable": "tests_SOURCES",
-        "make_unique_source_count": 8,
+        "make_unique_source_count": 9,
         "makefile": "syncd/tests/Makefile.am"
       },
       "//syncd:libmdio_ipc_client.a": {
@@ -1049,9 +1055,9 @@
       },
       "//syncd:libsyncd": {
         "build_file": "syncd/BUILD.bazel",
-        "expected_pair_count": 47,
+        "expected_pair_count": 49,
         "make_source_variable": "libSyncd_a_SOURCES",
-        "make_unique_source_count": 47,
+        "make_unique_source_count": 49,
         "makefile": "syncd/Makefile.am"
       },
       "//syncd:libsyncd_request_shutdown": {
@@ -1196,8 +1202,8 @@
       "saidump/BUILD.bazel": "d9308b2d8a8599c282e6c5834c3b996e06d0e3bda53dc2da129de323ffbd5454",
       "saiplayer/BUILD.bazel": "1a25cef00f66fe3424c734cee06efc22a9406b1a9492fa2c9c219ad42156409c",
       "saisdkdump/BUILD.bazel": "e20bf9390e2f590a9c4b7eea48a2930c67e38818a9ce8fb657a7ae7a933ee85f",
-      "syncd/BUILD.bazel": "ea0fd2476b9d955d24ef35b3e8f66f802a708ce5e9ec821fc26196227eea87cd",
-      "syncd/tests/BUILD.bazel": "d507b4f0b4197ee32ccd48b292b3482d5e644b5b4fe3c3a5a6bdaa8aace9abdd",
+      "syncd/BUILD.bazel": "10414fc7ab799eaefe7371652cdd9856e9c138da25db4a77a5a746efdd57eb18",
+      "syncd/tests/BUILD.bazel": "a918ffe9b30feca248708d4535a00772aa554ad1957cadde2de57358043cdd96",
       "tests/BUILD.bazel": "6d6635693050891fea997ac435fcb48ffca0446356b1a42bd41f3fc76ad875bc",
       "unittest/lib/BUILD.bazel": "845cb3ea61d59645c8f84842b7f85e45c5536979f6a840bf83dee10477ad5fbb",
       "unittest/meta/BUILD.bazel": "4d9f30b92a1c4d10bbdfe2b6dc7e535692d3f6f705ff6817dc9a9ae82037fe32",
@@ -1208,7 +1214,7 @@
       "unittest/vslib/BUILD.bazel": "4f89c1a3f8370202a62ea3f9be6ed909c06bf9db494c0b430cd142083aa71579",
       "vslib/BUILD.bazel": "4636a39cc050f4e1ece183488d2311f362c3a92f0b8e3d931413b676aecce05e"
     },
-    "reviewed_pairs_sha256": "9121ba108a5b699e7ce1c8c0d4ea5a5d5188f6130197bd9b1306c4fc2541e258",
+    "reviewed_pairs_sha256": "d6d9a19129b4d8eb6ad5aab8c3c6a752782c39ce6a956ac233253bf54d3c24ea",
     "safe_rows_artifact_name": "sairedis-bazel-source-owners.json",
     "safe_rows_sha256": "8d66ee69df52415cc2f8eb3d460c586a959a8c5f91d2cc209be8e47fa4ba497d",
     "scope_exclusions": [
@@ -1227,10 +1233,10 @@
     "artifact_name": "sairedis-make-source-summary.json",
     "compiler_action_count": 374,
     "configuration_probe_actions": 35,
-    "distinct_source_count": 365,
+    "distinct_source_count": 368,
     "evidence_url": "https://gist.github.com/securely1g/a0401a3ae7f432bc3ff66db1eaa151c0/b2e1baf91f1b703283627706a271a52bfbda2439",
     "label_count": 39,
-    "label_source_pair_count": 373,
+    "label_source_pair_count": 376,
     "sha256": "996f84e12189eff724a4b1ec006a3a029018eed77700515fba53fa11e1a2c18c",
     "source_commit": "c41b95c073a9deed76eae780c2cb8d25e11cb893"
   },
