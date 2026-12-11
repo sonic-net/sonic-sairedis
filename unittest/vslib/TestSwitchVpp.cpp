@@ -1175,6 +1175,8 @@ class SwitchVppL2TrapLearn : public SwitchVppSubIfAdminState
                     return member + "ARP";
                 case 0x88cc:
                     return "LLDP";
+                case 0x888e:
+                    return "EAPOL";
                 case 0x8100:
                     return "VLAN filter";
                 default:
@@ -1241,9 +1243,12 @@ class SwitchVppL2TrapLearn : public SwitchVppSubIfAdminState
                 vppMock().nodeNexts = nodes;
 
                 // This fixture verifies where active trap sessions point. A
-                // DHCPv6 session exists only while a DHCPv6 TRAP is active.
+                // DHCPv6 session exists only while a DHCPv6 TRAP is active,
+                // an EAPOL one only while an EAPOL TRAP is.
                 EXPECT_EQ(SAI_STATUS_SUCCESS,
                         m_sw->vpp_set_dhcp6_trap_state(true, false));
+                EXPECT_EQ(SAI_STATUS_SUCCESS,
+                        m_sw->vpp_set_eapol_trap_state(true));
                 addTaggedMember(m_bridgePort);
 
                 auto nexts = puntNexts();
@@ -1279,6 +1284,7 @@ class SwitchVppL2TrapLearn : public SwitchVppSubIfAdminState
             {"tagged ARP", {TRAP_FIXUP}},
             {"tagged IPv6 multicast", {TRAP_FIXUP, TRAP_FIXUP}},
             {"LLDP", {PUNT}},
+            {"EAPOL", {PUNT}},
             {"VLAN filter", {VLAN_FILTER}},
         };
 };
@@ -1295,6 +1301,7 @@ TEST_F(SwitchVppL2TrapLearn, TrapsGoToTrapLearnWhenItIsOn)
         {"tagged ARP", {TRAP_LEARN}},
         {"tagged IPv6 multicast", {TRAP_LEARN, TRAP_LEARN}},
         {"LLDP", {PUNT}},
+        {"EAPOL", {PUNT}},
         {"VLAN filter", {VLAN_FILTER}},
     });
 }
@@ -1328,6 +1335,7 @@ TEST_F(SwitchVppL2TrapLearn, TrapsDoNotGoToTrapLearnWithoutTrapFixup)
         {"untagged ARP", {PUNT}},
         {"untagged IPv6 multicast", {PUNT}},
         {"LLDP", {PUNT}},
+        {"EAPOL", {PUNT}},
         {"VLAN filter", {VLAN_FILTER}},
     });
 }
@@ -3104,6 +3112,147 @@ TEST_F(SwitchVppDhcp6Trap, Dhcp6AndDhcp4ActionsAreIndependent)
  * The unit tests are built with access control checking disabled, so the
  * fixture reaches the protected and private SwitchVpp members directly.
  */
+/*
+ * SAI_HOSTIF_TRAP_TYPE_EAPOL packet action, on the same VLAN. EAPOL (802.1X)
+ * frames arrive untagged on the untagged member; each test asks whether the
+ * l2 input classifier punts them to the host or lets them through to the
+ * flood, and which ethertype values linux-cp was asked to pass to the host.
+ */
+class SwitchVppEapolTrap : public SwitchVppDhcpTrap
+{
+    protected:
+
+        // an EAPOL-Start as it arrives on a member, to the 802.1X group address
+        static std::vector<uint8_t> eapolOnWire()
+        {
+            SWSS_LOG_ENTER();
+
+            std::vector<uint8_t> f = {0x01, 0x80, 0xc2, 0x00, 0x00, 0x03,
+                                      0x02, 0, 0, 0, 0, 0x01,
+                                      0x88, 0x8e,
+                                      0x02, 0x01, 0x00, 0x00};
+
+            f.resize(60, 0);
+
+            return f;
+        }
+
+        static uint32_t onUntaggedMember()
+        {
+            SWSS_LOG_ENTER();
+
+            return onMember("bobm0", false, eapolOnWire());
+        }
+
+        static const std::vector<uint16_t> LCP_EAPOL;
+};
+
+const std::vector<uint16_t> SwitchVppEapolTrap::LCP_EAPOL = {0x888e};
+
+TEST_F(SwitchVppEapolTrap, NoEapolTrapNeitherPuntsNorEnablesLinuxCp)
+{
+    addMembers();
+
+    EXPECT_EQ(MISS, onUntaggedMember());
+    EXPECT_TRUE(vppMock().lcpEthertypes.empty());
+}
+
+TEST_F(SwitchVppEapolTrap, TrapBeforeAnyMemberPuntsOnceTheMembersComeUp)
+{
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+    EXPECT_EQ(LCP_EAPOL, vppMock().lcpEthertypes);
+
+    addMembers();
+
+    EXPECT_EQ(PUNT, onUntaggedMember());
+    EXPECT_EQ(LCP_EAPOL, vppMock().lcpEthertypes);
+}
+
+TEST_F(SwitchVppEapolTrap, TrapAfterTheMembersPunts)
+{
+    addMembers();
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+
+    EXPECT_EQ(PUNT, onUntaggedMember());
+    EXPECT_EQ(LCP_EAPOL, vppMock().lcpEthertypes);
+}
+
+TEST_F(SwitchVppEapolTrap, CopyPuntsLikeTrap)
+{
+    addMembers();
+    createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+
+    EXPECT_EQ(PUNT, onUntaggedMember());
+    EXPECT_EQ(LCP_EAPOL, vppMock().lcpEthertypes);
+}
+
+TEST_F(SwitchVppEapolTrap, InactiveActionsStopThePuntButLinuxCpStaysEnabled)
+{
+    auto trap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+    addMembers();
+    EXPECT_EQ(PUNT, onUntaggedMember());
+
+    setTrapAction(trap, SAI_PACKET_ACTION_DROP);
+    EXPECT_EQ(MISS, onUntaggedMember());
+
+    setTrapAction(trap, SAI_PACKET_ACTION_TRAP);
+    EXPECT_EQ(PUNT, onUntaggedMember());
+
+    setTrapAction(trap, SAI_PACKET_ACTION_FORWARD);
+    EXPECT_EQ(MISS, onUntaggedMember());
+
+    // VPP has no call to disable a linux-cp ethertype, so it is enabled once
+    EXPECT_EQ(LCP_EAPOL, vppMock().lcpEthertypes);
+}
+
+TEST_F(SwitchVppEapolTrap, DropTrapNeitherPuntsNorEnablesLinuxCp)
+{
+    addMembers();
+    createTrap(SAI_PACKET_ACTION_DROP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+
+    EXPECT_EQ(MISS, onUntaggedMember());
+    EXPECT_TRUE(vppMock().lcpEthertypes.empty());
+}
+
+TEST_F(SwitchVppEapolTrap, RemovingTheLastTrapStopsThePunt)
+{
+    auto oldTrap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+    addMembers();
+
+    // orchagent may create a replacement before it removes the old trap
+    auto newTrap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+
+    removeTrap(oldTrap);
+    EXPECT_EQ(PUNT, onUntaggedMember());
+
+    removeTrap(newTrap);
+    EXPECT_EQ(MISS, onUntaggedMember());
+    EXPECT_EQ(LCP_EAPOL, vppMock().lcpEthertypes);
+}
+
+TEST_F(SwitchVppEapolTrap, LinuxCpFailureFailsTheTrapAndPuntsNothing)
+{
+    addMembers();
+    vppMock().lcpEthertypeResult = -1;
+
+    auto oid = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP, m_switchId);
+    sai_attribute_t attrs[2];
+    attrs[0].id = SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE;
+    attrs[0].value.s32 = SAI_HOSTIF_TRAP_TYPE_EAPOL;
+    attrs[1].id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    attrs[1].value.s32 = SAI_PACKET_ACTION_TRAP;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS,
+            m_sw->create(SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(oid), m_switchId, 2, attrs));
+    EXPECT_EQ(MISS, onUntaggedMember());
+    EXPECT_EQ(0u, m_sw->m_trap_map.count(oid));
+
+    // a later TRAP enables it
+    vppMock().lcpEthertypeResult = 0;
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_EAPOL);
+    EXPECT_EQ(PUNT, onUntaggedMember());
+}
+
 class SwitchVppLagFdb : public ::testing::Test
 {
     protected:

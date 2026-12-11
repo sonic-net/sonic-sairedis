@@ -1073,6 +1073,19 @@ int __wrap_vpp_drop_reason_stats_dump(vpp_drop_reason_stats_cb cb, void *data)
     return 0;
 }
 
+int __wrap_vpp_sonic_ext_copp_ifout_bind(uint16_t ethertype, const char *policer_name,
+        bool is_bind, bool match_ip4_ttl_expiring) {
+    SWSS_LOG_ENTER();
+    vppMock().coppIfoutBindCalls.push_back({ethertype, is_bind});
+    return 0;
+}
+
+int __wrap_vpp_lcp_ethertype_enable(uint16_t ethertype) {
+    SWSS_LOG_ENTER();
+    vppMock().lcpEthertypes.push_back(ethertype);
+    return vppMock().lcpEthertypeResult;
+}
+
 // Adds only the nodes in vppMock().nodeNexts
 int __wrap_vpp_add_node_next(const char *node_name, const char *next_name, uint32_t *next_index) {
     SWSS_LOG_ENTER();

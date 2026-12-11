@@ -765,6 +765,9 @@ typedef enum {
                                                              bool is_input);
     extern int vpp_add_node_next(const char *node_name, const char *next_name,
                                        uint32_t *next_index);
+    /* Has linux-cp pass frames of this ethertype received on an L3
+     * interface to its host tap.  VPP has no call to disable it again. */
+    extern int vpp_lcp_ethertype_enable(uint16_t ethertype);
     extern int sw_interface_set_mpls_enable(const char *hwif_name, bool enable);
     extern int mpls_table_add_del(uint32_t table_id, bool is_add);
     extern int mpls_route_add_del(vpp_mpls_route_t *route, bool is_add);

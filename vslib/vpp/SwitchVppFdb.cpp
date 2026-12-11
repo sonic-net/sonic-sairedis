@@ -416,6 +416,59 @@ static int l2_punt_dhcp6_sessions_set(bool present)
     return 0;
 }
 
+/*
+ * SAI_HOSTIF_TRAP_TYPE_EAPOL packet action.
+ *
+ * 802.1X PDUs are sent to the link-local group address 01:80:c2:00:00:03,
+ * which the bridge domain would otherwise flood.  While an EAPOL trap asks
+ * for SAI_PACKET_ACTION_TRAP or COPY, an 0x888E session in s_untag_other_table
+ * redirect-punts them to the member's LCP host tap, where hostapd runs.  The
+ * classify hit is terminal, so they are not flooded.  The ARP variant of the
+ * table chains to s_untag_other_table on a miss, so it sees the session too.
+ * 802.1X is untagged, so tagged members get no session, as for LLDP.
+ */
+static bool     s_eapol_member_sessions = false; /* EAPOL session present in s_untag_other_table */
+
+static void eapol_match(uint8_t m[16])
+{
+    memset(m, 0, 16);
+    m[12] = 0x88; m[13] = 0x8E;
+}
+
+/*
+ * Adds or removes the member EAPOL session.  Like
+ * l2_punt_dhcp_sessions_set(), it does nothing before the member tables
+ * exist; l2_punt_classify_apply() calls it again once they do.
+ */
+static int l2_punt_eapol_sessions_set(bool present)
+{
+    SWSS_LOG_ENTER();
+
+    if (!s_l2_punt_classify_inited || present == s_eapol_member_sessions)
+        return 0;
+
+    if (s_untag_other_table != ~0u) {
+        uint8_t m[16];
+        eapol_match(m);
+        int ret = present ?
+            vpp_classify_session_add(s_untag_other_table, s_punt_next_index,
+                                     m, 16, 0, 0, SAIVS_CLASSIFY_ACTION_NONE) :
+            vpp_classify_session_del(s_untag_other_table, m, 16);
+        if (ret != 0) {
+            SWSS_LOG_ERROR("Failed to %s the EAPOL member session: %d",
+                           present ? "add" : "remove", ret);
+            return ret;
+        }
+    }
+
+    s_eapol_member_sessions = present;
+
+    SWSS_LOG_NOTICE("l2_punt_eapol_sessions_set: EAPOL member session %s",
+                    present ? "installed (trap)" : "removed");
+
+    return 0;
+}
+
 /* Called only from the single SAI processing thread; the s_* globals need no locking. */
 static int l2_punt_classify_init()
 {
@@ -551,13 +604,15 @@ static int l2_punt_classify_init()
 
     /* --- Untagged OTHER-slot table: match ethertype at offset 12 ---
      * l2-input-classify selects this slot for non-IPv4/IPv6 ethertypes
-     * (LLDP 0x88CC, ARP, etc.).  Single LLDP session, no chain. */
+     * (LLDP 0x88CC, EAPOL 0x888E, ARP, etc.).  LLDP and 802.1Q sessions,
+     * plus EAPOL while an EAPOL trap is active (l2_punt_eapol_sessions_set()),
+     * no chain. */
     {
         uint8_t mask[16] = {0};
         mask[12] = 0xFF; mask[13] = 0xFF;
 
         if (vpp_classify_table_create(
-                8 /*nbuckets*/, 4*1024 /*memory_size: 2 sessions*/,
+                8 /*nbuckets*/, 8*1024 /*memory_size: 3 sessions*/,
                 0 /*skip*/, 1 /*match_n_vectors*/,
                 ~0 /*next_table=none*/,
                 ~0 /*miss_next=continue*/,
@@ -919,11 +974,12 @@ static int l2_punt_classify_init()
  * false while the SAI_HOSTIF_TRAP_TYPE_DHCP and SAI_HOSTIF_TRAP_TYPE_DHCPV6
  * actions, respectively, are COPY.  They are applied to the shared DHCP
  * tables, not by picking a table here, so every member's chain stays as it
- * is.
+ * is.  punt_eapol is switch-wide too: it is true while an EAPOL trap is
+ * TRAP or COPY, and adds the EAPOL session to the shared untagged OTHER table.
  */
 static int l2_punt_classify_apply(const char *hwif_name, bool is_tagged,
                                   bool punt_arp, bool punt_ip6mc, bool punt_dhcp,
-                                  bool punt_dhcp6)
+                                  bool punt_dhcp6, bool punt_eapol)
 {
     SWSS_LOG_ENTER();
     if (l2_punt_classify_init() != 0) {
@@ -933,6 +989,7 @@ static int l2_punt_classify_apply(const char *hwif_name, bool is_tagged,
 
     l2_punt_dhcp_sessions_set(punt_dhcp);
     l2_punt_dhcp6_sessions_set(punt_dhcp6);
+    l2_punt_eapol_sessions_set(punt_eapol);
 
     /* Tagged frames carry outer ethertype 0x8100, so they all land in the
      * OTHER slot and every tagged punt has to share one miss-chain.
@@ -1080,6 +1137,50 @@ sai_status_t SwitchVpp::vpp_set_dhcp_trap_state(
             active ? (copy ? "flooded in their VLAN and copied to the CPU"
                            : "trapped on VLAN members and received on routed RIFs")
                    : "not received on routed RIFs");
+
+    return SAI_STATUS_SUCCESS;
+}
+
+/*
+ * Switches EAPOL (802.1X) frames between punted to the host and not.  While
+ * active, VLAN members punt them through the EAPOL classify session and
+ * linux-cp passes the ones received on routed ports to the host tap.  VPP
+ * has no call to disable a linux-cp ethertype, so the latter is enabled on
+ * the first activation and stays enabled.
+ */
+sai_status_t SwitchVpp::vpp_set_eapol_trap_state(
+        _In_ bool active)
+{
+    SWSS_LOG_ENTER();
+
+    if (active == m_eapol_trap_active)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    if (active && !m_eapol_lcp_enabled)
+    {
+        if (vpp_lcp_ethertype_enable(0x888e) != 0)
+        {
+            SWSS_LOG_ERROR("Failed to enable EAPOL (0x888E) punt in linux-cp");
+            return SAI_STATUS_FAILURE;
+        }
+        m_eapol_lcp_enabled = true;
+    }
+
+    if (l2_punt_eapol_sessions_set(active) != 0)
+    {
+        return SAI_STATUS_FAILURE;
+    }
+
+    m_eapol_trap_active = active;
+
+    SWSS_LOG_NOTICE("EAPOL hostif trap state %s: EAPOL frames are %s",
+            active ? "active" : "absent",
+            active ? "punted to the host on VLAN members and routed ports"
+                   : (m_eapol_lcp_enabled
+                      ? "forwarded on VLAN members; linux-cp still punts them on routed ports"
+                      : "not punted to the host"));
 
     return SAI_STATUS_SUCCESS;
 }
@@ -1674,7 +1775,8 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
          */
         if (l2_punt_classify_apply(hw_ifname, true /*tagged*/, punt_arp, punt_ip6mc,
                                    !m_dhcp_trap_copy,
-                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0) {
+                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy,
+                                   m_eapol_trap_active) != 0) {
             SWSS_LOG_WARN("l2_punt_classify_apply failed for tagged member %s (vlan %u)",
                           hw_ifname, vlan_id);
         }
@@ -1701,7 +1803,8 @@ sai_status_t SwitchVpp::vpp_create_vlan_member(
          */
         if (l2_punt_classify_apply(hw_ifname, false /*untagged*/, punt_arp, punt_ip6mc,
                                    !m_dhcp_trap_copy,
-                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0) {
+                                   m_dhcp6_trap_active && !m_dhcp6_trap_copy,
+                                   m_eapol_trap_active) != 0) {
             SWSS_LOG_WARN("l2_punt_classify_apply failed for untagged member %s (vlan %u)",
                           hw_ifname, vlan_id);
         }
@@ -2265,7 +2368,8 @@ sai_status_t SwitchVpp::vpp_set_vlan_attribute(
                 if (l2_punt_classify_apply(member_hwif.c_str(), member_tagged,
                                            punt_arp, punt_ip6mc,
                                            !m_dhcp_trap_copy,
-                                           m_dhcp6_trap_active && !m_dhcp6_trap_copy) != 0)
+                                           m_dhcp6_trap_active && !m_dhcp6_trap_copy,
+                                           m_eapol_trap_active) != 0)
                 {
                     SWSS_LOG_WARN("Failed to update punt classify tables on %s (vlan %u)",
                             member_hwif.c_str(), bridge_id);
