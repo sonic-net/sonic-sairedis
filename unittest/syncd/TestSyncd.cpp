@@ -1,4 +1,5 @@
 #include "Syncd.h"
+#include "DisabledRedisClient.h"
 #include "RedisClient.h"
 #include "sai_serialize.h"
 #include "RequestShutdown.h"
@@ -274,6 +275,12 @@ public:
     MOCK_METHOD(void, eraseRidAndVid, (sai_object_id_t rid, sai_object_id_t vid));
 };
 
+class MockDisabledRedisClient : public DisabledRedisClient
+{
+public:
+    MOCK_METHOD(sai_object_id_t, getRidForVid, (sai_object_id_t vid), (override));
+};
+
 class SyncdTest : public ::testing::Test
 {
 protected:
@@ -292,10 +299,81 @@ protected:
         clearDB();
     }
 
+    void installMockTranslator(const std::shared_ptr<MockDisabledRedisClient>& client)
+    {
+        SWSS_LOG_ENTER();
+
+        m_syncd->m_translator = std::make_shared<VirtualOidTranslator>(
+                client,
+                m_syncd->m_virtualObjectIdManager,
+                m_sai);
+    }
+
+    sai_status_t removeFlexCounter(const std::string& key, bool fromAsicChannel)
+    {
+        SWSS_LOG_ENTER();
+
+        return m_syncd->processFlexCounterEvent(key, DEL_COMMAND, {}, fromAsicChannel);
+    }
+
+    swss::Table& flexCounterTable()
+    {
+        SWSS_LOG_ENTER();
+
+        return *m_syncd->m_flexCounterTable;
+    }
+
     std::shared_ptr<MockableSaiInterface> m_sai;
     std::shared_ptr<CommandLineOptions> m_opt;
     std::shared_ptr<Syncd> m_syncd;
 };
+
+TEST_F(SyncdTest, FlexCounterRemoveDoesNotRequireVidToRidTranslation)
+{
+    auto client = std::make_shared<MockDisabledRedisClient>();
+    EXPECT_CALL(*client, getRidForVid(testing::_)).Times(0);
+
+    installMockTranslator(client);
+
+    EXPECT_EQ(removeFlexCounter(
+                "PORT_PHY_SERDES_ATTR:oid:0x57000000000001",
+                false),
+            SAI_STATUS_SUCCESS);
+}
+
+TEST_F(SyncdTest, FlexCounterRemoveFromAsicChannelDoesNotRequireVidToRidTranslation)
+{
+    auto client = std::make_shared<MockDisabledRedisClient>();
+    EXPECT_CALL(*client, getRidForVid(testing::_)).Times(0);
+
+    installMockTranslator(client);
+
+    auto channel = std::make_shared<MockSelectableChannel>();
+    m_syncd->m_selectableChannel = channel;
+    m_syncd->m_enableSyncMode = true;
+
+    EXPECT_CALL(*channel, set(
+                sai_serialize_status(SAI_STATUS_SUCCESS),
+                testing::IsEmpty(),
+                REDIS_ASIC_STATE_COMMAND_GETRESPONSE))
+        .Times(1);
+
+    const std::string key =
+        "PORT_PHY_SERDES_ATTR:oid:0x57000000000001";
+    const std::vector<swss::FieldValueTuple> values = {
+        {"TEST_FIELD", "TEST_VALUE"}
+    };
+
+    auto& table = flexCounterTable();
+    table.set(key, values);
+
+    std::string value;
+    ASSERT_TRUE(table.hget(key, "TEST_FIELD", value));
+
+    EXPECT_EQ(removeFlexCounter(key, true), SAI_STATUS_SUCCESS);
+
+    EXPECT_FALSE(table.hget(key, "TEST_FIELD", value));
+}
 
 TEST_F(SyncdTest, processNotifySyncd)
 {

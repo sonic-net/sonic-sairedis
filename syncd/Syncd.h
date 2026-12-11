@@ -28,10 +28,14 @@
 
 #include <memory>
 
+class SyncdTest;
+
 namespace syncd
 {
     class Syncd
     {
+        friend class ::SyncdTest;
+
         private:
 
             Syncd(const Syncd&) = delete;
