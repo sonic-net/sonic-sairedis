@@ -4215,16 +4215,18 @@ int ip_route_add_del (vpp_ip_route_t *prefix, bool is_add)
  * or, with is_add false, the removal of both paths, which removes the
  * entry once it has no path left.
  */
-int ip6_mroute_local_add_del (uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
-                              const char *accept_hwif, bool with_local_path, bool is_add)
+static int ip_mroute_local_add_del (uint32_t table_id, const uint8_t *grp, uint8_t grp_len,
+                                    const char *accept_hwif, bool with_local_path,
+                                    bool is_add, bool is_ip6)
 {
     vat_main_t *vam = &vat_main;
     vl_api_ip_mroute_add_del_t *mp;
     vl_api_mfib_path_t *path;
     u32 sw_if_index;
     int ret;
+    const uint8_t max_grp_len = is_ip6 ? 128 : 32;
 
-    if (!grp || !accept_hwif || grp_len > 128) {
+    if (!grp || !accept_hwif || grp_len > max_grp_len) {
         return -EINVAL;
     }
 
@@ -4247,9 +4249,15 @@ int ip6_mroute_local_add_del (uint32_t table_id, const uint8_t grp[16], uint8_t 
     mp->route.table_id = htonl(table_id);
     mp->route.entry_flags = htonl(MFIB_API_ENTRY_FLAG_NONE);
     mp->route.rpf_id = htonl((uint32_t)~0);
-    mp->route.prefix.af = ADDRESS_IP6;
+    mp->route.prefix.af = is_ip6 ? ADDRESS_IP6 : ADDRESS_IP4;
     mp->route.prefix.grp_address_length = htons(grp_len);
-    memcpy(mp->route.prefix.grp_address.ip6, grp, sizeof(mp->route.prefix.grp_address.ip6));
+    if (is_ip6) {
+        memcpy(mp->route.prefix.grp_address.ip6, grp,
+                sizeof(mp->route.prefix.grp_address.ip6));
+    } else {
+        memcpy(mp->route.prefix.grp_address.ip4, grp,
+                sizeof(mp->route.prefix.grp_address.ip4));
+    }
     mp->route.n_paths = with_local_path ? 2 : 1;
 
     path = &mp->route.paths[0];
@@ -4258,14 +4266,16 @@ int ip6_mroute_local_add_del (uint32_t table_id, const uint8_t grp[16], uint8_t 
     path[0].itf_flags = htonl(MFIB_API_ITF_FLAG_ACCEPT);
     path[0].path.sw_if_index = htonl(sw_if_index);
     path[0].path.type = htonl(FIB_API_PATH_TYPE_NORMAL);
-    path[0].path.proto = htonl(FIB_API_PATH_NH_PROTO_IP6);
+    path[0].path.proto = htonl(is_ip6 ?
+            FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4);
     path[0].path.rpf_id = htonl((uint32_t)~0);
 
     if (with_local_path) {
         path[1].itf_flags = htonl(MFIB_API_ITF_FLAG_FORWARD);
         path[1].path.sw_if_index = htonl((uint32_t)~0);
         path[1].path.type = htonl(FIB_API_PATH_TYPE_LOCAL);
-        path[1].path.proto = htonl(FIB_API_PATH_NH_PROTO_IP6);
+        path[1].path.proto = htonl(is_ip6 ?
+                FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4);
         path[1].path.rpf_id = htonl((uint32_t)~0);
     }
 
@@ -4281,6 +4291,20 @@ int ip6_mroute_local_add_del (uint32_t table_id, const uint8_t grp[16], uint8_t 
     VPP_UNLOCK();
 
     return ret;
+}
+
+int ip4_mroute_local_add_del (uint32_t table_id, const uint8_t grp[4], uint8_t grp_len,
+                              const char *accept_hwif, bool with_local_path, bool is_add)
+{
+    return ip_mroute_local_add_del(table_id, grp, grp_len, accept_hwif,
+            with_local_path, is_add, false);
+}
+
+int ip6_mroute_local_add_del (uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
+                              const char *accept_hwif, bool with_local_path, bool is_add)
+{
+    return ip_mroute_local_add_del(table_id, grp, grp_len, accept_hwif,
+            with_local_path, is_add, true);
 }
 
 static unsigned int ipv4_mask_len (uint32_t mask)

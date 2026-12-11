@@ -118,6 +118,9 @@ namespace
     std::set<std::tuple<uint32_t, std::string, std::string>> g_ip6LocalMroutes;
     std::set<std::pair<uint32_t, std::string>> g_ip6LocalForwardMroutes;
     std::vector<int> g_ip6MrouteResults;
+    std::set<std::tuple<uint32_t, std::string, std::string>> g_ip4LocalMroutes;
+    std::set<std::pair<uint32_t, std::string>> g_ip4LocalForwardMroutes;
+    std::vector<int> g_ospfMrouteResults;
 
     uint32_t g_nextSwIfIndex = 100;
     int g_l2fibByIndexDelResult = 0;
@@ -312,6 +315,16 @@ int __wrap_ip6_mroute_local_add_del(uint32_t table_id, const uint8_t grp[16], ui
 {
     SWSS_LOG_ENTER();
 
+    if (!g_ospfMrouteResults.empty())
+    {
+        int result = g_ospfMrouteResults.front();
+        g_ospfMrouteResults.erase(g_ospfMrouteResults.begin());
+        if (result != 0)
+        {
+            return result;
+        }
+    }
+
     if (!g_ip6MrouteResults.empty())
     {
         int result = g_ip6MrouteResults.front();
@@ -348,6 +361,49 @@ int __wrap_ip6_mroute_local_add_del(uint32_t table_id, const uint8_t grp[16], ui
     if (with_local_path)
     {
         g_ip6LocalForwardMroutes.erase(forward);
+    }
+    return 0;
+}
+
+int __wrap_ip4_mroute_local_add_del(uint32_t table_id, const uint8_t grp[4], uint8_t grp_len,
+                                    const char *accept_hwif, bool with_local_path, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    if (!g_ospfMrouteResults.empty())
+    {
+        int result = g_ospfMrouteResults.front();
+        g_ospfMrouteResults.erase(g_ospfMrouteResults.begin());
+        if (result != 0)
+        {
+            return result;
+        }
+    }
+
+    char addr[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, grp, addr, sizeof(addr));
+
+    const std::string prefix = std::string(addr) + "/" + std::to_string(grp_len);
+    auto key = std::make_tuple(table_id, prefix, std::string(accept_hwif));
+    auto forward = std::make_pair(table_id, prefix);
+
+    if (is_add)
+    {
+        g_ip4LocalMroutes.insert(key);
+        if (with_local_path)
+        {
+            g_ip4LocalForwardMroutes.insert(forward);
+        }
+        return 0;
+    }
+
+    if (g_ip4LocalMroutes.erase(key) != 1)
+    {
+        return -1;
+    }
+    if (with_local_path)
+    {
+        g_ip4LocalForwardMroutes.erase(forward);
     }
     return 0;
 }
@@ -1973,6 +2029,9 @@ class SwitchVppDhcpTrap : public ::testing::Test
             g_ip6LocalMroutes.clear();
             g_ip6LocalForwardMroutes.clear();
             g_ip6MrouteResults.clear();
+            g_ip4LocalMroutes.clear();
+            g_ip4LocalForwardMroutes.clear();
+            g_ospfMrouteResults.clear();
         }
 
         void TearDown() override
@@ -3093,6 +3152,439 @@ TEST_F(SwitchVppDhcp6Trap, Dhcp6AndDhcp4ActionsAreIndependent)
 
     // broadcast ARP is still punted on the tagged member, whose chain ends in the DHCPv6 table
     EXPECT_EQ(tagFixup(), onMember("bobm1.100", true, arpOnWire(true)));
+}
+
+class SwitchVppOspfTrap : public SwitchVppDhcpTrap
+{
+    protected:
+
+        enum class RifKind
+        {
+            PORT,
+            LAG,
+            SUB_PORT,
+            VLAN,
+        };
+
+        struct Rif
+        {
+            sai_object_id_t rif;
+            std::string hwif;
+        };
+
+        void registerVrf(
+                sai_object_id_t vr_oid,
+                uint32_t table_id)
+        {
+            SWSS_LOG_ENTER();
+
+            std::string name = "vrf_" + std::to_string(table_id);
+            m_sw->vrf_objMap[vr_oid] = std::make_shared<IpVrfInfo>(
+                    vr_oid, table_id, name, false);
+        }
+
+        Rif addStoredRif(
+                RifKind kind,
+                const std::string &name,
+                sai_object_id_t vr_oid,
+                bool admin_v4 = true,
+                bool admin_v6 = true)
+        {
+            SWSS_LOG_ENTER();
+
+            Rif result{};
+            result.rif = m_mgr->allocateNewObjectId(
+                    SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
+            sai_object_id_t backing = SAI_NULL_OBJECT_ID;
+            sai_attribute_t attrs[6]{};
+            uint32_t count = 0;
+
+            attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+            attrs[count++].value.s32 = kind == RifKind::VLAN ?
+                SAI_ROUTER_INTERFACE_TYPE_VLAN :
+                (kind == RifKind::SUB_PORT ?
+                    SAI_ROUTER_INTERFACE_TYPE_SUB_PORT : SAI_ROUTER_INTERFACE_TYPE_PORT);
+
+            if (kind == RifKind::VLAN)
+            {
+                backing = m_vlan;
+                auto rec = m_sw->m_ifaceRegistry.addBvi(VLAN_ID, backing);
+                EXPECT_NE(nullptr, rec);
+                result.hwif = rec->getHwifName();
+                attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_VLAN_ID;
+                attrs[count++].value.oid = backing;
+            }
+            else
+            {
+                sai_object_type_t backing_type = kind == RifKind::LAG ?
+                    SAI_OBJECT_TYPE_LAG : SAI_OBJECT_TYPE_PORT;
+                backing = m_mgr->allocateNewObjectId(backing_type, m_switchId);
+
+                if (kind == RifKind::LAG)
+                {
+                    auto rec = m_sw->m_ifaceRegistry.addLag(
+                            70, 170, backing);
+                    EXPECT_NE(nullptr, rec);
+                    result.hwif = rec->getHwifName();
+                }
+                else
+                {
+                    auto parent = m_sw->m_ifaceRegistry.addPhysicalPort(
+                            name, "os_" + name, backing);
+                    EXPECT_NE(nullptr, parent);
+
+                    if (kind == RifKind::SUB_PORT)
+                    {
+                        auto rec = m_sw->m_ifaceRegistry.addSubInterface(
+                                parent, 100, 100, "os_" + name + ".100");
+                        EXPECT_NE(nullptr, rec);
+                        result.hwif = rec->getHwifName();
+                    }
+                    else
+                    {
+                        result.hwif = name;
+                    }
+                }
+
+                attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_PORT_ID;
+                attrs[count++].value.oid = backing;
+
+                if (kind == RifKind::SUB_PORT)
+                {
+                    attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_OUTER_VLAN_ID;
+                    attrs[count++].value.u16 = 100;
+                }
+            }
+
+            attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+            attrs[count++].value.oid = vr_oid;
+            attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+            attrs[count++].value.booldata = admin_v4;
+            attrs[count].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+            attrs[count++].value.booldata = admin_v6;
+
+            EXPECT_TRUE(m_sw->m_ifaceRegistry.setRifOid(result.hwif, result.rif));
+            EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(
+                    SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+                    sai_serialize_object_id(result.rif), m_switchId, count, attrs));
+
+            return result;
+        }
+
+        Rif createPublicPortRif(
+                const std::string &hwif,
+                sai_object_id_t vr_oid)
+        {
+            SWSS_LOG_ENTER();
+
+            auto port = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_PORT, m_switchId);
+            EXPECT_NE(nullptr, m_sw->m_ifaceRegistry.addPhysicalPort(
+                    hwif, "os_" + hwif, port));
+
+            Rif result{
+                m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId),
+                hwif,
+            };
+            sai_attribute_t attrs[5]{};
+            attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+            attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_PORT;
+            attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_PORT_ID;
+            attrs[1].value.oid = port;
+            attrs[2].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+            attrs[2].value.oid = vr_oid;
+            attrs[3].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+            attrs[3].value.booldata = true;
+            attrs[4].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+            attrs[4].value.booldata = true;
+
+            vppMock().loopbackEnabled = true;
+            m_sw->m_switchConfig->m_useTapDevice = true;
+            EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
+                    SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+                    sai_serialize_object_id(result.rif), m_switchId, 5, attrs));
+
+            return result;
+        }
+
+        void expectIpv4(
+                const Rif &rif,
+                uint32_t table_id,
+                bool accept,
+                bool local)
+        {
+            SWSS_LOG_ENTER();
+
+            for (const std::string group : {"224.0.0.5/32", "224.0.0.6/32"})
+            {
+                EXPECT_EQ(accept, g_ip4LocalMroutes.count(
+                        std::make_tuple(table_id, group, rif.hwif)) == 1);
+                EXPECT_EQ(local, g_ip4LocalForwardMroutes.count(
+                        std::make_pair(table_id, group)) == 1);
+            }
+        }
+
+        void expectIpv6(
+                const Rif &rif,
+                uint32_t table_id,
+                bool accept,
+                bool local)
+        {
+            SWSS_LOG_ENTER();
+
+            for (const std::string group : {"ff02::5/128", "ff02::6/128"})
+            {
+                EXPECT_EQ(accept, g_ip6LocalMroutes.count(
+                        std::make_tuple(table_id, group, rif.hwif)) == 1);
+                EXPECT_EQ(local, g_ip6LocalForwardMroutes.count(
+                        std::make_pair(table_id, group)) == 1);
+            }
+        }
+
+        void expectNoOspfRoutes()
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_TRUE(g_ip4LocalMroutes.empty());
+            EXPECT_TRUE(g_ip4LocalForwardMroutes.empty());
+            EXPECT_TRUE(g_ip6LocalMroutes.empty());
+            EXPECT_TRUE(g_ip6LocalForwardMroutes.empty());
+        }
+};
+
+TEST_F(SwitchVppOspfTrap, RifFirstUsesStoredVrfTablesForEveryRifShape)
+{
+    auto other_vr = m_mgr->allocateNewObjectId(
+            SAI_OBJECT_TYPE_VIRTUAL_ROUTER, m_switchId);
+    registerVrf(m_defaultVr, 17);
+    registerVrf(other_vr, 23);
+
+    const auto port = addStoredRif(RifKind::PORT, "ospf-port", m_defaultVr);
+    const auto lag = addStoredRif(RifKind::LAG, "unused", m_defaultVr);
+    const auto sub = addStoredRif(RifKind::SUB_PORT, "ospf-sub", other_vr);
+    const auto vlan = addStoredRif(RifKind::VLAN, "unused", other_vr, false, true);
+
+    // A conflicting provider query result must not affect route placement.
+    vppMock().interfaceVrfs[port.hwif] = 999;
+    vppMock().interfaceVrfs6[port.hwif] = 999;
+
+    auto ospf = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    auto ospf6 = createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+
+    expectIpv4(port, 17, true, true);
+    expectIpv4(lag, 17, true, true);
+    expectIpv4(sub, 23, true, true);
+    expectIpv4(vlan, 23, false, true);
+    expectIpv6(port, 17, true, true);
+    expectIpv6(lag, 17, true, true);
+    expectIpv6(sub, 23, true, true);
+    expectIpv6(vlan, 23, true, true);
+
+    removeTrap(ospf);
+    removeTrap(ospf6);
+    expectNoOspfRoutes();
+}
+
+TEST_F(SwitchVppOspfTrap, TrapFirstProgramsAndRemovesAPublicRifWithoutATap)
+{
+    registerVrf(m_defaultVr, 0);
+    auto trap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    const auto rif = createPublicPortRif("ospf-late", m_defaultVr);
+
+    ASSERT_NE(nullptr, m_sw->m_ifaceRegistry.findByHwif(rif.hwif));
+    EXPECT_FALSE(m_sw->m_ifaceRegistry.findByHwif(rif.hwif)->hasTapName());
+    expectIpv4(rif, 0, true, true);
+
+    g_ospfMrouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->remove(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(rif.rif)));
+    expectIpv4(rif, 0, true, true);
+
+    sai_attribute_t stored{};
+    stored.id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->get(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.rif, 1, &stored));
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(rif.rif)));
+    expectNoOspfRoutes();
+    removeTrap(trap);
+}
+
+TEST_F(SwitchVppOspfTrap, LoopbackRifCreateRemoveDoesNotOwnRoutes)
+{
+    registerVrf(m_defaultVr, 29);
+    auto ospf = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    auto ospf6 = createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+    auto rif = m_mgr->allocateNewObjectId(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
+    sai_attribute_t attrs[4]{};
+    attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+    attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_LOOPBACK;
+    attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+    attrs[1].value.oid = m_defaultVr;
+    attrs[2].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+    attrs[2].value.booldata = true;
+    attrs[3].id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+    attrs[3].value.booldata = true;
+
+    m_sw->m_switchConfig->m_useTapDevice = true;
+    g_ospfMrouteResults = {-1};
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(rif), m_switchId, 4, attrs));
+    EXPECT_TRUE(m_sw->m_ifaceRegistry.resolveHwIfByRifOid(rif).empty());
+    EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+    EXPECT_TRUE(m_sw->m_ospf6_mroute_ifaces.empty());
+    EXPECT_EQ(1u, g_ospfMrouteResults.size());
+    expectNoOspfRoutes();
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, sai_serialize_object_id(rif)));
+    EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+    EXPECT_TRUE(m_sw->m_ospf6_mroute_ifaces.empty());
+    EXPECT_EQ(1u, g_ospfMrouteResults.size());
+    expectNoOspfRoutes();
+
+    g_ospfMrouteResults.clear();
+    removeTrap(ospf);
+    removeTrap(ospf6);
+}
+
+TEST_F(SwitchVppOspfTrap, OverlappingTrapOwnersCoverCreateSetAndRemove)
+{
+    registerVrf(m_defaultVr, 31);
+    const auto rif = addStoredRif(RifKind::PORT, "ospf-owner", m_defaultVr);
+    auto old_trap = createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    auto replacement = createTrap(SAI_PACKET_ACTION_COPY, SAI_HOSTIF_TRAP_TYPE_OSPF);
+
+    setTrapAction(old_trap, SAI_PACKET_ACTION_DROP);
+    expectIpv4(rif, 31, true, true);
+    removeTrap(replacement);
+    expectNoOspfRoutes();
+
+    setTrapAction(old_trap, SAI_PACKET_ACTION_TRAP);
+    expectIpv4(rif, 31, true, true);
+    removeTrap(old_trap);
+    expectNoOspfRoutes();
+}
+
+TEST_F(SwitchVppOspfTrap, SharedTableKeepsLocalPathUntilItsLastRifOwnerLeaves)
+{
+    registerVrf(m_defaultVr, 43);
+    const auto first = addStoredRif(RifKind::PORT, "ospf-first", m_defaultVr);
+    const auto second = addStoredRif(RifKind::PORT, "ospf-second", m_defaultVr);
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+
+    sai_attribute_t admin{};
+    admin.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+    admin.value.booldata = false;
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(first.rif), &admin));
+    expectIpv4(first, 43, false, true);
+    expectIpv4(second, 43, true, true);
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(second.rif), &admin));
+    expectNoOspfRoutes();
+}
+
+TEST_F(SwitchVppOspfTrap, TrapRouteFailuresRollBackAndRetry)
+{
+    registerVrf(m_defaultVr, 47);
+    const auto rif = addStoredRif(RifKind::PORT, "ospf-retry", m_defaultVr);
+    auto trap = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_HOSTIF_TRAP, m_switchId);
+    sai_attribute_t attrs[2]{};
+    attrs[0].id = SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE;
+    attrs[0].value.s32 = SAI_HOSTIF_TRAP_TYPE_OSPF;
+    attrs[1].id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    attrs[1].value.s32 = SAI_PACKET_ACTION_TRAP;
+
+    g_ospfMrouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->create(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap),
+            m_switchId, 2, attrs));
+    EXPECT_EQ(0u, m_sw->m_trap_map.count(trap));
+    expectNoOspfRoutes();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap),
+            m_switchId, 2, attrs));
+    expectIpv4(rif, 47, true, true);
+
+    sai_attribute_t action{};
+    action.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+    action.value.s32 = SAI_PACKET_ACTION_DROP;
+    g_ospfMrouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    expectIpv4(rif, 47, true, true);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    expectNoOspfRoutes();
+
+    action.value.s32 = SAI_PACKET_ACTION_COPY;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap), &action));
+    g_ospfMrouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->remove(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap)));
+    EXPECT_EQ(1u, m_sw->m_trap_map.count(trap));
+    expectIpv4(rif, 47, true, true);
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, sai_serialize_object_id(trap)));
+    expectNoOspfRoutes();
+}
+
+TEST_F(SwitchVppOspfTrap, BviAdminFailureRestoresRoutesAndFamiliesStayIndependent)
+{
+    registerVrf(m_defaultVr, 0);
+    const auto bvi = addStoredRif(RifKind::VLAN, "unused", m_defaultVr);
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    createTrap(SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPFV6);
+    expectIpv4(bvi, 0, true, true);
+    expectIpv6(bvi, 0, true, true);
+
+    sai_attribute_t admin{};
+    admin.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE;
+    admin.value.booldata = false;
+
+    g_ospfMrouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(bvi.rif), &admin));
+    expectIpv4(bvi, 0, true, true);
+    expectIpv6(bvi, 0, true, true);
+
+    vppMock().featureEnableResult = -1;
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(bvi.rif), &admin));
+    expectIpv4(bvi, 0, true, true);
+    expectIpv6(bvi, 0, true, true);
+
+    vppMock().featureEnableResult = 0;
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(bvi.rif), &admin));
+    expectIpv4(bvi, 0, false, false);
+    expectIpv6(bvi, 0, true, true);
+
+    admin.id = SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE;
+    g_ospfMrouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(bvi.rif), &admin));
+    expectIpv6(bvi, 0, true, true);
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->set(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE,
+            sai_serialize_object_id(bvi.rif), &admin));
+    expectNoOspfRoutes();
 }
 
 /*

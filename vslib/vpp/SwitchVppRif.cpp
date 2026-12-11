@@ -2329,6 +2329,163 @@ sai_status_t SwitchVpp::vpp_rif_ip6_enable_disable(
     return SAI_STATUS_SUCCESS;
 }
 
+bool SwitchVpp::vpp_ospf_rif_table(
+        _In_ sai_object_id_t rif_oid,
+        _Out_ uint32_t &table_id)
+{
+    SWSS_LOG_ENTER();
+
+    sai_attribute_t vr{};
+    vr.id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+    if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_oid, 1, &vr) != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("No virtual router stored for RIF %s",
+                sai_serialize_object_id(rif_oid).c_str());
+        return false;
+    }
+
+    auto table = vrf_objMap.find(vr.value.oid);
+    if (table == vrf_objMap.end() || table->second == nullptr)
+    {
+        SWSS_LOG_ERROR("No VPP table mapping for VRF(%s) of RIF %s",
+                sai_serialize_object_id(vr.value.oid).c_str(),
+                sai_serialize_object_id(rif_oid).c_str());
+        return false;
+    }
+
+    table_id = table->second->m_vrf_id;
+    return true;
+}
+
+sai_status_t SwitchVpp::vpp_create_ospf_rif_routes(
+        _In_ const std::string &hwif,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_ospf4_trap_active && !m_ospf6_trap_active)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    auto vr = sai_metadata_get_attr_by_id(
+            SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID, attr_count, attr_list);
+    if (vr == nullptr)
+    {
+        SWSS_LOG_ERROR("No virtual router supplied for OSPF routes on %s", hwif.c_str());
+        return SAI_STATUS_FAILURE;
+    }
+
+    auto table = vrf_objMap.find(vr->value.oid);
+    if (table == vrf_objMap.end() || table->second == nullptr)
+    {
+        SWSS_LOG_ERROR("No VPP table mapping for VRF(%s) on %s",
+                sai_serialize_object_id(vr->value.oid).c_str(), hwif.c_str());
+        return SAI_STATUS_FAILURE;
+    }
+    const uint32_t table_id = table->second->m_vrf_id;
+    auto &txn = VppTransaction::current();
+
+    for (bool is_ipv6 : {false, true})
+    {
+        bool trap_active = is_ipv6 ? m_ospf6_trap_active : m_ospf4_trap_active;
+        auto admin = sai_metadata_get_attr_by_id(
+                is_ipv6 ? SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE :
+                          SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE,
+                attr_count, attr_list);
+        bool admin_up = admin == nullptr || admin->value.booldata;
+
+        if (!trap_active || !admin_up)
+        {
+            continue;
+        }
+
+        CHECK_STATUS(vpp_set_ospf_rif_state(hwif, table_id, is_ipv6, true));
+        txn.onRollback(std::string(is_ipv6 ? "OSPFv3 routes on " : "OSPFv2 routes on ") + hwif,
+                [this, hwif, table_id, is_ipv6]()
+                {
+                    return vpp_set_ospf_rif_state(
+                            hwif, table_id, is_ipv6, false);
+                });
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::vpp_remove_ospf_rif_routes(
+        _In_ const std::string &hwif)
+{
+    SWSS_LOG_ENTER();
+
+    /*
+     * A failed SAI remove leaves the RIF in the object store, so its OSPF
+     * paths must come back as well. Use a nested transaction savepoint: a
+     * failure in this helper rolls back only the paths removed here, while a
+     * later failure in the surrounding RIF teardown can still replay the same
+     * undo entries from the public request's transaction.
+     */
+    TxnScope scope;
+    auto &txn = scope.txn();
+
+    auto ownerTable = [&hwif](const auto &owners, uint32_t &table_id) {
+        bool found = false;
+        for (const auto &table : owners)
+        {
+            if (table.second.count(hwif) == 0)
+            {
+                continue;
+            }
+            if (found)
+            {
+                return -1;
+            }
+            table_id = table.first;
+            found = true;
+        }
+        return found ? 1 : 0;
+    };
+
+    uint32_t table4 = 0;
+    uint32_t table6 = 0;
+    int state4 = ownerTable(m_ospf4_mroute_ifaces, table4);
+    int state6 = ownerTable(m_ospf6_mroute_ifaces, table6);
+
+    if (state4 < 0 || state6 < 0)
+    {
+        SWSS_LOG_ERROR("OSPF route owner %s is recorded in conflicting tables",
+                hwif.c_str());
+        return SAI_STATUS_FAILURE;
+    }
+    bool had4 = state4 > 0;
+    bool had6 = state6 > 0;
+
+    if (had4)
+    {
+        CHECK_STATUS(vpp_set_ospf_rif_state(hwif, table4, false, false));
+        txn.onRollback("OSPFv2 routes on " + hwif,
+                [this, hwif, table4]()
+                {
+                    return vpp_set_ospf_rif_state(
+                            hwif, table4, false, true);
+                });
+    }
+
+    if (had6)
+    {
+        CHECK_STATUS(vpp_set_ospf_rif_state(hwif, table6, true, false));
+        txn.onRollback("OSPFv3 routes on " + hwif,
+                [this, hwif, table6]()
+                {
+                    return vpp_set_ospf_rif_state(
+                            hwif, table6, true, true);
+                });
+    }
+
+    scope.commit();
+    return SAI_STATUS_SUCCESS;
+}
+
 sai_status_t SwitchVpp::vpp_create_router_interface(
         _In_ uint32_t attr_count,
         _In_ const sai_attribute_t *attr_list,
@@ -2955,15 +3112,59 @@ sai_status_t SwitchVpp::vpp_update_router_interface(
         std::string hwif;
         bool v6_changed = attr_type_v6 != NULL && previous_v6 != v6_is_up;
         bool v6_programmed = false;
+        bool ospf4_changed = attr_type_v4 != NULL && previous_v4 != v4_is_up &&
+            m_ospf4_trap_active;
+        bool ospf6_changed = attr_type_v6 != NULL && previous_v6 != v6_is_up &&
+            m_ospf6_trap_active;
+        bool ospf4_programmed = false;
+        bool ospf6_programmed = false;
+        uint32_t ospf_table = 0;
 
-        if (attr_type_v6 != NULL)
+        if (attr_type_v6 != NULL || ospf4_changed || ospf6_changed)
         {
             hwif = m_ifaceRegistry.resolveHwIfName(obj_id, vlan_id);
             if (hwif.empty())
             {
                 return SAI_STATUS_FAILURE;
             }
+        }
 
+        if ((ospf4_changed || ospf6_changed) &&
+                !vpp_ospf_rif_table(object_id, ospf_table))
+        {
+            return SAI_STATUS_FAILURE;
+        }
+
+        auto restoreV6Programming = [&]() {
+            if (v6_programmed)
+            {
+                if (vpp_rif_ip6_enable_disable(hwif, previous_v6) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif.c_str());
+                }
+                if (vpp_dhcp6_mroute(hwif.c_str(),
+                        previous_v6 && m_dhcp6_trap_active) != 0)
+                {
+                    SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif.c_str());
+                }
+            }
+        };
+
+        auto restoreOspfProgramming = [&]() {
+            if (ospf6_programmed && vpp_set_ospf_rif_state(
+                    hwif, ospf_table, true, previous_v6) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore OSPFv3 receive state on %s", hwif.c_str());
+            }
+            if (ospf4_programmed && vpp_set_ospf_rif_state(
+                    hwif, ospf_table, false, previous_v4) != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to restore OSPFv2 receive state on %s", hwif.c_str());
+            }
+        };
+
+        if (attr_type_v6 != NULL)
+        {
             if (v6_changed && v6_is_up)
             {
                 /* A LAG RIF created IPv6-admin-down did not initialize the
@@ -3020,31 +3221,42 @@ sai_status_t SwitchVpp::vpp_update_router_interface(
             }
         }
 
+        if (ospf4_changed)
+        {
+            if (vpp_set_ospf_rif_state(
+                    hwif, ospf_table, false, v4_is_up) != SAI_STATUS_SUCCESS)
+            {
+                restoreV6Programming();
+                return SAI_STATUS_FAILURE;
+            }
+            ospf4_programmed = true;
+        }
+
+        if (ospf6_changed)
+        {
+            if (vpp_set_ospf_rif_state(
+                    hwif, ospf_table, true, v6_is_up) != SAI_STATUS_SUCCESS)
+            {
+                restoreOspfProgramming();
+                restoreV6Programming();
+                return SAI_STATUS_FAILURE;
+            }
+            ospf6_programmed = true;
+        }
+
         sai_status_t admin_status = vpp_set_interface_state(obj_id, vlan_id, (v4_is_up || v6_is_up));
 
         if (admin_status != SAI_STATUS_SUCCESS)
         {
-            if (v6_programmed)
-            {
-                if (vpp_rif_ip6_enable_disable(hwif, previous_v6) != SAI_STATUS_SUCCESS)
-                {
-                    SWSS_LOG_ERROR("Failed to restore IPv6 ownership on %s", hwif.c_str());
-                }
-                if (vpp_dhcp6_mroute(hwif.c_str(), previous_v6 && m_dhcp6_trap_active) != 0)
-                {
-                    SWSS_LOG_ERROR("Failed to restore DHCPv6 receive state on %s", hwif.c_str());
-                }
-            }
+            restoreOspfProgramming();
+            restoreV6Programming();
             return admin_status;
         }
 
         auto restoreProgramming = [&]() {
             vpp_set_interface_state(obj_id, vlan_id, previous_v4 || previous_v6);
-            if (v6_programmed)
-            {
-                vpp_rif_ip6_enable_disable(hwif, previous_v6);
-                vpp_dhcp6_mroute(hwif.c_str(), previous_v6 && m_dhcp6_trap_active);
-            }
+            restoreOspfProgramming();
+            restoreV6Programming();
         };
 
         const std::string sid = sai_serialize_object_id(object_id);
@@ -3163,6 +3375,8 @@ sai_status_t SwitchVpp::vpp_remove_router_interface(sai_object_id_t rif_id)
 
     if (rif_type != SAI_ROUTER_INTERFACE_TYPE_SUB_PORT)
     {
+        CHECK_STATUS(vpp_remove_ospf_rif_routes(hwif_name));
+
         if (vpp_dhcp6_mroute(hwif_name.c_str(), false) != 0)
         {
             return SAI_STATUS_FAILURE;
@@ -3259,6 +3473,8 @@ sai_status_t SwitchVpp::vpp_remove_router_interface(sai_object_id_t rif_id)
     std::string sub_hwif = hwif_name + "." + std::to_string(vlan_id);
     std::string sub_tap = tap_name.empty() ? "" : tap_name + "." + std::to_string(vlan_id);
 
+    CHECK_STATUS(vpp_remove_ospf_rif_routes(sub_hwif));
+
     if (vpp_dhcp6_mroute(sub_hwif.c_str(), false) != 0)
     {
         return SAI_STATUS_FAILURE;
@@ -3338,6 +3554,35 @@ sai_status_t SwitchVpp::createRouterif(
         if (status == SAI_STATUS_SUCCESS && new_binding)
         {
             status = initializeRifStats(object_id);
+        }
+        auto attr_type = sai_metadata_get_attr_by_id(
+                SAI_ROUTER_INTERFACE_ATTR_TYPE, attr_count, attr_list);
+        const bool realized_rif = attr_type != nullptr &&
+            (attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_PORT ||
+             attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_SUB_PORT ||
+             attr_type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_VLAN);
+
+        /*
+         * LOOPBACK and other logical RIFs intentionally have no registry
+         * binding. Only RIF shapes materialized as VPP interfaces can own
+         * provider OSPF receive paths. Keep the missing-binding failure for
+         * every realized shape so partial registration still rolls back.
+         */
+        if (status == SAI_STATUS_SUCCESS && new_binding && realized_rif)
+        {
+            const std::string hwif = m_ifaceRegistry.resolveHwIfByRifOid(object_id);
+
+            if (hwif.empty())
+            {
+                SWSS_LOG_ERROR("No VPP interface registered for RIF %s",
+                        sai_serialize_object_id(object_id).c_str());
+                status = SAI_STATUS_FAILURE;
+            }
+            else
+            {
+                status = vpp_create_ospf_rif_routes(
+                        hwif, attr_count, attr_list);
+            }
         }
     }
 
