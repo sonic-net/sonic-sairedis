@@ -1841,6 +1841,13 @@ sai_status_t SwitchVpp::create_dispatch(
         return createVlanMember(object_id, switch_id, attr_count, attr_list);
     }
 
+    if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        sai_object_id_t object_id;
+        sai_deserialize_object_id(serializedObjectId, object_id);
+        return createBridgePort(object_id, switch_id, attr_count, attr_list);
+    }
+
     if (object_type == SAI_OBJECT_TYPE_FDB_ENTRY)
     {
         return FdbEntryadd(serializedObjectId, switch_id, attr_count, attr_list);
@@ -2946,6 +2953,13 @@ sai_status_t SwitchVpp::set_dispatch(
         sai_object_id_t objectId;
         sai_deserialize_object_id(serializedObjectId, objectId);
         return setLag(objectId, attr);
+    }
+
+    if (objectType == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        sai_object_id_t objectId;
+        sai_deserialize_object_id(serializedObjectId, objectId);
+        return setBridgePort(objectId, attr);
     }
 
     if (objectType == SAI_OBJECT_TYPE_MIRROR_SESSION)

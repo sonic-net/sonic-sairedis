@@ -271,6 +271,10 @@ struct VppMock
     std::set<std::pair<std::string, int>> encapTtlFailures;
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
+    // set_l2_interface_flags() result
+    int l2FlagsResult = 0;
+    // the interfaces VPP fails to add to a bridge domain
+    std::set<std::string> l2BridgeAddFailures;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
