@@ -54,6 +54,7 @@ std::shared_ptr<SaiSwitch> SingleReiniter::hardReinit()
     prepareAsicState();
 
     processSwitches();
+    removeDefaultObjects();
     processFdbs();
     processNeighbors();
     processOids();
@@ -1129,7 +1130,7 @@ SingleReiniter::ObjectIdMap SingleReiniter::getTranslatedVid2Rid() const
     return m_translatedV2R;
 }
 
-void SingleReiniter::postRemoveActions()
+void SingleReiniter::removeDefaultObjects()
 {
     SWSS_LOG_ENTER();
 
@@ -1137,9 +1138,11 @@ void SingleReiniter::postRemoveActions()
      * Now we must check whether we need to remove some objects like VLAN
      * members etc.
      *
-     * TODO: Should this be done at start, before other operations?
-     * We are able to determine which objects are missing from rid map
-     * as long as id's between restart don't change.
+     * This runs before any other object is replayed, the order of a normal
+     * boot: some vendor SAI implementations fail to remove a default VLAN
+     * member once its port is a LAG member. A discovered RID missing from
+     * the previous RID map was removed from the view, as long as RIDs stay
+     * the same between restarts, which hard reinit relies on.
      */
 
     if (m_sw == nullptr)
@@ -1178,7 +1181,8 @@ void SingleReiniter::postRemoveActions()
     {
         for (sai_object_id_t rid: m_sw->getDiscoveredRids())
         {
-            if (m_translatedR2V.find(rid) != m_translatedR2V.end())
+            if (m_ridToVidMap.find(rid) != m_ridToVidMap.end() ||
+                    m_translatedR2V.find(rid) != m_translatedR2V.end())
             {
                 continue;
             }
@@ -1191,32 +1195,46 @@ void SingleReiniter::postRemoveActions()
                  * this one as removed, as a remove from the view does, so a
                  * notification still carrying its RID (an FDB event learned
                  * on a default bridge port before this remove) is translated
-                 * as for any removed object.
+                 * as for any removed object. The VID is taken before the
+                 * remove, since it needs the object type of the RID, and
+                 * erased right away, so redis holds no VID of it if the
+                 * replay fails.
                  */
-                sai_object_id_t removedVid = m_translator->translateRidToVid(rid, m_switch_vid);
+                sai_object_id_t removedVid = m_translator->translateRidToVid(rid, m_switch_vid, true);
 
                 m_sw->removeExistingObject(rid);
 
-                if (!m_sw->isDiscoveredRid(rid))
-                {
-                    m_translator->eraseRidAndVid(rid, removedVid);
-                }
+                m_translator->eraseRidAndVid(rid, removedVid);
 
-                /*
-                 * If removing existing object, also make sure we remove it
-                 * from COLDVIDS map since this object will no longer exists.
-                 */
-
-                if (m_ridToVidMap.find(rid) == m_ridToVidMap.end())
-                    continue;
-
-                auto vid = m_ridToVidMap.at(rid);
-
-                SWSS_LOG_INFO("removing existing cold VID: %s",
-                        sai_serialize_object_id(vid).c_str());
-
-                m_client->removeColdVid(vid);
+                m_removedDefaultR2V[rid] = removedVid;
             }
+        }
+    }
+}
+
+void SingleReiniter::postRemoveActions()
+{
+    SWSS_LOG_ENTER();
+
+    if (m_sw == nullptr)
+    {
+        /*
+         * No switch was created.
+         */
+
+        return;
+    }
+
+    /*
+     * A default object whose remove failed stays on the switch, so it keeps
+     * its VID, put back once the RID to VID map is written to redis.
+     */
+
+    for (const auto& kv: m_removedDefaultR2V)
+    {
+        if (m_sw->isDiscoveredRid(kv.first))
+        {
+            m_translator->insertRidAndVid(kv.first, kv.second);
         }
     }
 }

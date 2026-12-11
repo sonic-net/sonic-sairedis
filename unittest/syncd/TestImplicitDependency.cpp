@@ -452,6 +452,13 @@ namespace
             {
                 SWSS_LOG_ENTER();
 
+                m_ops.push_back("create " + sai_serialize_object_type(objectType));
+
+                if (objectType == SAI_OBJECT_TYPE_LAG || objectType == SAI_OBJECT_TYPE_LAG_MEMBER)
+                {
+                    return made(objectType, objectId, sai_serialize_object_type(objectType));
+                }
+
                 if (objectType == SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY)
                 {
                     std::string dstIp;
@@ -515,7 +522,21 @@ namespace
             {
                 SWSS_LOG_ENTER();
 
-                sai_status_t status = saivs::Sai::remove(objectType, objectId);
+                sai_status_t status = m_failRemove.count(objectId)
+                    ? SAI_STATUS_FAILURE
+                    : saivs::Sai::remove(objectType, objectId);
+
+                m_ops.push_back("remove " + sai_serialize_object_type(objectType));
+
+                if (status != SAI_STATUS_SUCCESS)
+                {
+                    m_failedRemoves.push_back({objectType, objectId});
+                }
+
+                if (status == SAI_STATUS_SUCCESS && objectType == SAI_OBJECT_TYPE_VLAN_MEMBER)
+                {
+                    m_removedVlanMembers.insert(objectId);
+                }
 
                 if (status == SAI_STATUS_SUCCESS && objectType == SAI_OBJECT_TYPE_BRIDGE_PORT)
                 {
@@ -556,6 +577,16 @@ namespace
             std::vector<std::string> m_created;
 
             std::vector<sai_object_id_t> m_removedBridgePorts;
+
+            std::set<sai_object_id_t> m_removedVlanMembers;
+
+            std::vector<std::pair<sai_object_type_t, sai_object_id_t>> m_failedRemoves;
+
+            // RIDs whose remove fails
+            std::set<sai_object_id_t> m_failRemove;
+
+            // "create <type>" and "remove <type>", in call order
+            std::vector<std::string> m_ops;
     };
 
     /*
@@ -570,7 +601,8 @@ namespace
         std::shared_ptr<SingleReiniter> sr;
 
         Replay(
-                _In_ const std::map<std::string, Attrs>& objects)
+                _In_ const std::map<std::string, Attrs>& objects,
+                _In_ const std::map<std::string, sai_object_id_t>& previousRids = {})
         {
             SWSS_LOG_ENTER();
 
@@ -630,7 +662,9 @@ namespace
                 sai_object_id_t vid;
                 sai_deserialize_object_id(o.first.substr(o.first.find(':') + 1), vid);
 
-                v2r[vid] = oldRid++;
+                auto it = previousRids.find(o.first);
+
+                v2r[vid] = (it == previousRids.end()) ? oldRid++ : it->second;
             }
 
             SingleReiniter::ObjectIdMap r2v;
@@ -736,4 +770,134 @@ TEST(SingleReiniter, hard_reinit_records_removed_default_objects)
         EXPECT_TRUE(replay.translator->checkRidExists(rid, true)) << sai_serialize_object_id(rid);
         EXPECT_FALSE(replay.translator->checkRidExists(rid, false)) << sai_serialize_object_id(rid);
     }
+}
+
+/*
+ * Hard reinit removes the default objects the view does not have before it
+ * replays any other object, as a normal boot does: some vendor SAI
+ * implementations fail to remove a default VLAN member once its port is a
+ * LAG member. A default VLAN member the view still has is reused, not
+ * removed.
+ */
+TEST(SingleReiniter, hard_reinit_removes_default_objects_before_lag_members)
+{
+    // the virtual switch discovers the same RIDs on every create
+    std::vector<sai_object_id_t> members;
+    sai_object_id_t keptVlan = SAI_NULL_OBJECT_ID;
+    sai_object_id_t keptBridgePort = SAI_NULL_OBJECT_ID;
+
+    {
+        Replay probe({});
+
+        probe.sr->prepareAsicState();
+        probe.sr->processSwitches();
+
+        for (auto rid: probe.sr->getSwitch()->getDiscoveredRids())
+        {
+            if (probe.sai->objectTypeQuery(rid) == SAI_OBJECT_TYPE_VLAN_MEMBER)
+            {
+                members.push_back(rid);
+            }
+        }
+
+        ASSERT_GE(members.size(), 2u);
+
+        sai_attribute_t attrs[2];
+        attrs[0].id = SAI_VLAN_MEMBER_ATTR_VLAN_ID;
+        attrs[1].id = SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID;
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, probe.sai->get(SAI_OBJECT_TYPE_VLAN_MEMBER, members[0], 2, attrs));
+
+        keptVlan = attrs[0].value.oid;
+        keptBridgePort = attrs[1].value.oid;
+    }
+
+    const sai_object_id_t keptRid = members[0];
+    const sai_object_id_t failRid = members[1];
+
+    auto key = [](sai_object_type_t ot, uint64_t index) {
+        return sai_serialize_object_type(ot) + ":" + sai_serialize_object_id(((sai_object_id_t)ot << 48) | index);
+    };
+
+    const std::string lag = key(SAI_OBJECT_TYPE_LAG, 1);
+    const std::string keptMember = key(SAI_OBJECT_TYPE_VLAN_MEMBER, 1);
+
+    // the kept default VLAN member with the default VLAN and bridge port it is on
+    std::map<std::string, Attrs> objects = {
+        {lag, {{"NULL", "NULL"}}},
+        {key(SAI_OBJECT_TYPE_LAG_MEMBER, 1), {{"SAI_LAG_MEMBER_ATTR_LAG_ID", lag.substr(lag.find(':') + 1)}}},
+        {keptMember, {{"NULL", "NULL"}}},
+        {key(SAI_OBJECT_TYPE_VLAN, 1), {{"NULL", "NULL"}}},
+        {key(SAI_OBJECT_TYPE_BRIDGE_PORT, 1), {{"NULL", "NULL"}}},
+    };
+
+    // more objects than the switch saves its default objects to the view with
+    for (int i = 0; i < 40; i++)
+    {
+        objects[key(SAI_OBJECT_TYPE_VLAN, 0x100 + i)] = {
+            {"SAI_VLAN_ATTR_VLAN_ID", std::to_string(100 + i)},
+        };
+    }
+
+    Replay replay(objects, {
+            {keptMember, keptRid},
+            {key(SAI_OBJECT_TYPE_VLAN, 1), keptVlan},
+            {key(SAI_OBJECT_TYPE_BRIDGE_PORT, 1), keptBridgePort}});
+
+    replay.sai->m_failRemove.insert(failRid);
+
+    EXPECT_NO_THROW(replay.sr->hardReinit());
+
+    // redis holds no VID of a removed default object while the replay runs
+    for (auto rid: replay.sai->m_removedVlanMembers)
+    {
+        EXPECT_EQ(replay.client->getVidForRid(rid), SAI_NULL_OBJECT_ID) << sai_serialize_object_id(rid);
+    }
+
+    replay.client->setVidAndRidMap(replay.sr->getTranslatedVid2Rid());
+
+    EXPECT_NO_THROW(replay.sr->postRemoveActions());
+
+    auto& ops = replay.sai->m_ops;
+
+    auto lagMemberCreate = std::find(ops.begin(), ops.end(), "create SAI_OBJECT_TYPE_LAG_MEMBER");
+    auto lastRemove = std::find(ops.rbegin(), ops.rend(), "remove SAI_OBJECT_TYPE_VLAN_MEMBER");
+
+    ASSERT_NE(lagMemberCreate, ops.end());
+    ASSERT_NE(lastRemove, ops.rend());
+    EXPECT_LT(ops.rend() - lastRemove - 1, lagMemberCreate - ops.begin());
+
+    for (auto it = lagMemberCreate; it != ops.end(); it++)
+    {
+        EXPECT_NE(it->rfind("remove ", 0), 0u) << *it << " after the LAG member create";
+    }
+
+    // of the VLAN members, STP ports and bridge ports only the failing remove fails, tried again in the last pass
+    std::vector<sai_object_id_t> failed;
+
+    for (const auto& f: replay.sai->m_failedRemoves)
+    {
+        if (f.first == SAI_OBJECT_TYPE_VLAN_MEMBER ||
+                f.first == SAI_OBJECT_TYPE_STP_PORT ||
+                f.first == SAI_OBJECT_TYPE_BRIDGE_PORT)
+        {
+            failed.push_back(f.second);
+        }
+    }
+
+    EXPECT_EQ(failed, (std::vector<sai_object_id_t>{failRid, failRid}));
+
+    EXPECT_EQ(replay.sai->m_removedVlanMembers.count(keptRid), 0u);
+    EXPECT_TRUE(replay.sr->getSwitch()->isDiscoveredRid(keptRid));
+    EXPECT_FALSE(replay.sai->m_removedVlanMembers.empty());
+
+    sai_object_id_t keptVid;
+    sai_deserialize_object_id(keptMember.substr(keptMember.find(':') + 1), keptVid);
+
+    EXPECT_EQ(replay.sr->getTranslatedVid2Rid().at(keptVid), keptRid);
+
+    // a default object whose remove failed stays known, with a VID
+    EXPECT_TRUE(replay.sr->getSwitch()->isDiscoveredRid(failRid));
+    EXPECT_NE(replay.client->getVidForRid(failRid), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(replay.translator->checkRidExists(failRid, false));
 }
