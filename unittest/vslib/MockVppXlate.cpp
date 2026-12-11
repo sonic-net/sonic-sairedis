@@ -45,6 +45,72 @@ std::string macStr(const uint8_t *mac)
         g_vppEventCalls.push_back({api, result, std::chrono::steady_clock::now()});
         return result;
     }
+
+    int consumeResult(std::vector<int>& results)
+    {
+        SWSS_LOG_ENTER();
+
+        if (results.empty())
+        {
+            return 0;
+        }
+
+        int result = results.front();
+        results.erase(results.begin());
+        return result;
+    }
+
+    uint32_t lookupSwIfIndex(const char *hwif_name)
+    {
+        SWSS_LOG_ENTER();
+
+        ++vppMock().interfaceLookups;
+
+        if (!hwif_name || vppMock().missingInterfaces.count(hwif_name))
+        {
+            return static_cast<uint32_t>(-1);
+        }
+
+        auto it = vppMock().swIfIndexByName.find(hwif_name);
+
+        if (it != vppMock().swIfIndexByName.end())
+        {
+            return it->second;
+        }
+
+        return vppMock().nextSwIfIndex++;
+    }
+
+    std::string vppIpToString(const vpp_ip_addr_t& addr)
+    {
+        SWSS_LOG_ENTER();
+
+        char buf[INET6_ADDRSTRLEN] = {};
+
+        if (addr.sa_family == AF_INET)
+        {
+            inet_ntop(AF_INET, &addr.addr.ip4.sin_addr, buf, sizeof(buf));
+        }
+        else if (addr.sa_family == AF_INET6)
+        {
+            inet_ntop(AF_INET6, &addr.addr.ip6.sin6_addr, buf, sizeof(buf));
+        }
+
+        return buf;
+    }
+
+    std::string greTunnelKey(const vpp_gre_tunnel_t *tunnel)
+    {
+        SWSS_LOG_ENTER();
+
+        if (!tunnel)
+        {
+            return "";
+        }
+
+        return vppIpToString(tunnel->src) + ">" + vppIpToString(tunnel->dst) + "/" +
+            std::to_string(tunnel->outer_table_id) + "/" + std::to_string(tunnel->type);
+    }
 }
 
 void resetVppEventCalls(int pingFailures)
@@ -547,6 +613,121 @@ extern "C" int __wrap_vpp_iface_loopback_set_action(const char *name, int action
  * its name. Deleting a tunnel resets its loopback packet action and encap TTL,
  * as the sonic_ext plugin does for any interface VPP deletes.
  */
+extern "C" int __wrap_vpp_span_enable_disable(
+        uint32_t sw_if_index_from,
+        uint32_t sw_if_index_to,
+        uint32_t state,
+        bool is_l2)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().spanCalls.push_back({sw_if_index_from, sw_if_index_to, state, is_l2});
+    vppMock().calls.push_back({"vpp_span_enable_disable", "", sw_if_index_from, sw_if_index_to, state != 0});
+    return consumeResult(vppMock().spanResults);
+}
+
+extern "C" int __wrap_vpp_gre_tunnel_add_del(
+        vpp_gre_tunnel_t *tunnel,
+        bool is_add,
+        uint32_t *sw_if_index)
+{
+    SWSS_LOG_ENTER();
+
+    const std::string key = greTunnelKey(tunnel);
+    const uint32_t instance = tunnel ? tunnel->instance : 0;
+    const std::string name = "gre" + std::to_string(instance);
+    uint32_t idx = 0;
+
+    if (is_add)
+    {
+        idx = vppMock().nextSwIfIndex++;
+        if (sw_if_index)
+        {
+            *sw_if_index = idx;
+        }
+    }
+    else
+    {
+        auto it = vppMock().greTunnels.find(key);
+        idx = it == vppMock().greTunnels.end() ? 0 : it->second;
+        if (sw_if_index)
+        {
+            *sw_if_index = idx;
+        }
+    }
+
+    vppMock().greTunnelCalls.push_back({
+            is_add,
+            tunnel ? tunnel->type : static_cast<uint8_t>(0),
+            instance,
+            tunnel ? tunnel->outer_table_id : 0,
+            tunnel ? vppIpToString(tunnel->src) : "",
+            tunnel ? vppIpToString(tunnel->dst) : "",
+            idx});
+    vppMock().calls.push_back({"vpp_gre_tunnel_add_del", name, instance,
+            tunnel ? tunnel->outer_table_id : 0, is_add});
+
+    int result = consumeResult(vppMock().greTunnelResults);
+
+    if (result != 0)
+    {
+        return result;
+    }
+
+    if (is_add)
+    {
+        vppMock().greTunnels[key] = idx;
+        vppMock().swifNames[idx] = name;
+        vppMock().swIfIndexByName[name] = idx;
+        return 0;
+    }
+
+    if (vppMock().greTunnels.erase(key) == 0)
+    {
+        return -1;
+    }
+
+    vppMock().swifNames.erase(idx);
+    vppMock().swIfIndexByName.erase(name);
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sonic_ext_mirror_encap_fixup_enable_disable(
+        uint32_t sw_if_index,
+        uint16_t gre_protocol,
+        uint8_t ttl,
+        bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    auto it = vppMock().swifNames.find(sw_if_index);
+    const std::string name = it == vppMock().swifNames.end() ? "" : it->second;
+
+    vppMock().fixupCalls.push_back({sw_if_index, gre_protocol, ttl, enable});
+    vppMock().calls.push_back({"vpp_sonic_ext_mirror_encap_fixup_enable_disable",
+            name, sw_if_index, gre_protocol, enable});
+    return consumeResult(vppMock().fixupResults);
+}
+
+extern "C" int __wrap_interface_set_state_by_index(uint32_t sw_if_index, bool is_up)
+{
+    SWSS_LOG_ENTER();
+
+    auto it = vppMock().swifNames.find(sw_if_index);
+    const std::string name = it == vppMock().swifNames.end() ? "" : it->second;
+
+    vppMock().calls.push_back({"interface_set_state_by_index", name, sw_if_index, 0, is_up});
+
+    int result = consumeResult(vppMock().interfaceSetStateByIndexResults);
+
+    if (result == 0)
+    {
+        vppMock().adminUp[name] = is_up;
+    }
+
+    return result;
+}
+
 extern "C" int __wrap_vpp_ipip_tunnel_add(vpp_ipip_tunnel_t *tunnel, uint32_t *sw_if_index)
 {
     SWSS_LOG_ENTER();
@@ -805,8 +986,12 @@ extern "C" int __wrap_get_interface_vrf(const char *name, bool is_ipv6, uint32_t
 extern "C" int __wrap_ip_vrf_add(uint32_t table, const char *vrf_name, bool is_ipv6)
 {
     SWSS_LOG_ENTER();
-    vppMock().vrfTables.insert(table);
     vppMock().calls.push_back({"ip_vrf_add", vrf_name ? vrf_name : "", table, 0, is_ipv6});
+    if (vppMock().vrfAddResult != 0)
+    {
+        return vppMock().vrfAddResult;
+    }
+    vppMock().vrfTables.insert(table);
     return 0;
 }
 
@@ -1029,21 +1214,16 @@ uint32_t __wrap_vpp_get_swif_idx_by_name(const char *hwif_name)
 {
     SWSS_LOG_ENTER();
 
-    ++vppMock().interfaceLookups;
+    return lookupSwIfIndex(hwif_name);
+}
 
-    if (vppMock().missingInterfaces.count(hwif_name))
-    {
-        return static_cast<uint32_t>(-1);
-    }
+int __wrap_get_sw_if_idx(const char *ifname)
+{
+    SWSS_LOG_ENTER();
 
-    auto it = vppMock().swIfIndexByName.find(hwif_name);
+    uint32_t idx = lookupSwIfIndex(ifname);
 
-    if (it != vppMock().swIfIndexByName.end())
-    {
-        return it->second;
-    }
-
-    return vppMock().nextSwIfIndex++;
+    return idx == static_cast<uint32_t>(-1) ? -1 : static_cast<int>(idx);
 }
 
 // Replays vppMock().dropReasonStats the way vpp_stats_dump() walks a simple
