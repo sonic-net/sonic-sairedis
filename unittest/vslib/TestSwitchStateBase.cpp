@@ -875,6 +875,25 @@ TEST_F(BridgePortProtectionTest, rejectsUnsupportedConfiguration)
     EXPECT_EQ(m_ss->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sai_serialize_object_id(bp)), 0u);
 }
 
+TEST_F(BridgePortProtectionTest, modeCapabilityIsSoftwareOnly)
+{
+    sai_s32_list_t data = { .count = 0, .list = nullptr };
+
+    EXPECT_EQ(m_ss->queryAttrEnumValuesCapability(m_swid, SAI_OBJECT_TYPE_BRIDGE_PORT,
+                                                  SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, &data),
+              SAI_STATUS_BUFFER_OVERFLOW);
+    ASSERT_EQ(data.count, 1u);
+
+    int32_t mode = -1;
+    data.list = &mode;
+
+    EXPECT_EQ(m_ss->queryAttrEnumValuesCapability(m_swid, SAI_OBJECT_TYPE_BRIDGE_PORT,
+                                                  SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, &data),
+              SAI_STATUS_SUCCESS);
+    EXPECT_EQ(data.count, 1u);
+    EXPECT_EQ(mode, SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE);
+}
+
 TEST_F(BridgePortProtectionTest, switchoverSetBeforeAttachSelectsProtection)
 {
     auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);

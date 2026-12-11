@@ -4788,6 +4788,15 @@ sai_status_t SwitchStateBase::queryMirrorSessionTypeCapability(
     return SAI_STATUS_SUCCESS;
 }
 
+sai_status_t SwitchStateBase::queryBridgePortProtectionModeCapability(
+                   _Inout_ sai_s32_list_t *enum_values_capability)
+{
+    SWSS_LOG_ENTER();
+
+    // validateBridgePortProtection refuses HARDWARE
+    return fillEnumValuesCapability({ SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE }, enum_values_capability);
+}
+
 sai_status_t SwitchStateBase::queryTamTransportTypeCapability(
                    _Inout_ sai_s32_list_t *enum_values_capability)
 {
@@ -4933,6 +4942,10 @@ sai_status_t SwitchStateBase::queryAttrEnumValuesCapability(
     else if (object_type == SAI_OBJECT_TYPE_MIRROR_SESSION && attr_id == SAI_MIRROR_SESSION_ATTR_TYPE)
     {
         return queryMirrorSessionTypeCapability(enum_values_capability);
+    }
+    else if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT && attr_id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE)
+    {
+        return queryBridgePortProtectionModeCapability(enum_values_capability);
     }
 
     return SAI_STATUS_NOT_SUPPORTED;
