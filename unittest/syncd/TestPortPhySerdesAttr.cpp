@@ -14,13 +14,17 @@
 #include "sai_serialize.h"
 #include "MockableSaiInterface.h"
 #include "MockHelper.h"
+#include "PollCycleGuard.h"
 #include "swss/table.h"
 #include "swss/schema.h"
 #include "syncd/SaiSwitch.h"
+#include <chrono>
 #include <string>
 #include <gtest/gtest.h>
 #include <memory>
 #include <functional>
+#include <future>
+#include <thread>
 #include <nlohmann/json.hpp>
 
 using namespace saimeta;
@@ -523,7 +527,7 @@ protected:
     void SetUp() override
     {
         TestPortPhySerdesAttr::SetUp();
-        flexCounter->endFlexCounterThread();
+        flexCounter->addCounterPlugin({{FLEX_COUNTER_STATUS_FIELD, "disable"}});
 
         // Use distinct VIDs and RIDs to check publication under the port VID.
         testPortSerdesOid = 0x570000000000f1;
@@ -619,7 +623,9 @@ protected:
     {
         SWSS_LOG_ENTER();
         swss::Table countersTable(db.get(), "COUNTERS");
-        flexCounter->collectCounters(countersTable);
+        std::unique_lock<std::mutex> lock(flexCounter->m_syncState.mutex);
+        PollCycleGuard cycle(flexCounter->m_syncState);
+        flexCounter->collectCounters(countersTable, lock);
     }
 
     void expectCapacity(uint32_t count, sai_attribute_t *attrs,
@@ -798,6 +804,79 @@ TEST_F(TestPortPhySerdesAttrResize, TapCountGrowthRetriesAndCachesCapacity)
     // Explicit queries still report 3 taps: returned list counts take priority.
     EXPECT_EQ(1u, laneQueries);
     EXPECT_EQ(1u, tapQueries);
+}
+
+TEST_F(TestPortPhySerdesAttrResize, PendingRemovalWaitsForResizeRetry)
+{
+    registerCounter(false, true);
+
+    std::promise<void> firstRead;
+    auto entered = firstRead.get_future();
+    std::promise<void> releaseRead;
+    auto release = releaseRead.get_future().share();
+    onCollect = [&](uint32_t count, sai_attribute_t *attrs) -> sai_status_t
+    {
+        expectCapacity(count, attrs, 2, collectionGets == 1 ? 3 : 6);
+        if (collectionGets == 1)
+        {
+            firstRead.set_value();
+            if (release.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            {
+                ADD_FAILURE() << "Timed out waiting to release the SerDes read";
+                return SAI_STATUS_FAILURE;
+            }
+
+            attrs[0].value.portserdestaps.count = 6;
+            return SAI_STATUS_BUFFER_OVERFLOW;
+        }
+
+        // The retry uses the same registration and buffers before the polling thread
+        // reaches its next safe release point, even with removal pending.
+        EXPECT_NE(0u, flexCounter->m_syncState.pendingUpdates.load());
+        return completeGet(count, attrs, 2, 6);
+    };
+
+    auto polling = std::async(std::launch::async, [this]
+    {
+        poll();
+    });
+    const auto readEntered = entered.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(std::future_status::ready, readEntered);
+
+    std::future<void> removal;
+    if (readEntered == std::future_status::ready)
+    {
+        removal = std::async(std::launch::async, [this]
+        {
+            flexCounter->removeCounter(testPortSerdesOid);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (flexCounter->m_syncState.pendingUpdates.load() == 0 &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        EXPECT_NE(0u, flexCounter->m_syncState.pendingUpdates.load());
+        EXPECT_EQ(std::future_status::timeout, removal.wait_for(std::chrono::seconds(0)));
+    }
+
+    // Always unblock the read before waiting for either worker, including on
+    // a failed expectation, so the fixture can safely destroy its state.
+    releaseRead.set_value();
+    polling.get();
+    if (removal.valid())
+    {
+        removal.get();
+    }
+
+    EXPECT_EQ(2u, collectionGets);
+    expectPublished(2, 6, false, true);
+    phyTable->del(toOid(testPortOid));
+    poll();
+    EXPECT_EQ(2u, collectionGets);
+    std::string value;
+    EXPECT_FALSE(phyTable->hget(toOid(testPortOid), "tx_fir_taps_list", value));
 }
 
 TEST_F(TestPortPhySerdesAttrResize, RxVgaLaneGrowthRetriesAndCachesCapacity)
