@@ -2385,7 +2385,9 @@ namespace saivs
              * sync. With force, the entry is pushed even if unchanged; VPP
              * turns the node off on an interface that joins or leaves a bridge
              * domain, and a push turns it back on. A forced sync that fails
-             * pushes the entry VPP has again.
+             * pushes the entry VPP has again. A member whose tunnel needs a
+             * VXLAN key another VPP tunnel holds is left out, not failed:
+             * the key's release syncs again.
              */
             sai_status_t syncBridgePortProtection(
                     _In_ sai_object_id_t bridgePortId,
@@ -2404,11 +2406,25 @@ namespace saivs
             /*
              * Resync the bridge ports that have a protection entry, or only
              * those using group nhgId. Every one is synced; a failure is logged
-             * and the first is returned. Most callers ignore it: the change
-             * that triggered the resync has been made already.
+             * and queued, and the first is returned. Most callers ignore it:
+             * the change that triggered the resync has been made already.
+             * Inside a request, a resync of every group waits for its end.
              */
             sai_status_t resyncBridgePortProtections(
                     _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID);
+
+            // Queue group nhgId (every group: SAI_NULL_OBJECT_ID) to sync
+            // again after the request, unless its failure was status, which
+            // only a SAI change, which syncs anyway, can clear
+            void queueBridgePortProtectionResync(
+                    _In_ sai_object_id_t nhgId,
+                    _In_ sai_status_t status);
+
+            // As above, for a bridge port whose forced sync failed with
+            // status: the next sync pushes its entry even if unchanged
+            void queueBridgePortProtectionRepush(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ sai_status_t status);
 
             // a next hop group of type BRIDGE_PORT
             bool isBridgePortProtectionGroup(
@@ -2500,12 +2516,11 @@ namespace saivs
             /*
              * Before and after a request, outside its transaction, retry what
              * failed cleanup left, so it doesn't wait for a protection change
-             * that may never come: the protection of groups that failed to
-             * take a member that could not be removed again, the entries of
-             * bridge ports that are gone (a failed create's) or have no group
-             * (a failed attach's), and, with releases, failed tunnel
-             * releases. Before a request, a tunnel it may take again is left
-             * alone.
+             * that may never come: the groups queued to sync again, the
+             * entries of bridge ports that are gone (a failed create's) or
+             * have no group (a failed attach's), and, with releases, failed
+             * tunnel releases. Before a request, a tunnel it may take again
+             * is left alone.
              */
             void retryBridgePortProtectionCleanup(
                     _In_ bool releases = true);
@@ -2575,7 +2590,9 @@ namespace saivs
             // tunnel references whose release failed, to retry
             std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>> m_bp_protection_unreleased;
 
-            // groups whose protection failed to take a member that could not be removed again, to sync again
+            // groups to sync again after a request: those whose sync failed,
+            // or, as SAI_NULL_OBJECT_ID, every group, for a resync a request
+            // left for its end
             std::set<sai_object_id_t> m_bp_protection_resync_pending;
 
             // releases wait in m_bp_protection_unreleased, for after a request
