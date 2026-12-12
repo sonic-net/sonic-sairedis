@@ -4,6 +4,8 @@ extern "C" {
 #include "sai.h"
 }
 
+#include <array>
+#include <cstddef>
 #include <unordered_map>
 #include <vector>
 
@@ -42,6 +44,18 @@ namespace saimeta
 
             void objectReferenceIncrement(
                     _In_ const sai_object_list_t& list);
+
+            /**
+             * @brief Coalesce increments on this counter into one update per object.
+             *
+             * Start and flush under the same external lock as other counter
+             * operations. The SAI API holds that lock across bulk creation.
+             * Reads see committed counts until flush. Decrement and removal
+             * flush first, and clear discards the entire batch and hash.
+             */
+            void startBulkReferenceIncrements();
+
+            void flushBulkReferenceIncrements();
 
             /**
              * @brief Decrement reference count on object.
@@ -104,6 +118,16 @@ namespace saimeta
             std::vector<sai_object_id_t> getAllOids() const;
 
         private:
+
+            struct PendingIncrement
+            {
+                sai_object_id_t oid;
+                int32_t count; // Total after the pending increments.
+            };
+
+            std::array<PendingIncrement, 8> m_pendingIncrements{};
+            std::size_t m_pendingIncrementCount = 0;
+            bool m_bulkIncrementsActive = false;
 
             /**
              * @brief Object id to reference count hash.
