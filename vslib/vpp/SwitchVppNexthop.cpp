@@ -304,6 +304,7 @@ sai_status_t SwitchVpp::removeNexthop(
     sai_status_t                    status;
 
     auto nh_obj = get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP, serializedObjectId);
+    bool had_decap = false;
 
     if (!nh_obj) {
         SWSS_LOG_ERROR("Failed to find SAI_OBJECT_TYPE_NEXT_HOP SaiObject: %s", serializedObjectId.c_str());
@@ -314,7 +315,17 @@ sai_status_t SwitchVpp::removeNexthop(
             SWSS_LOG_ERROR("Missing SAI_NEXT_HOP_ATTR_TYPE in %s", serializedObjectId.c_str());
         }
         else if (attr.value.s32 == SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP) {
-            CHECK_STATUS(m_tunnel_mgr.remove_tunnel_encap_nexthop(serializedObjectId));
+            sai_object_id_t nh_oid = SAI_NULL_OBJECT_ID;
+            sai_deserialize_object_id(serializedObjectId, nh_oid);
+            had_decap = m_tunnel_mgr.nexthop_has_vxlan_decap(nh_oid);
+            status = m_tunnel_mgr.remove_tunnel_encap_nexthop(serializedObjectId);
+            if (had_decap) {
+                // A protection path kept out of the tunnel's decap into
+                // another VRF can have it now, even if a later entry of the
+                // next hop failed to go. No group member uses the next hop.
+                resyncBridgePortProtections();
+            }
+            CHECK_STATUS(status);
         }
     }
 
@@ -395,12 +406,16 @@ SwitchVpp::removeNexthopGroupMember(
 
     auto routes = nhg_obj->get_child_objs(SAI_OBJECT_TYPE_ROUTE_ENTRY);
 
-    // Fill the nexthop group member info before removing from internal DB
+    // Fill the nexthop group member info before removing from internal DB.
+    // Only routes need it: a member of a group no route uses, such as a
+    // bridge-port protection group, may have a next hop routes can't take.
     nexthop_grp_member_t member;
-    status = buildNhgMember(*nhg_mbr_obj, member);
-    if (status != SAI_STATUS_SUCCESS) {
-        SWSS_LOG_ERROR("Failed to fill NHG member info for %s", serializedObjectId.c_str());
-        return status;
+    if (routes != nullptr) {
+        status = buildNhgMember(*nhg_mbr_obj, member);
+        if (status != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to fill NHG member info for %s", serializedObjectId.c_str());
+            return status;
+        }
     }
 
     //call remove_internal to update the mapping from NHG to NHG_MBRs

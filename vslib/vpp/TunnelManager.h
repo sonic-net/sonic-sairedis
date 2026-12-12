@@ -66,6 +66,10 @@ namespace saivs
         sai_object_id_t tunnel_map_entry_oid = SAI_NULL_OBJECT_ID;
         uint32_t l2_output_drop_table_index = ~0u;
         uint8_t l2_shg = 0;   // split horizon group in the VLAN's bridge domain
+        // UDP port the VPP tunnel of a decap term or an L2 tunnel has. VPP
+        // keys tunnels on it, and SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT can
+        // change it since.
+        u_int16_t vxlan_port = 0;
     };
 
     /**
@@ -144,6 +148,27 @@ namespace saivs
         sai_status_t remove_tunnel_encap_nexthop(
                 _In_ const std::string& serializedObjectId);
 
+        // whether a tunnel of the next hop decapsulates into a VRF for it
+        bool nexthop_has_vxlan_decap(
+                _In_ sai_object_id_t nexthop_oid) const;
+
+        // Whether a VXLAN tunnel with a key a tunnel add failed on went since
+        // the last call, and may_retry. If both, forgets the keys: what still
+        // fails on one when tried again waits for it again. If only the
+        // first, the retry stays due. Each call starts a new request or retry
+        // pass for the keys tunnels take.
+        bool take_vxlan_key_retry(
+            _In_ bool may_retry = true);
+
+        // Install the decap terms and the decapsulation of next hops whose
+        // tunnel adds failed on a key, each decap mapper once. Each is
+        // skipped where it is installed.
+        void retry_vxlan_decaps();
+
+        // Join the decap BVIs VPP may have left out of their bridge domain,
+        // around a host tap pairing, to it again
+        void retry_unbridged_bvis();
+
         /**
          * @brief Get the tunnel interface index based on the given nexthop OID.
          *
@@ -205,6 +230,31 @@ namespace saivs
 
             bool operator<(const L2TunnelKey& other) const {
                 return std::tie(vni, dst, src) < std::tie(other.vni, other.dst, other.src);
+            }
+
+            bool operator==(const L2TunnelKey& other) const {
+                return vni == other.vni && dst == other.dst && src == other.src;
+            }
+        };
+
+        /**
+         * @brief Key of a shared VPP VXLAN encap tunnel: VPP identifies one by
+         * its endpoints, VNI and UDP ports.
+         */
+        struct SharedEncapKey {
+            L2TunnelKey endpoint;
+            uint16_t src_port = 0;
+            uint16_t dst_port = 0;
+
+            bool operator<(const SharedEncapKey& other) const
+            {
+                return std::tie(endpoint, src_port, dst_port) <
+                       std::tie(other.endpoint, other.src_port, other.dst_port);
+            }
+
+            bool operator==(const SharedEncapKey& other) const
+            {
+                return !(*this < other) && !(other < *this);
             }
         };
 
@@ -340,6 +390,53 @@ namespace saivs
         sai_status_t refresh_l3_vni_router_mac(
             _In_ sai_object_id_t vr_oid);
 
+        /**
+         * @brief The VPP VXLAN tunnel a bridge-port protection member uses.
+         */
+        struct ProtectionTunnel {
+            SharedEncapKey key;
+            uint32_t sw_if_index = 0;
+            // inner destination MAC: the peer's router MAC
+            std::array<uint8_t, 6> dst_mac = {};
+            // the VPP IP table of the VRF the tunnel carries
+            uint32_t table_id = 0;
+        };
+
+        /**
+         * @brief Take a reference on the L3 VXLAN tunnel of a bridge-port
+         * protection next hop (TYPE BRIDGE_PORT, IP and TUNNEL_ID).
+         *
+         * The VNI is the L3VNI that the tunnel's VR->VNI encap map gives
+         * @p vr_oid, a VRF of the protected bridge port, and the tunnel
+         * decapsulates into that VRF. The tunnel is the one an EVPN route
+         * next hop to the same peer and VNI uses, shared with it; protection
+         * never changes the neighbor such a next hop set on it.
+         *
+         * @return SAI_STATUS_ITEM_NOT_FOUND when the tunnel's maps do not yet
+         *         take the VRF to a VNI and that VNI back to the VRF, or the
+         *         VRF has no VPP table yet; another error status on failure.
+         */
+        sai_status_t acquire_protection_vxlan_tunnel(
+            _In_ sai_object_id_t nexthop_oid,
+            _In_ sai_object_id_t vr_oid,
+            _Out_ ProtectionTunnel& out);
+
+        /**
+         * @brief Drop a reference acquire_protection_vxlan_tunnel took; the
+         * VPP tunnel goes once nothing uses it.
+         */
+        sai_status_t release_protection_vxlan_tunnel(
+            _In_ sai_object_id_t nexthop_oid,
+            _In_ const SharedEncapKey& key);
+
+        /**
+         * @brief Inner source MAC of VXLAN traffic routed in @p vr_oid: the
+         * VRF's router MAC, else the switch source MAC.
+         */
+        sai_status_t get_vxlan_inner_src_mac(
+            _In_ sai_object_id_t vr_oid,
+            _Out_ std::array<uint8_t, 6>& mac);
+
     private:
         SwitchVpp* m_switch_db;
         std::array<uint8_t, 6> m_router_mac;
@@ -414,22 +511,6 @@ namespace saivs
         void remove_decap_host_path(
             _Inout_ TunnelVPPData& tunnel_data,
             _In_ const char* hw_bvi_ifname);
-        struct SharedEncapKey {
-            L2TunnelKey endpoint;
-            uint16_t src_port = 0;
-            uint16_t dst_port = 0;
-
-            bool operator<(const SharedEncapKey& other) const
-            {
-                return std::tie(endpoint, src_port, dst_port) <
-                       std::tie(other.endpoint, other.src_port, other.dst_port);
-            }
-
-            bool operator==(const SharedEncapKey& other) const
-            {
-                return !(*this < other) && !(other < *this);
-            }
-        };
         struct VxlanEncapEntry {
             SharedEncapKey key;
             vpp_vxlan_tunnel_t req;
@@ -472,6 +553,11 @@ namespace saivs
             TunnelVPPData tunnel_data;
             std::map<sai_object_id_t, SharedEncapOwner> owner_neighbors;
             std::set<sai_object_id_t> decap_owners;
+            // Bridge-port protection next hops using the tunnel, each with
+            // the number of references taken on it. They keep the tunnel
+            // and own its decap, but never set its neighbor: the protection
+            // node writes its own inner Ethernet header.
+            std::map<sai_object_id_t, uint32_t> protection_owners;
         };
         std::map<SharedEncapKey, SharedVxlanEncapTunnel> m_shared_encap_tunnels;
         // One next hop can select a different mapped VNI for each route VRF.
@@ -500,6 +586,128 @@ namespace saivs
 
         std::map<L2TunnelKey, L2Tunnel> m_l2_tunnel_map;
 
+        // The L2 tunnel that is the VPP tunnel of a shared encap key: VPP
+        // keys a tunnel by its endpoints, VNI and destination port
+        L2Tunnel* l2_tunnel_of(
+            _In_ const SharedEncapKey& key);
+
+        // Whether a VXLAN tunnel of an L3 next hop, an L2VNI or a decap term
+        // has the key VPP gives a tunnel from src_ip to dst_ip with vni on
+        // the UDP port: VPP's IPv4 key has the local address, its IPv6 key
+        // does not. An IPv6 decap_any tunnel also has the key of a tunnel to
+        // its local address, that of its source-independent decap entry,
+        // unless exact_only.
+        bool vxlan_tunnel_key_held(
+            _In_ const sai_ip_address_t& src_ip,
+            _In_ const sai_ip_address_t& dst_ip,
+            _In_ uint32_t vni,
+            _In_ uint16_t port,
+            _In_ bool exact_only = false) const;
+
+        // Whether the source-independent decap entry of an IPv6 decap_any
+        // tunnel from local would take the key of a tunnel held here to
+        // local: VPP adds that entry over the tunnel's, and deleting either
+        // tunnel would then delete the other's. Logs and waits for that key.
+        bool decap_any_would_replace_held_key(
+            _In_ const vpp_ip_addr_t& local,
+            _In_ uint32_t vni,
+            _In_ uint16_t port);
+
+        // VPP's key of a VXLAN tunnel: the local address (IPv4 only), the
+        // remote, the VNI and the UDP port. The source-independent decap
+        // entry of a decap_any tunnel has the key of a tunnel to its local
+        // address (IPv6) or from it to 0.0.0.0 (IPv4).
+        using VxlanVppKey = std::tuple<std::string, std::string, uint32_t, uint16_t>;
+
+        static VxlanVppKey vxlan_vpp_key(
+            _In_ const vpp_ip_addr_t& local,
+            _In_ const vpp_ip_addr_t& remote,
+            _In_ uint32_t vni,
+            _In_ uint16_t port);
+
+        // The key of the source-independent decap entry of a decap_any tunnel
+        // from local with vni on the UDP port
+        static VxlanVppKey vxlan_decap_any_key(
+            _In_ const vpp_ip_addr_t& local,
+            _In_ uint32_t vni,
+            _In_ uint16_t port);
+
+        // Whether a decap_any tunnel VPP has for a next hop or a decap term,
+        // other than the one with sw_if_index, has the key of the
+        // source-independent decap entry of req's: VPP hands the entry from
+        // one to the other when either comes or goes.
+        bool decap_any_entry_shared(
+            _In_ const vpp_vxlan_tunnel_t& req,
+            _In_ uint32_t sw_if_index) const;
+
+        // A tunnel add that failed on the key a tunnel of req has waits for it
+        void want_vxlan_key(
+            _In_ const vpp_vxlan_tunnel_t& req);
+
+        // A tunnel took or gave up key. Only a key that a tunnel had before
+        // the request, or the retry pass, makes a retry due when it goes: a
+        // key a failed request or pass takes and gives back frees nothing.
+        void note_vxlan_key_added(
+            _In_ const VxlanVppKey& key);
+        void note_vxlan_key_freed(
+            _In_ const VxlanVppKey& key);
+
+        // The tunnel of req with sw_if_index came or went: its key, and that
+        // of its source-independent decap entry unless another tunnel has it
+        void note_vxlan_keys_added(
+            _In_ const vpp_vxlan_tunnel_t& req,
+            _In_ uint32_t sw_if_index);
+        void note_vxlan_keys_freed(
+            _In_ const vpp_vxlan_tunnel_t& req,
+            _In_ uint32_t sw_if_index);
+
+        // The keys tunnel adds failed on, whether a tunnel with one went, and
+        // the keys tunnels took in this request or retry pass. A recreate
+        // keeps its tunnel's key, so its delete and add are not noted.
+        std::set<VxlanVppKey> m_vxlan_keys_wanted;
+        bool m_vxlan_key_retry_due = false;
+
+        // The bridge domain IDs of decap BVIs VPP may have left out of their
+        // bridge domain, which then decapsulates nothing into the VRF
+        std::set<uint32_t> m_unbridged_bvis;
+        std::set<VxlanVppKey> m_vxlan_keys_added;
+        bool m_vxlan_key_notes_paused = false;
+
+        // Pauses the key notes while it lives, as for a recreate that keeps
+        // its tunnel's key
+        class VxlanKeyNotesPause {
+        public:
+            explicit VxlanKeyNotesPause(TunnelManager& tm):
+                m_tm(tm), m_was_paused(tm.m_vxlan_key_notes_paused)
+            {
+                SWSS_LOG_ENTER();
+                m_tm.m_vxlan_key_notes_paused = true;
+            }
+            ~VxlanKeyNotesPause()
+            {
+                SWSS_LOG_ENTER();
+                resume();
+            }
+            void resume()
+            {
+                SWSS_LOG_ENTER();
+                m_tm.m_vxlan_key_notes_paused = m_was_paused;
+            }
+            VxlanKeyNotesPause(const VxlanKeyNotesPause&) = delete;
+            VxlanKeyNotesPause& operator=(const VxlanKeyNotesPause&) = delete;
+        private:
+            TunnelManager& m_tm;
+            bool m_was_paused;
+        };
+
+        // After a failed add of a tunnel no next hop, L2VNI or term holds,
+        // delete the tunnel by its key: VPP may have created it if only the
+        // reply was lost.
+        void remove_vxlan_tunnel_after_failed_add(
+            _In_ const sai_ip_address_t& src_ip,
+            _In_ const sai_ip_address_t& dst_ip,
+            _In_ vpp_vxlan_tunnel_t& req);
+
         // Drop one SAI tunnel's use of an L2 tunnel, and remove the VPP
         // tunnel once no SAI tunnel uses it.
         sai_status_t release_l2_vxlan_tunnel(
@@ -523,6 +731,9 @@ namespace saivs
         // Install decap for one VTEP/VNI: a BD/BVI bound to the mapper VRF
         // and a source-independent VXLAN tunnel. Non-local VTEPs also need a
         // VRF0 local-receive route; local interface addresses already have one.
+        // SAI_STATUS_ITEM_ALREADY_EXISTS when a next hop or an L2VNI has a
+        // tunnel to the term's placeholder, or VPP has another tunnel with
+        // its key: the placeholder's ID then stays out of use.
         sai_status_t create_vxlan_decap_term(
                         _In_  const sai_ip_address_t& vtep_ip,
                         _In_  uint32_t vni,
@@ -539,8 +750,19 @@ namespace saivs
                         _In_ sai_object_id_t tunnel_map_oid,
                         _In_ const SaiObject* map_entry_obj);
 
+        // install_l3_vxlan_decap_terms for each entry of a decap mapper
+        void install_l3_vxlan_decap_terms_of_mapper(
+                        _In_ const SaiDBObject* mapper);
+
         // Tear down one VTEP decap installed by create_vxlan_decap_term.
         sai_status_t remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data);
+
+        // Unbind and delete a decap term's output guard, then delete its
+        // tunnel. tunnel_kept is set when VPP may still have the tunnel.
+        void remove_output_guard_and_tunnel(
+                        _In_ vpp_vxlan_tunnel_t& req,
+                        _Inout_ TunnelVPPData& tunnel_data,
+                        _Out_ bool& tunnel_kept);
 
         // Add/remove a VRF0 (underlay) local-receive route for a secondary VTEP
         // IP so outer VXLAN packets to it are punted to vxlan-input.
@@ -561,6 +783,35 @@ namespace saivs
                         _In_ sai_object_id_t tunnel_map_oid,
                         _In_ uint32_t vni,
                         _In_ sai_object_id_t vr_oid);
+
+        /*
+         * Decapsulate into ip_vrf from the tunnel of one next hop's entry
+         * that names its VNI, enabling decap_any first on a P2MP one. A
+         * failure leaves the entry and its tunnel as they were.
+         */
+        sai_status_t attach_nexthop_vxlan_decap(
+                        _In_ sai_object_id_t nexthop_oid,
+                        _Inout_ VxlanEncapEntry& entry,
+                        _In_ const std::shared_ptr<IpVrfInfo>& ip_vrf,
+                        _In_ bool tunnel_is_p2mp);
+
+        /*
+         * Give the next hops that name the VNI of the tunnel at key the decap
+         * their VRF map asks for, held back while an L2 tunnel had the
+         * tunnel in a VLAN's bridge domain, or while the tunnel decapsulated
+         * into another VRF. exclude_entry_oid is a map entry being removed.
+         */
+        void install_nexthop_vxlan_decap_for_key(
+                        _In_ const SharedEncapKey& key,
+                        _In_ sai_object_id_t exclude_entry_oid = SAI_NULL_OBJECT_ID);
+
+        /*
+         * Once nothing decapsulates from the shared tunnel at key, recreate
+         * it without decap_any: VPP reads decap_any only when it creates a
+         * tunnel, and an L2VNI can share one only without it.
+         */
+        void clear_shared_vxlan_decap_any(
+                        _In_ const SharedEncapKey& key);
 
         void remove_nexthop_vxlan_decap_for_map_entry(
                         _In_ const std::string& serializedObjectId);
@@ -601,14 +852,26 @@ namespace saivs
          * @param skip_neighbor When true, skip adding IP neighbor entries.
          *        Set to true for L2 VXLAN tunnels that don't need L3 neighbor
          *        entries for inner-ether forwarding.
-         * @return SAI_STATUS_SUCCESS on success, error status on failure.
+         * @return SAI_STATUS_SUCCESS on success; SAI_STATUS_ITEM_ALREADY_EXISTS
+         *         when VPP already has a tunnel with the key of req, and
+         *         created nothing; another error status on other failures.
          */
+        // On failure, *vpp_may_hold says whether VPP may have the tunnel: its
+        // add reply was lost, or the delete after a later step failed.
+        // undo_guard, when given, lets a caller keep the tunnel through a
+        // rollback and learn whether the rollback's delete failed.
+        struct EncapUndoGuard {
+            bool keep = false;
+            bool delete_failed = false;
+        };
         sai_status_t create_vpp_vxlan_encap(
                         _In_  vpp_vxlan_tunnel_t& req,
                         _Out_ TunnelVPPData& tunnel_data,
                         _In_  bool skip_neighbor = false,
                         _In_  const uint8_t* inner_dst_mac = nullptr,
-                        _In_  const vpp_ip_addr_t* neighbor_addr = nullptr);
+                        _In_  const vpp_ip_addr_t* neighbor_addr = nullptr,
+                        _Out_ bool* vpp_may_hold = nullptr,
+                        _In_  std::shared_ptr<EncapUndoGuard> undo_guard = nullptr);
 
         /**
          * @brief Remove VPP VXLAN tunnel encapsulation.
@@ -631,6 +894,13 @@ namespace saivs
 
         sai_status_t remove_vpp_vxlan_decap(
                         _In_ TunnelVPPData& tunnel_data);
+
+        /**
+         * @brief Record that a decap create failed: VPP has no decap, and
+         * the bridge domain ID went back to the pool.
+         */
+        void clear_failed_decap(
+                        _Inout_ TunnelVPPData& tunnel_data);
 
         /**
          * @brief Create all VNI-to-VLAN tunnels attached to one SAI tunnel.

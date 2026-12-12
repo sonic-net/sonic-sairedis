@@ -91,6 +91,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				interface_ip_address_add_del sw_interface_add_del_mac_address l2fib_add_del_bvi \
 				bridge_domain_get_member_count vpp_bridge_domain_add_del vpp_bridge_domain_set_mac_age \
 				vpp_get_swif_idx_by_name vpp_add_node_next vpp_classify_set_interface_l2_tables \
+				vpp_classify_set_interface_l2_tables_by_index \
 				vpp_classify_table_create vpp_classify_table_delete \
 				vpp_classify_session_add vpp_classify_session_del \
 				ip_route_add_del ip6_mroute_local_add_del vpp_sonic_ext_copp_ip2me_addr_add_del \
@@ -105,7 +106,9 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_nat44_forwarding_enable_disable vpp_nat44_ed_output_interface_add_del \
 				vpp_nat44_static_mapping_add_del vpp_nat44_user_sessions_dump \
 				vpp_sflow_drop_monitoring_set vpp_sflow_drop_policer_set vpp_drop_reason_stats_dump \
-				sw_interface_feature_enable_disable
+				sw_interface_feature_enable_disable \
+				vpp_sonic_ext_l2_protection_supported vpp_sonic_ext_l2_protection_set \
+				vpp_sonic_ext_l2_protection_del
 tests_LDFLAGS = $(foreach symbol,$(VPP_TEST_WRAPS),-Wl,--wrap=$(symbol))
 
 check_PROGRAMS = sai_vpp_xlate_tests

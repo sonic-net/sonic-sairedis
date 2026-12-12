@@ -131,12 +131,22 @@ namespace saivs
      * A scope opened by an undo action, while its transaction rolls back,
      * owns a transaction of its own, so a helper the undo calls still undoes
      * its partial work if it fails.
+     *
+     * A detached scope owns a transaction of its own inside any other: it
+     * undoes its partial work if it fails, and what it commits stays
+     * whatever the enclosing request does. It is for state whose owner keeps
+     * it consistent itself across failed requests.
      */
     class TxnScope
     {
         public:
 
+            struct Detached {};
+
             TxnScope();
+
+            explicit TxnScope(
+                    _In_ Detached);
 
             ~TxnScope();
 
