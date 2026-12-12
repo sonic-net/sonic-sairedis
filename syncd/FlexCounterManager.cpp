@@ -11,11 +11,13 @@ FlexCounterManager::FlexCounterManager(
         _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
         _In_ const std::string& dbCounters,
         _In_ const std::string& supportingBulkInstances,
-        _In_ const std::shared_ptr<VirtualOidTranslator>& translator):
+        _In_ const std::shared_ptr<VirtualOidTranslator>& translator,
+        _In_ bool authenticate):
     m_vendorSai(vendorSai),
     m_dbCounters(dbCounters),
     m_translator(translator),
-    m_supportingBulkGroups(supportingBulkInstances)
+    m_supportingBulkGroups(supportingBulkInstances),
+    m_authenticate(authenticate)
 {
     SWSS_LOG_ENTER();
 
@@ -32,7 +34,8 @@ std::shared_ptr<FlexCounter> FlexCounterManager::getInstance(
     if (m_flexCounters.count(instanceId) == 0)
     {
         bool supportingBulk = (m_supportingBulkGroups.find(instanceId) != std::string::npos);
-        auto counter = std::make_shared<FlexCounter>(instanceId, m_vendorSai, m_dbCounters, supportingBulk, m_translator);
+        auto counter = std::make_shared<FlexCounter>(
+                instanceId, m_vendorSai, m_dbCounters, supportingBulk, m_translator, m_authenticate);
 
         m_flexCounters[instanceId] = counter;
     }

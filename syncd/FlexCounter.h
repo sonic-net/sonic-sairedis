@@ -129,7 +129,8 @@ namespace syncd
                     _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
                     _In_ const std::string& dbCounters,
                     _In_ const bool noDoubleCheckBulkCapability=false,
-                    _In_ const std::shared_ptr<VirtualOidTranslator>& translator = nullptr);
+                    _In_ const std::shared_ptr<VirtualOidTranslator>& translator = nullptr,
+                    _In_ bool authenticate = false);
 
             virtual ~FlexCounter();
 
@@ -251,6 +252,8 @@ namespace syncd
             std::shared_ptr<VirtualOidTranslator> m_translator;
 
             bool m_isTcpConn;
+
+            bool m_authenticate;
 
             bool m_isDiscarded;
 
