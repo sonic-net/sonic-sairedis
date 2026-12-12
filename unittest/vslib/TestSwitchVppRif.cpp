@@ -898,8 +898,14 @@ TEST_F(SwitchVppRifTest, omittedLoopbackActionGetReturnsDefaultAndContinues)
 
     sai_attribute_t mtu{};
     mtu.id = SAI_ROUTER_INTERFACE_ATTR_MTU;
-    EXPECT_EQ(SAI_STATUS_ITEM_NOT_FOUND, sw->get(
+    EXPECT_EQ(SAI_STATUS_SUCCESS, sw->get(
             SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif, 1, &mtu));
+    EXPECT_EQ(1514u, mtu.value.u32);
+
+    sai_attribute_t mcast{};
+    mcast.id = SAI_ROUTER_INTERFACE_ATTR_V4_MCAST_ENABLE;
+    EXPECT_EQ(SAI_STATUS_ITEM_NOT_FOUND, sw->get(
+            SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif, 1, &mcast));
 }
 
 TEST_F(SwitchVppRifTest, loopbackCapabilityMatchesEnabledAndDisabledFeature)
@@ -1058,6 +1064,11 @@ TEST_F(SwitchVppRifTest, vlanCreateWithoutMtuAppliesSaiDefault)
     ASSERT_EQ(SAI_STATUS_SUCCESS, create(rif, attributes(SAI_ROUTER_INTERFACE_TYPE_VLAN, vlan)));
     ASSERT_EQ(1u, vppMock().mtus.count("bvi100"));
     EXPECT_EQ(metadata->defaultvalue->u32, vppMock().mtus.at("bvi100")[0]);
+
+    sai_attribute_t mtu{};
+    mtu.id = SAI_ROUTER_INTERFACE_ATTR_MTU;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, sw->get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif, 1, &mtu));
+    EXPECT_EQ(metadata->defaultvalue->u32, mtu.value.u32);
     ASSERT_EQ(SAI_STATUS_SUCCESS, sw->removeRouterif(rif));
 }
 

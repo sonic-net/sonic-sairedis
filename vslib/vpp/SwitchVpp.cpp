@@ -3334,6 +3334,13 @@ sai_status_t SwitchVpp::get(
                 continue;
             }
 
+            if (objectType == SAI_OBJECT_TYPE_ROUTER_INTERFACE &&
+                    id == SAI_ROUTER_INTERFACE_ATTR_MTU)
+            {
+                attr_list[idx].value.u32 = meta->defaultvalue->u32;
+                continue;
+            }
+
             return SAI_STATUS_ITEM_NOT_FOUND;
 
             SWSS_LOG_WARN("%s not implemented on %s",

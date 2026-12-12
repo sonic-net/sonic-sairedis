@@ -47,7 +47,7 @@ parameters:
     default: bookworm
   - name: vpp_run_id
     type: string
-    default: ''
+    default: '1301477'
   # Select containers/dependencies for manual PR-merge validation, not checkout.
   - name: manual_target_branch
     type: string
