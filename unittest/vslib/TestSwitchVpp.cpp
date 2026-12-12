@@ -1,4 +1,5 @@
 #include "MockVppXlate.h"
+#include "SwitchVppTestHarness.h"
 #include "vpp/EventPayloadVppEvent.h"
 #include "vpp/SwitchVppUtils.h"
 #include "vpp/vppxlate/SaiIntfStats.h"
@@ -5734,4 +5735,83 @@ TEST_F(SwitchVppDecapHostPath, TcRedirectToVrfFallsBackWhenPacketTypeActionIsUna
     EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->add_tc_filter_redirect_to_vrf("tap_bvi32768", "Vrft"));
     ASSERT_EQ(4u, vppMock().kernelCommands.size());
     EXPECT_EQ("tc qdisc del dev tap_bvi32768 clsact", vppMock().kernelCommands[3]);
+}
+
+/*
+ * SwitchVpp creates, sets and gets objects through its own dispatch, so the
+ * bridge port protection checks, defaults and committed path must be hooked
+ * there as well: rejected configuration programs nothing, unset configuration
+ * reads back as its SAI defaults, and AUTO keeps the path the administrative
+ * mode last selected.
+ */
+class SwitchVppBridgePortProtection : public saivs_test::SwitchVppTest
+{
+};
+
+TEST_F(SwitchVppBridgePortProtection, ChecksAndStateGoThroughDispatch)
+{
+    auto createInternal = [this](sai_object_type_t type, std::vector<sai_attribute_t> attrs) {
+        SWSS_LOG_ENTER();
+        auto oid = m_mgr->allocateNewObjectId(type, m_switchId);
+        EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(type, sai_serialize_object_id(oid), m_switchId,
+                    static_cast<uint32_t>(attrs.size()), attrs.data()));
+        return oid;
+    };
+
+    auto setAttr = [this](sai_object_id_t bp, sai_attr_id_t id, sai_attribute_value_t value) {
+        SWSS_LOG_ENTER();
+        sai_attribute_t attr;
+        attr.id = id;
+        attr.value = value;
+        return m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sai_serialize_object_id(bp), &attr);
+    };
+
+    sai_attribute_t attr = {};
+    attr.id = SAI_PORT_ATTR_ADMIN_STATE;
+    auto port = createInternal(SAI_OBJECT_TYPE_PORT, {attr});
+
+    std::vector<sai_attribute_t> bpAttrs(2);
+    bpAttrs[0].id = SAI_BRIDGE_PORT_ATTR_TYPE;
+    bpAttrs[0].value.s32 = SAI_BRIDGE_PORT_TYPE_PORT;
+    bpAttrs[1].id = SAI_BRIDGE_PORT_ATTR_PORT_ID;
+    bpAttrs[1].value.oid = port;
+    auto bp = createInternal(SAI_OBJECT_TYPE_BRIDGE_PORT, bpAttrs);
+
+    attr.id = SAI_NEXT_HOP_GROUP_ATTR_TYPE;
+    attr.value.s32 = SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT;
+    auto group = createInternal(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, {attr});
+    attr.value.s32 = SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP;
+    auto ecmp = createInternal(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, {attr});
+
+    sai_attribute_value_t value = {};
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    attr.value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_BRIDGE_PORT, sai_serialize_object_id(bp), 1, &attr));
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO, attr.value.s32);
+
+    value.oid = ecmp;
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID, value));
+
+    value.oid = group;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID, value));
+    value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, value));
+    value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, value));
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
+    attr.value.s32 = -1;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_BRIDGE_PORT, sai_serialize_object_id(bp), 1, &attr));
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION, attr.value.s32);
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE;
+    attr.value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+    bpAttrs.push_back(attr);
+    auto rejected = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sai_serialize_object_id(rejected),
+                m_switchId, static_cast<uint32_t>(bpAttrs.size()), bpAttrs.data()));
+    EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sai_serialize_object_id(rejected)));
+    EXPECT_TRUE(vppMock().calls.empty());
 }
