@@ -555,12 +555,16 @@ sai_status_t SwitchVpp::addIpRoute(
     uint32_t stats_index = UINT32_MAX;
     sai_object_id_t counter_oid = SAI_NULL_OBJECT_ID;
     sai_status_t status = SAI_STATUS_SUCCESS;
+    auto& txn = VppTransaction::current();
 
-    SaiCachedObject ip_route_obj(this, SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr_count, attr_list);
+    // The undo of the VPP route reads attr_list, which the caller keeps until
+    // the request has rolled back.
+    auto ip_route_obj = std::make_shared<SaiCachedObject>(
+            this, SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr_count, attr_list);
 
     sai_attribute_t counter_attr;
     counter_attr.id = SAI_ROUTE_ENTRY_ATTR_COUNTER_ID;
-    if (ip_route_obj.get_attr(counter_attr) == SAI_STATUS_SUCCESS)
+    if (ip_route_obj->get_attr(counter_attr) == SAI_STATUS_SUCCESS)
     {
         counter_oid = counter_attr.value.oid;
         std::string boundRoute;
@@ -581,7 +585,7 @@ sai_status_t SwitchVpp::addIpRoute(
     {
         sai_attribute_t nh_attr;
         nh_attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
-        if (ip_route_obj.get_attr(nh_attr) == SAI_STATUS_SUCCESS &&
+        if (ip_route_obj->get_attr(nh_attr) == SAI_STATUS_SUCCESS &&
             nh_attr.value.oid != SAI_NULL_OBJECT_ID)
         {
             auto oid_type = RealObjectIdManager::objectTypeQuery(nh_attr.value.oid);
@@ -596,10 +600,10 @@ sai_status_t SwitchVpp::addIpRoute(
     // Only check nexthop type if it's actually a NEXT_HOP (not NEXT_HOP_GROUP)
     sai_attribute_t nh_id_attr;
     nh_id_attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
-    if (ip_route_obj.get_attr(nh_id_attr) == SAI_STATUS_SUCCESS &&
+    if (ip_route_obj->get_attr(nh_id_attr) == SAI_STATUS_SUCCESS &&
         SAI_OBJECT_TYPE_NEXT_HOP == RealObjectIdManager::objectTypeQuery(nh_id_attr.value.oid))
     {
-        auto nh_obj = ip_route_obj.get_linked_object(SAI_OBJECT_TYPE_NEXT_HOP, SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID);
+        auto nh_obj = ip_route_obj->get_linked_object(SAI_OBJECT_TYPE_NEXT_HOP, SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID);
         if (nh_obj != nullptr) {
             sai_attribute_t attr;
             attr.id = SAI_NEXT_HOP_ATTR_TYPE;
@@ -609,23 +613,8 @@ sai_status_t SwitchVpp::addIpRoute(
         }
     }
 
-    auto removeProgrammedRoute = [&]() -> sai_status_t
-    {
-        if (!route_programmed)
-        {
-            return SAI_STATUS_SUCCESS;
-        }
-
-        if (isSRv6Nh)
-        {
-            return m_tunnel_mgr_srv6.remove_sidlist_route_entry(serializedObjectId, nh_id_attr.value.oid);
-        }
-
-        return IpRouteAddRemove(&ip_route_obj, false, NULL);
-    };
-
     if (isTunnelNh) {
-        status = IpRouteAddRemove(&ip_route_obj, true, &stats_index);
+        status = IpRouteAddRemove(ip_route_obj.get(), true, &stats_index);
         route_programmed = (status == SAI_STATUS_SUCCESS);
     } else {
         /*
@@ -641,7 +630,7 @@ sai_status_t SwitchVpp::addIpRoute(
             if (isSRv6Nh) {
                 status = m_tunnel_mgr_srv6.create_sidlist_route_entry(serializedObjectId, switch_id, attr_count, attr_list);
             } else {
-                status = IpRouteAddRemove(&ip_route_obj, true, &stats_index);
+                status = IpRouteAddRemove(ip_route_obj.get(), true, &stats_index);
             }
             route_programmed = (status == SAI_STATUS_SUCCESS);
         }
@@ -652,21 +641,35 @@ sai_status_t SwitchVpp::addIpRoute(
         return status;
     }
 
+    if (route_programmed)
+    {
+        txn.onRollback("route " + serializedObjectId,
+                [this, ip_route_obj, isSRv6Nh, id = serializedObjectId,
+                 sidlist_nh = isSRv6Nh ? nh_id_attr.value.oid : SAI_NULL_OBJECT_ID]()
+                {
+                    sai_status_t ret = isSRv6Nh ?
+                        m_tunnel_mgr_srv6.remove_sidlist_route_entry(id, sidlist_nh) :
+                        IpRouteAddRemove(ip_route_obj.get(), false, NULL);
+                    return ret == SAI_STATUS_SUCCESS ? 0 : -1;
+                });
+    }
+
     if (counter_oid != SAI_NULL_OBJECT_ID && stats_index == UINT32_MAX)
     {
         SWSS_LOG_ERROR("route %s cannot bind counter %s without a VPP stats index",
                 serializedObjectId.c_str(),
                 sai_serialize_object_id(counter_oid).c_str());
-        if (removeProgrammedRoute() != SAI_STATUS_SUCCESS)
-        {
-            return SAI_STATUS_FAILURE;
-        }
         return SAI_STATUS_NOT_SUPPORTED;
     }
 
     if (stats_index != UINT32_MAX)
     {
         m_routeStatsIndexMap[serializedObjectId] = stats_index;
+        txn.onRollback("stats index of route " + serializedObjectId, [this, id = serializedObjectId]()
+                {
+                    m_routeStatsIndexMap.erase(id);
+                    return 0;
+                });
     }
 
     // A route being created has no committed COUNTER_ID relationship yet, so a
@@ -675,37 +678,18 @@ sai_status_t SwitchVpp::addIpRoute(
     // spurious "not found" for every counter-less route.
     if (counter_oid != SAI_NULL_OBJECT_ID)
     {
-        status = setRouteCounterBinding(serializedObjectId, counter_oid);
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            m_routeStatsIndexMap.erase(serializedObjectId);
-            if (removeProgrammedRoute() != SAI_STATUS_SUCCESS)
-            {
-                return SAI_STATUS_FAILURE;
-            }
-            return status;
-        }
+        CHECK_STATUS(setRouteCounterBinding(serializedObjectId, counter_oid));
+        // The route and its COUNTER_ID are not committed yet, so the undo finds
+        // the base and carry by counter, not through the route.
+        txn.onRollback("counter of route " + serializedObjectId, [this, counter_oid]()
+                {
+                    m_routeCounterStatsBaseMap.erase(counter_oid);
+                    m_routeCounterStatsCarryMap.erase(counter_oid);
+                    return 0;
+                });
     }
 
-    status = create_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, switch_id, attr_count, attr_list);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        // The route (and its COUNTER_ID) was not committed, so the relationship
-        // does not exist; erase the base/carry snapshot by counter OID directly.
-        if (counter_oid != SAI_NULL_OBJECT_ID)
-        {
-            m_routeCounterStatsBaseMap.erase(counter_oid);
-            m_routeCounterStatsCarryMap.erase(counter_oid);
-        }
-        m_routeStatsIndexMap.erase(serializedObjectId);
-        if (removeProgrammedRoute() != SAI_STATUS_SUCCESS)
-        {
-            return SAI_STATUS_FAILURE;
-        }
-        return status;
-    }
-
-    return SAI_STATUS_SUCCESS;
+    return create_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, switch_id, attr_count, attr_list);
 }
 
 // The route attributes IpRouteAddRemove() programs into VPP: the packet action
@@ -728,56 +712,43 @@ static void getRouteForwarding(
         attr.value.oid : SAI_NULL_OBJECT_ID;
 }
 
+int SwitchVpp::restoreIpRoute(
+        _In_ const SaiObject* route_obj,
+        _In_ uint32_t old_stats_index,
+        _In_ bool replace)
+{
+    SWSS_LOG_ENTER();
+
+    const std::string serializedObjectId = route_obj->get_id();
+    uint32_t stats_index = UINT32_MAX;
+
+    if (IpRouteAddRemove(route_obj, true, &stats_index, replace) != SAI_STATUS_SUCCESS)
+    {
+        return -1;
+    }
+
+    if (stats_index != UINT32_MAX)
+    {
+        m_routeStatsIndexMap[serializedObjectId] = stats_index;
+    }
+    else if (old_stats_index != UINT32_MAX)
+    {
+        m_routeStatsIndexMap[serializedObjectId] = old_stats_index;
+        SWSS_LOG_WARN("restored route %s keeps its old stats index %u because VPP did not return a new index",
+                serializedObjectId.c_str(),
+                old_stats_index);
+    }
+
+    return 0;
+}
+
 sai_status_t SwitchVpp::updateIpRoute(
         _In_ const std::string &serializedObjectId,
         _In_ const sai_attribute_t *attr)
 {
     SWSS_LOG_ENTER();
 
-    // Puts the old route back in VPP. A replaced route is swapped back in one
-    // step too, so the prefix keeps its paths.
-    auto rollbackRoute = [&](
-            const SaiObject* old_route_obj,
-            const SaiObject* new_route_obj,
-            uint32_t old_stats_index,
-            bool replace) -> sai_status_t
-    {
-        if (new_route_obj && !replace)
-        {
-            auto delete_status = IpRouteAddRemove(new_route_obj, false, NULL);
-            if (delete_status != SAI_STATUS_SUCCESS)
-            {
-                SWSS_LOG_ERROR("failed to delete new route %s during rollback, status %d",
-                        serializedObjectId.c_str(),
-                        delete_status);
-                return SAI_STATUS_FAILURE;
-            }
-        }
-
-        uint32_t rollback_stats_index = UINT32_MAX;
-        auto rollback_status = IpRouteAddRemove(old_route_obj, true, &rollback_stats_index, replace);
-        if (rollback_status != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("failed to rollback route %s, status %d",
-                    serializedObjectId.c_str(),
-                    rollback_status);
-            return SAI_STATUS_FAILURE;
-        }
-
-        if (rollback_stats_index != UINT32_MAX)
-        {
-            m_routeStatsIndexMap[serializedObjectId] = rollback_stats_index;
-        }
-        else if (old_stats_index != UINT32_MAX)
-        {
-            m_routeStatsIndexMap[serializedObjectId] = old_stats_index;
-            SWSS_LOG_WARN("rollback route %s restored old cached stats index %u because VPP did not return a new index",
-                    serializedObjectId.c_str(),
-                    old_stats_index);
-        }
-
-        return SAI_STATUS_SUCCESS;
-    };
+    auto& txn = VppTransaction::current();
 
     if (attr->id == SAI_ROUTE_ENTRY_ATTR_COUNTER_ID)
     {
@@ -793,27 +764,61 @@ sai_status_t SwitchVpp::updateIpRoute(
             return SAI_STATUS_NOT_SUPPORTED;
         }
 
-        sai_status_t status = setRouteCounterBinding(serializedObjectId, attr->value.oid);
-        if (status != SAI_STATUS_SUCCESS)
+        // setRouteCounterBinding moves the base and carry from the old counter
+        // to the new one; the undo puts back what each counter had.
+        auto keepCounterStats = [this](sai_object_id_t counter)
         {
-            return status;
-        }
+            auto base = m_routeCounterStatsBaseMap.find(counter);
+            auto carry = m_routeCounterStatsCarryMap.find(counter);
+            const bool has_base = base != m_routeCounterStatsBaseMap.end();
+            const bool has_carry = carry != m_routeCounterStatsCarryMap.end();
 
-        status = set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            if (setRouteCounterBinding(serializedObjectId, old_counter_oid) != SAI_STATUS_SUCCESS)
+            return [this, counter, has_base, has_carry,
+                    base_stats = has_base ? base->second : std::map<sai_stat_id_t, uint64_t>(),
+                    carry_stats = has_carry ? carry->second : std::map<sai_stat_id_t, uint64_t>()]()
             {
-                return SAI_STATUS_FAILURE;
-            }
-        }
+                if (counter == SAI_NULL_OBJECT_ID)
+                {
+                    return;
+                }
+                if (has_base)
+                {
+                    m_routeCounterStatsBaseMap[counter] = base_stats;
+                }
+                else
+                {
+                    m_routeCounterStatsBaseMap.erase(counter);
+                }
+                if (has_carry)
+                {
+                    m_routeCounterStatsCarryMap[counter] = carry_stats;
+                }
+                else
+                {
+                    m_routeCounterStatsCarryMap.erase(counter);
+                }
+            };
+        };
+        auto restore_old = keepCounterStats(old_counter_oid);
+        auto restore_new = keepCounterStats(attr->value.oid);
 
-        return status;
+        CHECK_STATUS(setRouteCounterBinding(serializedObjectId, attr->value.oid));
+        txn.onRollback("counter binding of route " + serializedObjectId, [restore_old, restore_new]()
+                {
+                    restore_new();
+                    restore_old();
+                    return 0;
+                });
+
+        return set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
     }
 
     if (is_ip_nbr_active() == true) {
         SWSS_LOG_NOTICE("ip route entry update %s", serializedObjectId.c_str());
-        SaiModDBObject route_mod_obj(this, SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, 1, attr);
+        // The undo of the new route reads attr, which the caller keeps until
+        // the request has rolled back.
+        auto route_mod_obj = std::make_shared<SaiModDBObject>(
+                this, SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, 1, attr);
         uint32_t stats_index = UINT32_MAX;
         uint32_t old_stats_index = UINT32_MAX;
         auto oldStatsIt = m_routeStatsIndexMap.find(serializedObjectId);
@@ -822,7 +827,7 @@ sai_status_t SwitchVpp::updateIpRoute(
             old_stats_index = oldStatsIt->second;
         }
 
-        auto route_db_obj = route_mod_obj.get_db_obj();
+        auto route_db_obj = route_mod_obj->get_db_obj();
         if (!route_db_obj) {
             SWSS_LOG_ERROR("Failed to find SAI_OBJECT_TYPE_ROUTE_ENTRY SaiObject: %s", serializedObjectId.c_str());
             return SAI_STATUS_FAILURE;
@@ -831,7 +836,7 @@ sai_status_t SwitchVpp::updateIpRoute(
         sai_int32_t old_action, new_action;
         sai_object_id_t old_next_hop, new_next_hop;
         getRouteForwarding(route_db_obj.get(), old_action, old_next_hop);
-        getRouteForwarding(&route_mod_obj, new_action, new_next_hop);
+        getRouteForwarding(route_mod_obj.get(), new_action, new_next_hop);
 
         // IpRouteAddRemove() programs only the packet action and, for FORWARD,
         // the next hop. A set that changes neither, like the
@@ -889,30 +894,36 @@ sai_status_t SwitchVpp::updateIpRoute(
             new_action == SAI_PACKET_ACTION_FORWARD &&
             has_paths(old_next_hop) && has_paths(new_next_hop);
 
+        // The undos that put the old route back read route_db_obj. set_internal
+        // is the last step, so the stored route still has its old attributes
+        // whenever they run.
         if (!replace)
         {
-            auto status = IpRouteAddRemove(route_db_obj.get(), false, NULL);
-            if (status != SAI_STATUS_SUCCESS)
-            {
-                return status;
-            }
+            CHECK_STATUS(IpRouteAddRemove(route_db_obj.get(), false, NULL));
             m_routeStatsIndexMap.erase(serializedObjectId);
+            txn.onRollback("removal of route " + serializedObjectId, [this, route_db_obj, old_stats_index]()
+                    {
+                        return restoreIpRoute(route_db_obj.get(), old_stats_index, false);
+                    });
         }
 
-        auto status = IpRouteAddRemove(&route_mod_obj, true, &stats_index, replace);
-        if (status != SAI_STATUS_SUCCESS)
+        // A failed replace leaves VPP with the old paths.
+        CHECK_STATUS(IpRouteAddRemove(route_mod_obj.get(), true, &stats_index, replace));
+        if (replace)
         {
-            // A failed replace leaves VPP with the old paths.
-            if (replace)
-            {
-                return status;
-            }
-            auto rollback_status = rollbackRoute(route_db_obj.get(), NULL, old_stats_index, false);
-            if (rollback_status != SAI_STATUS_SUCCESS)
-            {
-                return rollback_status;
-            }
-            return status;
+            // swapped back in one step too, so the prefix keeps its paths
+            txn.onRollback("route " + serializedObjectId, [this, route_db_obj, old_stats_index]()
+                    {
+                        return restoreIpRoute(route_db_obj.get(), old_stats_index, true);
+                    });
+        }
+        else
+        {
+            txn.onRollback("route " + serializedObjectId, [this, route_mod_obj, id = serializedObjectId]()
+                    {
+                        m_routeStatsIndexMap.erase(id);
+                        return IpRouteAddRemove(route_mod_obj.get(), false, NULL) == SAI_STATUS_SUCCESS ? 0 : -1;
+                    });
         }
 
         if (stats_index != UINT32_MAX)
@@ -921,11 +932,6 @@ sai_status_t SwitchVpp::updateIpRoute(
         }
         else if (counter_oid != SAI_NULL_OBJECT_ID)
         {
-            auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index, replace);
-            if (rollback_status != SAI_STATUS_SUCCESS)
-            {
-                return rollback_status;
-            }
             SWSS_LOG_WARN("route %s cannot keep counter binding because VPP did not return a stats index",
                     serializedObjectId.c_str());
             return SAI_STATUS_NOT_SUPPORTED;
@@ -939,29 +945,11 @@ sai_status_t SwitchVpp::updateIpRoute(
         bool has_new_counter_base = false;
         if (counter_oid != SAI_NULL_OBJECT_ID && !kept_counters)
         {
-            status = getRouteCounterStats(counter_oid, new_counter_base);
-            if (status != SAI_STATUS_SUCCESS)
-            {
-                auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index, replace);
-                if (rollback_status != SAI_STATUS_SUCCESS)
-                {
-                    return rollback_status;
-                }
-                return status;
-            }
+            CHECK_STATUS(getRouteCounterStats(counter_oid, new_counter_base));
             has_new_counter_base = true;
         }
 
-        status = set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr);
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            auto rollback_status = rollbackRoute(route_db_obj.get(), &route_mod_obj, old_stats_index, replace);
-            if (rollback_status != SAI_STATUS_SUCCESS)
-            {
-                return rollback_status;
-            }
-            return status;
-        }
+        CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, attr));
 
         if (has_new_counter_base)
         {
@@ -1059,6 +1047,16 @@ sai_status_t SwitchVpp::removeIpRoute(
                 m_tunnel_mgr_srv6.remove_sidlist_route_entry(serializedObjectId, nh_oid);
             } else {
                 CHECK_STATUS(IpRouteAddRemove(route_obj.get(), false));
+
+                // remove_internal is the last step, so the stored route still
+                // has its attributes whenever the undo runs
+                auto stats = m_routeStatsIndexMap.find(serializedObjectId);
+                const uint32_t old_stats_index = stats != m_routeStatsIndexMap.end() ? stats->second : UINT32_MAX;
+                VppTransaction::current().onRollback("removal of route " + serializedObjectId,
+                        [this, route_obj, old_stats_index]()
+                        {
+                            return restoreIpRoute(route_obj.get(), old_stats_index, false);
+                        });
             }
 	    }
     }
