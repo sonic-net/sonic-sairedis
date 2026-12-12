@@ -530,6 +530,8 @@ typedef enum {
     extern int sw_interface_set_link_speed(const char *hwif_name, uint32_t link_speed);
     extern int sw_interface_set_mac(const char *hwif_name, uint8_t *mac_address);
     extern int sw_interface_set_mac_by_index(uint32_t sw_if_index, uint8_t *mac_address);
+    /* Add or delete a secondary MAC address of an interface. */
+    extern int sw_interface_add_del_mac_address(const char *hwif_name, const uint8_t *mac_address, bool is_add);
     extern int sw_interface_ip6_enable_disable(const char *hwif_name, bool enable);
     extern int sw_interface_feature_enable_disable(const char *hwif_name, const char *arc_name,
                                                    const char *feature_name, bool enable);
@@ -642,6 +644,9 @@ typedef enum {
     extern const char * vpp_get_swif_name(const uint32_t swif_idx);
     extern int l2fib_add_del(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
     extern int l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
+    /* Add or delete a static BVI L2FIB entry: frames to mac in bd_id go to
+     * the BVI hwif_name's L3 input. */
+    extern int l2fib_add_del_bvi(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add);
     extern int l2fib_flush_all();
     extern int l2fib_flush_int(const char *hwif_name);
     extern int l2fib_flush_bd(uint32_t bd_id);
@@ -716,6 +721,11 @@ typedef enum {
      * outside the VPP API lock. Returns 0 on success. */
     extern int vpp_bfd_session_dump(vpp_bfd_session_cb_fn cb, void *ctx);
 
+    /* An add whose key (src, dst, src_port, encap VRF, VNI) VPP already has
+     * returns VPP_VXLAN_TUNNEL_EXIST and creates nothing. */
+#define VPP_VXLAN_TUNNEL_EXIST (-75) /* VNET_API_ERROR_TUNNEL_EXIST */
+    /* A delete whose key VPP does not have returns VPP_VXLAN_NO_SUCH_TUNNEL. */
+#define VPP_VXLAN_NO_SUCH_TUNNEL (-6) /* VNET_API_ERROR_NO_SUCH_ENTRY */
     extern int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add,  uint32_t *sw_if_index);
     extern int vpp_ip_addr_t_to_string(vpp_ip_addr_t *ip_addr, char *buffer, size_t maxlen);
     extern int vpp_my_sid_entry_add_del(vpp_my_sid_entry_t *my_sid, bool is_del);
@@ -809,6 +819,36 @@ typedef enum {
                                             bool eligible, uint64_t rate_bytes_per_sec,
                                             uint64_t capacity_bytes);
     extern int vpp_sonic_ext_trim_counters_get(vpp_sonic_ext_trim_counters_t *out);
+
+    /*
+     * SONiC-VPP L2 output protection (SAI bridge-port protection, software
+     * mode). While active, IP frames the bridge would send out of sw_if_index
+     * (a sup interface such as a bond) go instead over one member tunnel per
+     * flow, untagged. A frame takes the members whose table_id is the IP
+     * table of its bridge domain's BVI for its address family (table 0 with
+     * no BVI), and goes with that member's src_mac as inner SMAC and dst_mac
+     * as inner DMAC; with no member in that table it is dropped. Members of
+     * one table must share their src_mac. set replaces the whole entry; del
+     * removes it, and returns VPP_L2_PROTECTION_NO_SUCH_ENTRY if there is
+     * none. Both return -ENOTSUP when VPP lacks the API or the sonic-ext
+     * l2-protection feature is disabled. A call that fails otherwise, such
+     * as one whose reply timed out, may have been applied all the same.
+     */
+#define VPP_L2_PROTECTION_MAX_MEMBERS 1024
+#define VPP_L2_PROTECTION_NO_SUCH_ENTRY (-6) /* VNET_API_ERROR_NO_SUCH_ENTRY */
+    typedef struct vpp_l2_protection_member_ {
+        uint32_t tunnel_sw_if_index;
+        uint8_t dst_mac[6];
+        uint32_t table_id;
+        uint8_t src_mac[6];
+    } vpp_l2_protection_member_t;
+
+    /* true when VPP's sonic_ext plugin has the L2 protection API */
+    extern bool vpp_sonic_ext_l2_protection_supported(void);
+    extern int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
+                                               const vpp_l2_protection_member_t *members,
+                                               uint32_t n_members);
+    extern int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index);
 
     /*
      * NAT44 endpoint-dependent (nat_plugin.so). Addresses are in network

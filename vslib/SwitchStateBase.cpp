@@ -142,6 +142,17 @@ sai_status_t SwitchStateBase::create(
 {
     SWSS_LOG_ENTER();
 
+    std::vector<sai_attribute_t> bridgePortAttrs;
+
+    if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        CHECK_STATUS(validateBridgePortProtection(attr_count, attr_list));
+
+        bridgePortAttrs = withEquivalentProtectionControl(attr_count, attr_list);
+        attr_count = static_cast<uint32_t>(bridgePortAttrs.size());
+        attr_list = bridgePortAttrs.data();
+    }
+
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
     {
         sai_object_id_t object_id;
@@ -575,6 +586,355 @@ sai_status_t SwitchStateBase::setTamTelType(
     return set_internal(SAI_OBJECT_TYPE_TAM_TEL_TYPE, sid, attr);
 }
 
+namespace
+{
+    const sai_attribute_t* findBridgePortAttr(
+            _In_ const SwitchState::AttrHash& attrHash,
+            _In_ sai_attr_id_t attrId)
+    {
+        SWSS_LOG_ENTER();
+
+        auto meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE_PORT, attrId);
+
+        auto it = attrHash.find(meta->attridname);
+
+        return it == attrHash.end() ? nullptr : it->second->getAttr();
+    }
+
+    bool isBridgePortProtected(
+            _In_ const SwitchState::AttrHash& attrHash)
+    {
+        SWSS_LOG_ENTER();
+
+        auto type = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_TYPE);
+        auto group = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID);
+
+        return type && type->value.s32 == SAI_BRIDGE_PORT_TYPE_PORT &&
+            group && group->value.oid != SAI_NULL_OBJECT_ID;
+    }
+
+    /*
+     * Path taken when a protection group is attached: the one the
+     * administrative mode forces, else the one the deprecated
+     * SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER requests, else the
+     * bridge port itself.
+     */
+    sai_bridge_port_protection_state_t getAttachProtectionPath(
+            _In_ const SwitchState::AttrHash& attrHash)
+    {
+        SWSS_LOG_ENTER();
+
+        auto adminMode = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
+
+        if (adminMode)
+        {
+            return adminMode->value.s32 == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION
+                ? SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION
+                : SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY;
+        }
+
+        auto trigger = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER);
+
+        return (trigger && trigger->value.booldata)
+            ? SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION
+            : SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY;
+    }
+
+    sai_bridge_port_protection_state_t getCommittedProtectionPath(
+            _In_ const SwitchState::AttrHash& attrHash)
+    {
+        SWSS_LOG_ENTER();
+
+        if (!isBridgePortProtected(attrHash))
+        {
+            return SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE;
+        }
+
+        auto state = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE);
+
+        if (state && state->value.s32 != SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE)
+        {
+            return static_cast<sai_bridge_port_protection_state_t>(state->value.s32);
+        }
+
+        // created with the group, or attached and not read since
+        return getAttachProtectionPath(attrHash);
+    }
+
+    void storeProtectionPath(
+            _Inout_ SwitchState::AttrHash& attrHash,
+            _In_ sai_bridge_port_protection_state_t path)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+
+        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
+        attr.value.s32 = path;
+
+        auto a = std::make_shared<SaiAttrWrap>(SAI_OBJECT_TYPE_BRIDGE_PORT, &attr);
+
+        attrHash[a->getAttrMetadata()->attridname] = a;
+    }
+
+    /*
+     * SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER is the deprecated form of
+     * the administrative mode: true is PROTECTION and false is AUTO. Return the
+     * same request in the other form, so both read back what was last asked.
+     */
+    sai_attribute_t equivalentProtectionControl(
+            _In_ const sai_attribute_t& attr)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t other;
+
+        if (attr.id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
+        {
+            other.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+            other.value.booldata = attr.value.s32 == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+        }
+        else
+        {
+            other.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+            other.value.s32 = attr.value.booldata
+                ? SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION
+                : SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
+        }
+
+        return other;
+    }
+}
+
+std::vector<sai_attribute_t> SwitchStateBase::withEquivalentProtectionControl(
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<sai_attribute_t> attrs(attr_list, attr_list + attr_count);
+
+    auto type = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_TYPE, attr_count, attr_list);
+
+    if (type == nullptr || type->value.s32 != SAI_BRIDGE_PORT_TYPE_PORT)
+    {
+        return attrs;
+    }
+
+    // the administrative mode wins when both are given, as it does at attach
+    auto source = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, attr_count, attr_list);
+
+    if (source == nullptr)
+    {
+        source = sai_metadata_get_attr_by_id(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER, attr_count, attr_list);
+    }
+
+    if (source == nullptr)
+    {
+        return attrs;
+    }
+
+    auto other = equivalentProtectionControl(*source);
+
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                [&](const sai_attribute_t& a) { return a.id == other.id; }), attrs.end());
+
+    attrs.push_back(other);
+
+    return attrs;
+}
+
+sai_status_t SwitchStateBase::validateBridgePortProtection(
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list) const
+{
+    SWSS_LOG_ENTER();
+
+    for (uint32_t idx = 0; idx < attr_count; ++idx)
+    {
+        const auto& attr = attr_list[idx];
+
+        if (attr.id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE &&
+                attr.value.s32 == SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE)
+        {
+            SWSS_LOG_ERROR("hardware protection mode is not supported");
+
+            return SAI_STATUS_NOT_SUPPORTED;
+        }
+
+        if (attr.id != SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID ||
+                attr.value.oid == SAI_NULL_OBJECT_ID)
+        {
+            continue;
+        }
+
+        auto& groups = m_objectHash.at(SAI_OBJECT_TYPE_NEXT_HOP_GROUP);
+
+        auto it = groups.find(sai_serialize_object_id(attr.value.oid));
+
+        auto meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, SAI_NEXT_HOP_GROUP_ATTR_TYPE);
+
+        bool bridgePortGroup = false;
+
+        if (it != groups.end())
+        {
+            auto tit = it->second.find(meta->attridname);
+
+            bridgePortGroup = tit != it->second.end() &&
+                tit->second->getAttr()->value.s32 == SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT;
+        }
+
+        if (!bridgePortGroup)
+        {
+            SWSS_LOG_ERROR("protection next hop group %s is not of type SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT",
+                    sai_serialize_object_id(attr.value.oid).c_str());
+
+            return SAI_STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchStateBase::setBridgePort(
+        _In_ sai_object_id_t bridgePortId,
+        _In_ const sai_attribute_t* attr)
+{
+    SWSS_LOG_ENTER();
+
+    CHECK_STATUS(validateBridgePortProtection(1, attr));
+
+    auto sid = sai_serialize_object_id(bridgePortId);
+
+    if (attr->id != SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID &&
+            attr->id != SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE &&
+            attr->id != SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER)
+    {
+        return set_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid, attr);
+    }
+
+    auto& bridgePorts = m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT);
+
+    auto it = bridgePorts.find(sid);
+
+    auto before = (it == bridgePorts.end())
+        ? SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE
+        : getCommittedProtectionPath(it->second);
+
+    CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid, attr));
+
+    auto& attrHash = bridgePorts.at(sid);
+
+    auto type = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_TYPE);
+
+    if (attr->id != SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID &&
+            type && type->value.s32 == SAI_BRIDGE_PORT_TYPE_PORT)
+    {
+        auto other = equivalentProtectionControl(*attr);
+
+        auto a = std::make_shared<SaiAttrWrap>(SAI_OBJECT_TYPE_BRIDGE_PORT, &other);
+
+        attrHash[a->getAttrMetadata()->attridname] = a;
+    }
+
+    auto path = SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE;
+
+    if (isBridgePortProtected(attrHash))
+    {
+        /*
+         * Replacing the group keeps the committed path, as do AUTO and a false
+         * SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER: in software mode
+         * only the control plane moves the path.
+         */
+        path = (before == SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE)
+            ? getAttachProtectionPath(attrHash)
+            : before;
+
+        if (attr->id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE &&
+                attr->value.s32 != SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO)
+        {
+            path = (attr->value.s32 == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION)
+                ? SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION
+                : SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY;
+        }
+        else if (attr->id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER && attr->value.booldata)
+        {
+            path = SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION;
+        }
+    }
+
+    storeProtectionPath(attrHash, path);
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchStateBase::refresh_bridge_port_protection_state(
+        _In_ sai_object_id_t bridgePortId)
+{
+    SWSS_LOG_ENTER();
+
+    auto& bridgePorts = m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT);
+
+    auto it = bridgePorts.find(sai_serialize_object_id(bridgePortId));
+
+    if (it == bridgePorts.end())
+    {
+        return SAI_STATUS_ITEM_NOT_FOUND;
+    }
+
+    storeProtectionPath(it->second, getCommittedProtectionPath(it->second));
+
+    return SAI_STATUS_SUCCESS;
+}
+
+/*
+ * Protection attributes the user never set read back as their SAI defaults,
+ * so a get of the whole protection configuration works before (or after a
+ * rejected) attach, as it would on hardware.
+ */
+bool SwitchStateBase::getBridgePortProtectionDefault(
+        _In_ sai_object_type_t objectType,
+        _In_ const SwitchState::AttrHash& attrHash,
+        _Inout_ sai_attribute_t& attr)
+{
+    SWSS_LOG_ENTER();
+
+    if (objectType != SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        return false;
+    }
+
+    switch (attr.id)
+    {
+        case SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID:
+        case SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE:
+        case SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE:
+        case SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER:
+            break;
+
+        default:
+            return false;
+    }
+
+    auto type = findBridgePortAttr(attrHash, SAI_BRIDGE_PORT_ATTR_TYPE);
+
+    if (!type || type->value.s32 != SAI_BRIDGE_PORT_TYPE_PORT)
+    {
+        return false;
+    }
+
+    auto meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE_PORT, attr.id);
+
+    if (!meta || meta->defaultvaluetype != SAI_DEFAULT_VALUE_TYPE_CONST || !meta->defaultvalue)
+    {
+        return false;
+    }
+
+    attr.value = *meta->defaultvalue;
+
+    return true;
+}
+
 sai_status_t SwitchStateBase::set(
         _In_ sai_object_type_t objectType,
         _In_ const std::string &serializedObjectId,
@@ -608,6 +968,13 @@ sai_status_t SwitchStateBase::set(
         sai_object_id_t objectId;
         sai_deserialize_object_id(serializedObjectId, objectId);
         return setTamTelType(objectId, attr);
+    }
+
+    if (objectType == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        sai_object_id_t objectId;
+        sai_deserialize_object_id(serializedObjectId, objectId);
+        return setBridgePort(objectId, attr);
     }
 
     return set_internal(objectType, serializedObjectId, attr);
@@ -755,6 +1122,11 @@ sai_status_t SwitchStateBase::get(
 
         if (ait == attrHash.end())
         {
+            if (getBridgePortProtectionDefault(objectType, attrHash, attr_list[idx]))
+            {
+                continue;
+            }
+
             SWSS_LOG_DEBUG("%s not found in %s",
                     meta->attridname,
                     serializedObjectId.c_str());
@@ -2926,6 +3298,12 @@ sai_status_t SwitchStateBase::refresh_read_only(
         return refresh_bridge_port_list(meta, object_id);
     }
 
+    if (meta->objecttype == SAI_OBJECT_TYPE_BRIDGE_PORT &&
+            meta->attrid == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE)
+    {
+        return refresh_bridge_port_protection_state(object_id);
+    }
+
     if (meta->objecttype == SAI_OBJECT_TYPE_VLAN && meta->attrid == SAI_VLAN_ATTR_MEMBER_LIST)
     {
         return refresh_vlan_member_list(meta, object_id);
@@ -4410,6 +4788,15 @@ sai_status_t SwitchStateBase::queryMirrorSessionTypeCapability(
     return SAI_STATUS_SUCCESS;
 }
 
+sai_status_t SwitchStateBase::queryBridgePortProtectionModeCapability(
+                   _Inout_ sai_s32_list_t *enum_values_capability)
+{
+    SWSS_LOG_ENTER();
+
+    // validateBridgePortProtection refuses HARDWARE
+    return fillEnumValuesCapability({ SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE }, enum_values_capability);
+}
+
 sai_status_t SwitchStateBase::queryTamTransportTypeCapability(
                    _Inout_ sai_s32_list_t *enum_values_capability)
 {
@@ -4555,6 +4942,10 @@ sai_status_t SwitchStateBase::queryAttrEnumValuesCapability(
     else if (object_type == SAI_OBJECT_TYPE_MIRROR_SESSION && attr_id == SAI_MIRROR_SESSION_ATTR_TYPE)
     {
         return queryMirrorSessionTypeCapability(enum_values_capability);
+    }
+    else if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT && attr_id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE)
+    {
+        return queryBridgePortProtectionModeCapability(enum_values_capability);
     }
 
     return SAI_STATUS_NOT_SUPPORTED;

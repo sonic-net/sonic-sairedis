@@ -134,6 +134,19 @@ TxnScope::TxnScope():
     }
 }
 
+TxnScope::TxnScope(
+        _In_ Detached):
+    m_txn(&m_root),
+    m_previous(t_current),
+    m_savepoint(0)
+{
+    SWSS_LOG_ENTER();
+
+    m_root.m_active = true;
+
+    t_current = m_txn;
+}
+
 TxnScope::~TxnScope()
 {
     SWSS_LOG_ENTER();

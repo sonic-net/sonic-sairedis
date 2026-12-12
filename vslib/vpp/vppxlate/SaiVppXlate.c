@@ -80,6 +80,9 @@
 #include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api_types.h>
 
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api_enum.h>
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api_types.h>
+
 #include <vlibmemory/vlib.api_types.h>
 #include <vlibmemory/memclnt.api_enum.h>
 
@@ -283,6 +286,24 @@
 
 #define vl_api_version(n, v) static u32 sonic_ext_subnet_decap_api_version = v;
 #include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api.h>
+#undef vl_api_version
+
+/* sonic_ext L2 protection API inclusion (optional, see sonic_ext_l2_prot_msg_id_base) */
+
+#define vl_typedefs
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
+#undef vl_typedefs
+
+#define vl_endianfun
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
+#undef vl_endianfun
+
+#define vl_calcsizefun
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
+#undef vl_calcsizefun
+
+#define vl_api_version(n, v) static u32 sonic_ext_l2_prot_api_version = v;
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
 #undef vl_api_version
 
 /* interface API inclusion */
@@ -665,6 +686,11 @@ void os_exit(int code) {}
  * This lets the SAI backend re-run a create/remove cycle in one process
  * (e.g. host-interface recreate) without failing on leftover VPP state.
  */
+_Static_assert(VPP_VXLAN_TUNNEL_EXIST == VNET_API_ERROR_TUNNEL_EXIST,
+               "VPP_VXLAN_TUNNEL_EXIST must be VPP's TUNNEL_EXIST");
+_Static_assert(VPP_L2_PROTECTION_NO_SUCH_ENTRY == VNET_API_ERROR_NO_SUCH_ENTRY,
+               "VPP_L2_PROTECTION_NO_SUCH_ENTRY must be VPP's NO_SUCH_ENTRY");
+
 static inline int vpp_normalize_ret(int ret, bool is_del, const char *func)
 {
     if (is_del && ret == VNET_API_ERROR_NO_SUCH_ENTRY) {
@@ -743,6 +769,44 @@ do {                                                            \
         }                                                       \
         vat_suspend (vam->vlib_main, 1e-5);                     \
     }                                                            \
+} while(0);
+
+/*
+ * WR() for a request tagged with a store_ptr() context (see
+ * complete_tagged_reply()): only its own reply ends the wait, with that
+ * reply's status. The reply to another request that timed out, which an
+ * untagged handler takes for the pending request's, is read past, as is the
+ * status it leaves, so a request VPP applied is not failed for it. The
+ * deadlines are WR()'s.
+ */
+#define WR_TAGGED(ret, context)                                 \
+do {                                                            \
+    f64 start_time = vat_time_now (vam);                        \
+    f64 hard_deadline = start_time + 10.0;                      \
+    f64 idle_deadline = start_time + 1.0;                       \
+    socket_client_main_t *scm = vam->socket_client_main;        \
+    int _wr_rv;                                                 \
+    ret = -99;                                                  \
+    tagged_reply_context = VPP_INVALID_CTX_INDEX;               \
+    while (1) {                                                 \
+        f64 now = vat_time_now (vam);                           \
+        if (now >= hard_deadline || now >= idle_deadline)       \
+            break;                                              \
+        if (scm && scm->socket_enable) {                        \
+            _wr_rv = vl_socket_client_read (1);                 \
+            if (_wr_rv == 0) {                                  \
+                idle_deadline = vat_time_now (vam) + 1.0;       \
+                if (idle_deadline > hard_deadline)              \
+                    idle_deadline = hard_deadline;              \
+            }                                                   \
+        }                                                       \
+        if (tagged_reply_context == (context)) {                \
+            ret = tagged_reply_status;                          \
+            break;                                              \
+        }                                                       \
+        vam->result_ready = 0;                                  \
+        vat_suspend (vam->vlib_main, 1e-5);                     \
+    }                                                           \
 } while(0);
 
 /*
@@ -825,6 +889,8 @@ do {                                                            \
 #define VPP_MAX_CTX 16
 #define VPP_CTX_INDEX_MASK 0xff
 #define VPP_CTX_GENERATION_SHIFT 8
+/* The generation bits a context carries above its index. */
+#define VPP_CTX_GENERATION_MASK (0xffffffffu >> VPP_CTX_GENERATION_SHIFT)
 /* Context index 0 is reserved to mean "no/invalid context"; valid indices are 1..VPP_MAX_CTX-1. */
 #define VPP_INVALID_CTX_INDEX 0
 typedef struct _vpp_index_map_ {
@@ -1016,7 +1082,9 @@ static void release_index (uint32_t context)
 
     idx_map.ptr[idx] = (uintptr_t) NULL;
     idx_map.index_map &= ~((uint32_t)(1 << idx));
-    idx_map.generation[idx]++;
+    /* wrap within the bits a context carries, so that a context taken after
+     * the wrap still matches its slot */
+    idx_map.generation[idx] = (idx_map.generation[idx] + 1) & VPP_CTX_GENERATION_MASK;
 }
 
 static uintptr_t get_index_ptr (uint32_t context)
@@ -1205,11 +1273,15 @@ static void set_reply_sw_if_index (vl_api_interface_index_t sw_if_index)
     vam->sw_if_index = sw_if_index;
 }
 
+/* the tagged request the last tagged reply read completed, and its status */
+static uint32_t tagged_reply_context = VPP_INVALID_CTX_INDEX;
+static int tagged_reply_status;
+
 /*
  * A request tagged with a store_ptr() context completes only on its own
  * reply. A reply to an earlier request that timed out, whose context was
- * released, completes nothing, so it can't end the WR() of the request now
- * pending.
+ * released, completes nothing, so it can't end the WR_TAGGED() of the
+ * request now pending.
  */
 static void complete_tagged_reply (uint32_t context, int retval)
 {
@@ -1217,20 +1289,24 @@ static void complete_tagged_reply (uint32_t context, int retval)
         return;
     }
     release_index(context);
+    tagged_reply_context = context;
+    tagged_reply_status = retval;
     set_reply_status(retval);
 }
 
 /*
- * The result of a request tagged with context, once WR() is done. If its own
- * reply didn't complete it, WR() timed out or another request's reply ended
- * it: release the context, so that its reply, should it come later, completes
- * nothing, and fail the request.
+ * The result of a request tagged with context, once WR_TAGGED() is done. If
+ * its own reply didn't complete it, the wait timed out (-99), or, after a
+ * plain WR(), another request's reply ended it: release the context, so that
+ * its reply, should it come later, completes nothing, and fail the request.
+ * Another reply's result is not this request's: a TUNNEL_EXIST in it, say,
+ * would be taken as VPP's answer.
  */
 static int finish_tagged_request (uint32_t context, int ret)
 {
     if (get_index_ptr(context)) {
         release_index(context);
-        return ret ? ret : -EAGAIN;
+        return ret == -99 ? ret : -EAGAIN;
     }
 
     return ret;
@@ -1488,6 +1564,13 @@ vl_api_sw_interface_set_mac_address_reply_t_handler (vl_api_sw_interface_set_mac
 }
 
 static void
+vl_api_sw_interface_add_del_mac_address_reply_t_handler (vl_api_sw_interface_add_del_mac_address_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
 vl_api_sw_interface_set_unnumbered_reply_t_handler (vl_api_sw_interface_set_unnumbered_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
@@ -1575,7 +1658,7 @@ static void
 vl_api_sw_interface_set_l2_bridge_reply_t_handler (vl_api_sw_interface_set_l2_bridge_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 static void
 vl_api_l2_interface_vlan_tag_rewrite_reply_t_handler (vl_api_l2_interface_vlan_tag_rewrite_reply_t *msg)
@@ -1903,18 +1986,30 @@ vl_api_sonic_ext_subnet_decap_add_del_reply_t_handler(vl_api_sonic_ext_subnet_de
 }
 
 static void
+vl_api_sonic_ext_l2_protection_set_reply_t_handler(vl_api_sonic_ext_l2_protection_set_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    complete_tagged_reply(msg->context, retval);
+}
+
+static void
+vl_api_sonic_ext_l2_protection_del_reply_t_handler(vl_api_sonic_ext_l2_protection_del_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    complete_tagged_reply(msg->context, retval);
+}
+
+static void
 vl_api_sonic_ext_feature_get_reply_t_handler(vl_api_sonic_ext_feature_get_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    bool *enabled = (bool *) get_index_ptr(msg->context);
 
-    if (msg->context) {
-        bool *enabled = (bool *) get_index_ptr(msg->context);
-        if (enabled) {
-            *enabled = msg->enabled ? true : false;
-        }
-        release_index(msg->context);
+    if (!enabled) {
+        return;
     }
+    *enabled = msg->enabled ? true : false;
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -2029,14 +2124,23 @@ vl_api_bridge_domain_details_t_handler (vl_api_bridge_domain_details_t *mp)
     SAIVPP_INFO("bridge member count: %d", ntohl(mp->n_sw_ifs));
 }
 
+/*
+ * Tunnel add and delete are tagged: the late reply to one that timed out
+ * neither writes the sw_if_index of a caller that has returned nor completes
+ * the request now pending, which would take a TUNNEL_EXIST for its own.
+ */
 static void
 vl_api_vxlan_add_del_tunnel_v3_reply_t_handler (
     vl_api_vxlan_add_del_tunnel_v3_reply_t * msg)
 {
-    set_reply_sw_if_index(ntohl(msg->sw_if_index));
-
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    u32 *sw_if_index = (u32 *) get_index_ptr(msg->context);
+
+    if (!sw_if_index) {
+        return;
+    }
+    *sw_if_index = ntohl(msg->sw_if_index);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -2319,19 +2423,22 @@ vl_api_feature_enable_disable_reply_t_handler(vl_api_feature_enable_disable_repl
 
 /* classify API reply handlers */
 
+/*
+ * Table create and delete are tagged: the late reply to one that timed out
+ * neither writes the table index of a caller that has returned nor completes
+ * the request now pending.
+ */
 static void vl_api_classify_add_del_table_reply_t_handler(
     vl_api_classify_add_del_table_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    uint32_t *table_index = (uint32_t *) get_index_ptr(msg->context);
 
-    if (msg->context) {
-        uint32_t *table_index = (uint32_t *) get_index_ptr(msg->context);
-        if (table_index) {
-            *table_index = ntohl(msg->new_table_index);
-        }
-        release_index(msg->context);
+    if (!table_index) {
+        return;
     }
+    *table_index = ntohl(msg->new_table_index);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void vl_api_classify_add_del_session_reply_t_handler(
@@ -2345,7 +2452,7 @@ static void vl_api_classify_set_interface_l2_tables_reply_t_handler(
     vl_api_classify_set_interface_l2_tables_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 
 /* vlib API reply handler (get_next_index) */
@@ -2529,6 +2636,13 @@ static void vpp_base_vpe_init(void)
     _(NAT44_ED_MSG_ID(NAT44_ADD_DEL_STATIC_MAPPING_V2_REPLY), nat44_add_del_static_mapping_v2_reply) \
     _(NAT44_ED_MSG_ID(NAT44_USER_SESSION_V3_DETAILS), nat44_user_session_v3_details)
 
+#define SONIC_EXT_L2_PROT_MSG_ID(id) \
+    (VL_API_##id + sonic_ext_l2_prot_msg_id_base)
+
+#define foreach_vpe_sonic_ext_l2_prot_api_reply_msg                     \
+    _(SONIC_EXT_L2_PROT_MSG_ID(SONIC_EXT_L2_PROTECTION_SET_REPLY), sonic_ext_l2_protection_set_reply) \
+    _(SONIC_EXT_L2_PROT_MSG_ID(SONIC_EXT_L2_PROTECTION_DEL_REPLY), sonic_ext_l2_protection_del_reply)
+
 #define foreach_vpe_ext_api_reply_msg                                   \
     _(INTERFACE_MSG_ID(SW_INTERFACE_DETAILS), sw_interface_details)     \
     _(INTERFACE_MSG_ID(CREATE_LOOPBACK_INSTANCE_REPLY), create_loopback_instance_reply) \
@@ -2544,6 +2658,7 @@ static void vpp_base_vpe_init(void)
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_MTU_REPLY), sw_interface_set_mtu_reply) \
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_LINK_SPEED_REPLY), sw_interface_set_link_speed_reply) \
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_MAC_ADDRESS_REPLY), sw_interface_set_mac_address_reply) \
+    _(INTERFACE_MSG_ID(SW_INTERFACE_ADD_DEL_MAC_ADDRESS_REPLY), sw_interface_add_del_mac_address_reply) \
     _(INTERFACE_MSG_ID(SW_INTERFACE_SET_UNNUMBERED_REPLY), sw_interface_set_unnumbered_reply) \
     _(INTERFACE_MSG_ID(HW_INTERFACE_SET_MTU_REPLY), hw_interface_set_mtu_reply) \
     _(INTERFACE_MSG_ID(WANT_INTERFACE_EVENTS_REPLY), want_interface_events_reply) \
@@ -2602,6 +2717,11 @@ static u16 sflow_msg_id_base;
  */
 static u16 nat44_ed_msg_id_base = (u16) ~0;
 static u16 sonic_ext_subnet_decap_msg_id_base = (u16) ~0;
+/*
+ * ~0 when the VPP sonic_ext plugin predates the L2 protection API: the
+ * protection calls then fail with -ENOTSUP instead of the connect asserting.
+ */
+static u16 sonic_ext_l2_prot_msg_id_base = (u16) ~0;
 static u16 sonic_ext_msg_id_base;
 static u16 sonic_ext_copp_msg_id_base;
 static u16 policer_msg_id_base;
@@ -2955,6 +3075,26 @@ static void vpp_sonic_ext_subnet_decap_vpe_init(void)
 #undef _
 }
 
+static void vpp_sonic_ext_l2_prot_vpe_init(void)
+{
+    if (sonic_ext_l2_prot_msg_id_base == (u16) ~0)
+        return;
+
+#define _(N,n)                                                  \
+    vl_msg_api_set_handlers(N,                                  \
+                            #n,                                 \
+                            vl_api_##n##_t_handler,             \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_endian,              \
+                            sizeof(vl_api_##n##_t), 1,          \
+                            vl_noop_handler,                    \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_calc_size);
+
+    foreach_vpe_sonic_ext_l2_prot_api_reply_msg;
+#undef _
+}
+
 static void get_base_msg_id()
 {
     u8 *msg_base_lookup_name = format (0, "interface_%08x%c", interface_api_version, 0);
@@ -3070,6 +3210,12 @@ static void get_base_msg_id()
     sonic_ext_subnet_decap_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     if (sonic_ext_subnet_decap_msg_id_base == (u16) ~0) {
         SAIVPP_WARN("VPP has no sonic_ext_subnet_decap API: MP2MP tunnel termination is not supported");
+    }
+
+    msg_base_lookup_name = format (0, "sonic_ext_l2_protection_%08x%c", sonic_ext_l2_prot_api_version, 0);
+    sonic_ext_l2_prot_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
+    if (sonic_ext_l2_prot_msg_id_base == (u16) ~0) {
+        SAIVPP_WARN("VPP has no sonic_ext_l2_protection API: bridge port protection is not supported");
     }
 }
 
@@ -3594,6 +3740,7 @@ int init_vpp_client()
         vpp_plugin_vpe_init();
         vpp_nat44_ed_vpe_init();
         vpp_sonic_ext_subnet_decap_vpe_init();
+        vpp_sonic_ext_l2_prot_vpe_init();
 
         rc = api_sw_interface_dump(vam);
         if (rc == 0) {
@@ -4680,6 +4827,123 @@ int vpp_sonic_ext_subnet_decap_add_del(bool is_add, uint32_t vrf_id,
     return ret;
 }
 
+bool vpp_sonic_ext_l2_protection_supported(void)
+{
+    return sonic_ext_l2_prot_msg_id_base != (u16) ~0;
+}
+
+int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
+                                    const vpp_l2_protection_member_t *members,
+                                    uint32_t n_members)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_l2_protection_set_t *mp;
+    uint32_t context;
+    uint32_t i;
+    int ret;
+
+    if (!vpp_sonic_ext_l2_protection_supported())
+        return -ENOTSUP;
+    if ((n_members && !members) || n_members > VPP_L2_PROTECTION_MAX_MEMBERS)
+        return -EINVAL;
+
+    init_vpp_client();
+
+    VPP_LOCK();
+
+    /*
+     * Tagged, so that the late reply to a set or del that timed out can't
+     * pass for this one's: the caller would take as applied a path VPP may
+     * have refused.
+     */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
+    __plugin_msg_base = sonic_ext_l2_prot_msg_id_base;
+
+    M22 (SONIC_EXT_L2_PROTECTION_SET, mp, sizeof (vl_api_sonic_ext_l2_protection_member_t) * n_members);
+    mp->context = context;
+    mp->sw_if_index = htonl(sw_if_index);
+    mp->active = active;
+    mp->n_members = htons((u16) n_members);
+    for (i = 0; i < n_members; i++) {
+        mp->members[i].tunnel_sw_if_index = htonl(members[i].tunnel_sw_if_index);
+        memcpy(mp->members[i].dst_mac, members[i].dst_mac, sizeof(mp->members[i].dst_mac));
+        mp->members[i].table_id = htonl(members[i].table_id);
+        memcpy(mp->members[i].src_mac, members[i].src_mac, sizeof(mp->members[i].src_mac));
+    }
+
+    S (mp);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
+
+    if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
+        ret = -ENOTSUP;
+    }
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) sw_if_index %u active %d members %u",
+                     __func__, ret, sw_if_index, active, n_members);
+    } else {
+        SAIVPP_INFO("%s sw_if_index %u active %d members %u",
+                    __func__, sw_if_index, active, n_members);
+    }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
+int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_l2_protection_del_t *mp;
+    uint32_t context;
+    int ret;
+
+    if (!vpp_sonic_ext_l2_protection_supported())
+        return -ENOTSUP;
+
+    init_vpp_client();
+
+    VPP_LOCK();
+
+    /* tagged, as vpp_sonic_ext_l2_protection_set() is */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
+    __plugin_msg_base = sonic_ext_l2_prot_msg_id_base;
+
+    M (SONIC_EXT_L2_PROTECTION_DEL, mp);
+    mp->context = context;
+    mp->sw_if_index = htonl(sw_if_index);
+
+    S (mp);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
+
+    /* NO_SUCH_ENTRY is returned as is: the caller decides if absent is fine */
+    if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
+        ret = -ENOTSUP;
+    }
+    if (ret == VNET_API_ERROR_NO_SUCH_ENTRY) {
+        SAIVPP_INFO("%s: no entry on sw_if_index %u", __func__, sw_if_index);
+    } else if (ret) {
+        SAIVPP_ERROR("%s failed(%d) sw_if_index %u", __func__, ret, sw_if_index);
+    } else {
+        SAIVPP_INFO("%s sw_if_index %u", __func__, sw_if_index);
+    }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
 #define foreach_vpp_policer_rate_type \
     _(VPP_POLICER_RATE_KBPS, SSE2_QOS_RATE_API_KBPS) \
     _(VPP_POLICER_RATE_PPS, SSE2_QOS_RATE_API_PPS)
@@ -5334,10 +5598,8 @@ int vpp_sonic_ext_trim_global_set(bool is_enable, uint16_t trim_size,
     mp->trim_queue = trim_queue;
 
     S (mp);
-    WR (ret);
-    if (get_index_ptr(context)) {
-        release_index(context);
-    }
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) enable %d size %u queue %u", __func__, ret, is_enable, trim_size, trim_queue); }
     else { SAIVPP_INFO("%s enable %d size %u dscp_mode %u dscp %u tc %u queue %u", __func__, is_enable, trim_size, dscp_mode, dscp_value, tc_value, trim_queue); }
@@ -5368,10 +5630,8 @@ int vpp_sonic_ext_trim_dscp_map_set(const uint8_t dscp_to_queue[64])
     memcpy(mp->dscp_to_queue, dscp_to_queue, 64);
 
     S (mp);
-    WR (ret);
-    if (get_index_ptr(context)) {
-        release_index(context);
-    }
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d)", __func__, ret); }
     else { SAIVPP_INFO("%s ok", __func__); }
@@ -5420,10 +5680,8 @@ int vpp_sonic_ext_trim_queue_set(const char *hwif_name, uint8_t queue,
     mp->capacity_bytes = htobe64(capacity_bytes);
 
     S (mp);
-    WR (ret);
-    if (get_index_ptr(context)) {
-        release_index(context);
-    }
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) hwif %s queue %u eligible %d rate %lu cap %lu", __func__, ret, hwif_name, queue, eligible, (unsigned long)rate_bytes_per_sec, (unsigned long)capacity_bytes); }
     else { SAIVPP_INFO("%s hwif %s queue %u eligible %d rate %lu cap %lu", __func__, hwif_name, queue, eligible, (unsigned long)rate_bytes_per_sec, (unsigned long)capacity_bytes); }
@@ -5897,6 +6155,7 @@ int vpp_sonic_ext_feature_get(const char *feature, bool *enabled)
 {
     vat_main_t *vam = &vat_main;
     vl_api_sonic_ext_feature_get_t *mp;
+    uint32_t context;
     int ret;
 
     if (!feature || !enabled) {
@@ -5905,16 +6164,24 @@ int vpp_sonic_ext_feature_get(const char *feature, bool *enabled)
 
     VPP_LOCK();
 
+    /* tagged, so that the reply to a query that timed out writes nothing */
+    context = store_ptr(enabled);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = sonic_ext_msg_id_base;
     M (SONIC_EXT_FEATURE_GET, mp);
 
     /* Fixed 64-byte field, and M() has already zeroed the message, so a bounded
      * copy leaves it NUL-terminated. */
     strncpy((char *)mp->feature, feature, sizeof(mp->feature) - 1);
-    mp->context = store_ptr(enabled);
+    mp->context = context;
 
     S(mp);
-    WR(ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) {
         SAIVPP_ERROR("%s failed(%d) feature %s", __func__, ret, feature);
@@ -7013,6 +7280,49 @@ int sw_interface_set_mac_by_index (uint32_t sw_if_index, uint8_t *mac_address)
     return ret;
 }
 
+int sw_interface_add_del_mac_address (const char *hwif_name, const uint8_t *mac_address, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sw_interface_add_del_mac_address_t *mp;
+    u32 idx;
+    int ret;
+
+    if (hwif_name == NULL || mac_address == NULL) {
+        SAIVPP_ERROR("hwif_name and mac address can't be NULL");
+        return -EINVAL;
+    }
+
+    VPP_LOCK();
+
+    idx = get_swif_idx(vam, hwif_name);
+    if (idx == (u32) -1) {
+        SAIVPP_ERROR("Unable to get sw_index for %s\n", hwif_name);
+        VPP_UNLOCK();
+        return -EINVAL;
+    }
+
+    __plugin_msg_base = interface_msg_id_base;
+
+    M (SW_INTERFACE_ADD_DEL_MAC_ADDRESS, mp);
+
+    mp->sw_if_index = htonl(idx);
+    memcpy(mp->addr, mac_address, sizeof(mp->addr));
+    mp->is_add = is_add;
+
+    S (mp);
+
+    WR (ret);
+
+    ret = vpp_normalize_ret(ret, !is_add, __func__);
+
+    if (ret) { SAIVPP_ERROR("%s failed(%d) %s is_add %d", __func__, ret, hwif_name, is_add); }
+    else { SAIVPP_INFO("%s %s is_add %d", __func__, hwif_name, is_add); }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
 int hw_interface_set_mtu (const char *hwif_name, uint32_t mtu)
 {
     vat_main_t *vam = &vat_main;
@@ -7169,6 +7479,7 @@ int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridg
 {
     vat_main_t *vam = &vat_main;
     vl_api_sw_interface_set_l2_bridge_t *mp;
+    uint32_t context;
     int ret;
 
     VPP_LOCK();
@@ -7180,10 +7491,23 @@ int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridg
       return -EINVAL;
     }
 
+    /*
+     * Tagged, so that the late reply to a request that timed out can't pass
+     * for this one's: a join VPP refused just after a leave whose reply was
+     * late would be taken as done, leaving the interface out of its bridge
+     * domain.
+     */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = l2_msg_id_base;
 
     M (SW_INTERFACE_SET_L2_BRIDGE, mp);
 
+    mp->context = context;
     mp->rx_sw_if_index = htonl(sw_if_index);
     mp->bd_id = htonl (bridge_id);
     mp->shg = (u8) shg;
@@ -7192,7 +7516,8 @@ int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridg
 
     S (mp);
 
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) sw_if_index %u bd_id %u l2_mode %d shg %u", __func__, ret, sw_if_index, bridge_id, l2_mode, shg); }
     else { SAIVPP_INFO("%s sw_if_index %u bd_id %u l2_mode %d shg %u", __func__, sw_if_index, bridge_id, l2_mode, shg); }
@@ -7483,7 +7808,7 @@ int vpp_bridge_domain_set_mac_age(uint32_t bd_id, uint8_t mac_age)
     mp->mac_age = mac_age;
     S (mp);
 
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) bd_id %u mac_age %u", __func__, ret, bd_id, mac_age); }
@@ -7498,11 +7823,23 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
 {
     vat_main_t *vam = &vat_main;
     vl_api_vxlan_add_del_tunnel_v3_t *mp;
+    uint32_t context;
     int ret;
     vpp_ip_addr_t *addr;
     vl_api_address_t *api_addr;
 
+    if (!sw_if_index) {
+        return -EINVAL;
+    }
+
     VPP_LOCK();
+
+    /* the reply handler writes *sw_if_index, for this request only */
+    context = store_ptr(sw_if_index);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = vxlan_msg_id_base;
 
@@ -7521,6 +7858,7 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
         api_addr->af = ADDRESS_IP6;
         memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
     } else {
+            release_index(context);
             VPP_UNLOCK();
             return -EINVAL;
     }
@@ -7536,6 +7874,7 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
         api_addr->af = ADDRESS_IP6;
         memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
     } else {
+            release_index(context);
             VPP_UNLOCK();
             return -EINVAL;
     }
@@ -7561,10 +7900,11 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
         mp->decap_next_index = htonl(dni);
     }
 
+    mp->context = context;
+
     S (mp);
-    WR (ret);
-    //reply handler needs to set vam->sw_if_index from reply msg
-    *sw_if_index = vam->sw_if_index;
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     ret = vpp_normalize_ret(ret, !is_add, __func__);
 
@@ -7689,6 +8029,62 @@ int l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint32_t bd
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) sw_if_index %u bd_id %u is_add %d", __func__, ret, sw_if_index, bd_id, is_add); }
     else { SAIVPP_INFO("%s sw_if_index %u bd_id %u is_add %d", __func__, sw_if_index, bd_id, is_add); }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
+int l2fib_add_del_bvi(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_l2fib_add_del_t* mp;
+    u32 idx;
+    int ret;
+
+    if (hwif_name == NULL || mac == NULL)
+    {
+        return -EINVAL;
+    }
+
+    if (bd_id == 0 || bd_id == (uint32_t)~0)
+    {
+        SAIVPP_ERROR("Invalid bridge id for add/del\n");
+        return -EINVAL;
+    }
+
+    VPP_LOCK();
+
+    idx = get_swif_idx(vam, hwif_name);
+    if (idx == (u32) -1)
+    {
+        SAIVPP_ERROR("Unable to get sw_index for %s\n", hwif_name);
+        VPP_UNLOCK();
+        return -EINVAL;
+    }
+
+    __plugin_msg_base = l2_msg_id_base;
+
+    M (L2FIB_ADD_DEL, mp);
+
+    mp->sw_if_index = htonl(idx);
+    memcpy(mp->mac, mac, sizeof(mp->mac));
+    mp->bd_id = htonl(bd_id);
+    mp->is_add = is_add;
+    /* A BVI entry hands frames to the BVI's L3 input (l2_to_bvi), which
+     * accepts a destination MAC that is the BVI's own or one of its
+     * secondary MAC addresses. */
+    mp->static_mac = 1;
+    mp->bvi_mac = 1;
+
+    S (mp);
+
+    WR (ret);
+
+    ret = vpp_normalize_ret(ret, !is_add, __func__);
+
+    if (ret) { SAIVPP_ERROR("%s failed(%d) %s bd_id %u is_add %d", __func__, ret, hwif_name, bd_id, is_add); }
+    else { SAIVPP_INFO("%s %s bd_id %u is_add %d", __func__, hwif_name, bd_id, is_add); }
 
     VPP_UNLOCK();
 
@@ -8118,9 +8514,16 @@ int vpp_classify_table_create(uint32_t nbuckets, uint32_t memory_size,
 {
     vat_main_t *vam = &vat_main;
     vl_api_classify_add_del_table_t *mp;
+    uint32_t context;
     int ret;
 
     VPP_LOCK();
+
+    context = store_ptr(new_table_index);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = classify_msg_id_base;
 
@@ -8138,10 +8541,11 @@ int vpp_classify_table_create(uint32_t nbuckets, uint32_t memory_size,
     mp->current_data_offset = 0;
     mp->mask_len = htonl(mask_len);
     clib_memcpy(mp->mask, mask, mask_len);
-    mp->context = store_ptr(new_table_index);
+    mp->context = context;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d)", __func__, ret); }
     else { SAIVPP_INFO("%s table_index=%u", __func__, *new_table_index); }
@@ -8154,10 +8558,18 @@ int vpp_classify_table_delete(uint32_t table_index)
 {
     vat_main_t *vam = &vat_main;
     vl_api_classify_add_del_table_t *mp;
+    uint32_t context;
     int ret;
     uint32_t dummy_idx = ~0u;
 
     VPP_LOCK();
+
+    /* tagged, as vpp_classify_table_create() is */
+    context = store_ptr(&dummy_idx);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = classify_msg_id_base;
 
@@ -8166,10 +8578,11 @@ int vpp_classify_table_delete(uint32_t table_index)
     mp->del_chain = true;
     mp->table_index = htonl(table_index);
     mp->mask_len = 0;
-    mp->context = store_ptr(&dummy_idx);
+    mp->context = context;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) table %u", __func__, ret, table_index); }
     else { SAIVPP_INFO("%s table %u", __func__, table_index); }
@@ -8250,6 +8663,7 @@ static int vpp_classify_set_interface_l2_tables_internal(uint32_t sw_if_index,
     vat_main_t *vam = &vat_main;
     vl_api_classify_set_interface_l2_tables_t *mp;
     char interface_name[64] = "<unknown>";
+    uint32_t context;
     int ret;
 
     if (sw_if_index == (u32) -1) {
@@ -8272,9 +8686,20 @@ static int vpp_classify_set_interface_l2_tables_internal(uint32_t sw_if_index,
         INTF_TABLE_UNLOCK();
     }
 
+    /*
+     * Tagged, so that the late reply to a bind that timed out can't pass for
+     * the unbind that follows it: a table is deleted only once it is unbound.
+     */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = classify_msg_id_base;
 
     M (CLASSIFY_SET_INTERFACE_L2_TABLES, mp);
+    mp->context = context;
     mp->sw_if_index = htonl(sw_if_index);
     mp->ip4_table_index = htonl(ip4_table_index);
     mp->ip6_table_index = htonl(ip6_table_index);
@@ -8282,7 +8707,8 @@ static int vpp_classify_set_interface_l2_tables_internal(uint32_t sw_if_index,
     mp->is_input = is_input ? 1 : 0;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) hwif %s sw_if_index %u", __func__,
                             ret, interface_name, sw_if_index); }

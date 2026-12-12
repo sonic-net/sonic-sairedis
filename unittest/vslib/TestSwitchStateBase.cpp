@@ -706,3 +706,296 @@ TEST_F(SwitchStateBaseTest, hasNativePacketSamplingDefaultsToFalse)
 {
     EXPECT_FALSE(m_ss->hasNativePacketSampling());
 }
+
+class BridgePortProtectionTest : public SwitchStateBaseTest
+{
+protected:
+    sai_object_id_t createGroup(sai_next_hop_group_type_t type)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+        attr.id = SAI_NEXT_HOP_GROUP_ATTR_TYPE;
+        attr.value.s32 = type;
+
+        auto group = m_ridmgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, m_swid);
+
+        EXPECT_EQ(m_ss->create(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, sai_serialize_object_id(group), m_swid, 1, &attr),
+                  SAI_STATUS_SUCCESS);
+
+        return group;
+    }
+
+    sai_status_t createBridgePort(sai_bridge_port_type_t type, std::vector<sai_attribute_t> attrs, sai_object_id_t &bridgePort)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+        attr.id = SAI_BRIDGE_PORT_ATTR_TYPE;
+        attr.value.s32 = type;
+        attrs.push_back(attr);
+
+        bridgePort = m_ridmgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_swid);
+
+        return m_ss->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sai_serialize_object_id(bridgePort), m_swid,
+                            static_cast<uint32_t>(attrs.size()), attrs.data());
+    }
+
+    sai_status_t setGroup(sai_object_id_t bridgePort, sai_object_id_t group)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        attr.value.oid = group;
+
+        return m_ss->set(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePort, &attr);
+    }
+
+    sai_status_t setEnum(sai_object_id_t bridgePort, sai_attr_id_t id, int32_t value)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+        attr.id = id;
+        attr.value.s32 = value;
+
+        return m_ss->set(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePort, &attr);
+    }
+
+    sai_status_t setSwitchover(sai_object_id_t bridgePort, bool value)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+        attr.value.booldata = value;
+
+        return m_ss->set(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePort, &attr);
+    }
+
+    int32_t getState(sai_object_id_t bridgePort)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr;
+        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
+        attr.value.s32 = -1;
+
+        EXPECT_EQ(m_ss->get(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePort, 1, &attr), SAI_STATUS_SUCCESS);
+
+        return attr.value.s32;
+    }
+};
+
+TEST_F(BridgePortProtectionTest, stateFollowsSoftwareControl)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+    auto other = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {}, bp), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+
+    // attach in the order orchagent writes it
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE), SAI_STATUS_SUCCESS);
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    // AUTO in software mode keeps the committed path
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+
+    ASSERT_EQ(setSwitchover(bp, true), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+    ASSERT_EQ(setSwitchover(bp, false), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    ASSERT_EQ(setGroup(bp, other), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    ASSERT_EQ(setGroup(bp, SAI_NULL_OBJECT_ID), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+
+    // re-attach takes the path the leftover administrative mode forces
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+}
+
+TEST_F(BridgePortProtectionTest, stateOfPortCreatedWithGroup)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+
+    std::vector<sai_attribute_t> attrs(2);
+    attrs[0].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    attrs[0].value.oid = group;
+    attrs[1].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    attrs[1].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, attrs, bp), SAI_STATUS_SUCCESS);
+
+    // AUTO before any read still keeps the path taken at create
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+}
+
+TEST_F(BridgePortProtectionTest, rejectsUnsupportedConfiguration)
+{
+    auto ecmp = createGroup(SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP);
+    auto missing = m_ridmgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, m_swid);
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {}, bp), SAI_STATUS_SUCCESS);
+
+    EXPECT_EQ(setGroup(bp, ecmp), SAI_STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(setGroup(bp, missing), SAI_STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE), SAI_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+
+    sai_attribute_t attr;
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE;
+    attr.value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+    EXPECT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {attr}, bp), SAI_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(m_ss->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sai_serialize_object_id(bp)), 0u);
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    attr.value.oid = ecmp;
+    EXPECT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {attr}, bp), SAI_STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(m_ss->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sai_serialize_object_id(bp)), 0u);
+}
+
+TEST_F(BridgePortProtectionTest, modeCapabilityIsSoftwareOnly)
+{
+    sai_s32_list_t data = { .count = 0, .list = nullptr };
+
+    EXPECT_EQ(m_ss->queryAttrEnumValuesCapability(m_swid, SAI_OBJECT_TYPE_BRIDGE_PORT,
+                                                  SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, &data),
+              SAI_STATUS_BUFFER_OVERFLOW);
+    ASSERT_EQ(data.count, 1u);
+
+    int32_t mode = -1;
+    data.list = &mode;
+
+    EXPECT_EQ(m_ss->queryAttrEnumValuesCapability(m_swid, SAI_OBJECT_TYPE_BRIDGE_PORT,
+                                                  SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, &data),
+              SAI_STATUS_SUCCESS);
+    EXPECT_EQ(data.count, 1u);
+    EXPECT_EQ(mode, SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE);
+}
+
+TEST_F(BridgePortProtectionTest, switchoverSetBeforeAttachSelectsProtection)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {}, bp), SAI_STATUS_SUCCESS);
+
+    ASSERT_EQ(setSwitchover(bp, true), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+}
+
+TEST_F(BridgePortProtectionTest, switchoverAndAdminModeAreOneControl)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+
+    auto expectControl = [&](sai_object_id_t bp, int32_t admin, bool switchover)
+    {
+        sai_attribute_t attrs[2];
+        attrs[0].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+        attrs[1].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+
+        ASSERT_EQ(m_ss->get(SAI_OBJECT_TYPE_BRIDGE_PORT, bp, 2, attrs), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(attrs[0].value.s32, admin);
+        EXPECT_EQ(attrs[1].value.booldata, switchover);
+    };
+
+    sai_attribute_t attr;
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+    attr.value.booldata = true;
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {attr}, bp), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, true);
+
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY, false);
+
+    ASSERT_EQ(setSwitchover(bp, false), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO, false);
+
+    // the latest request decides the path at attach, whichever form it took
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY), SAI_STATUS_SUCCESS);
+    ASSERT_EQ(setSwitchover(bp, true), SAI_STATUS_SUCCESS);
+    expectControl(bp, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, true);
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    // given both at create, the administrative mode wins
+    std::vector<sai_attribute_t> attrs(2);
+    attrs[0].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    attrs[0].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
+    attrs[1] = attr;
+
+    sai_object_id_t both;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, attrs, both), SAI_STATUS_SUCCESS);
+    expectControl(both, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO, false);
+    ASSERT_EQ(setGroup(both, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(both), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+}
+
+TEST_F(BridgePortProtectionTest, notApplicableOnNonPortBridgePort)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_TUNNEL, {}, bp), SAI_STATUS_SUCCESS);
+
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    ASSERT_EQ(setEnum(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+}
+
+TEST_F(BridgePortProtectionTest, unsetConfigurationReadsAsDefaults)
+{
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {}, bp), SAI_STATUS_SUCCESS);
+
+    // the whole configuration and path in one get, as orchagent verifies it
+    sai_attribute_t attrs[5];
+    attrs[0].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    attrs[0].value.oid = bp;
+    attrs[1].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE;
+    attrs[1].value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+    attrs[2].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    attrs[2].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+    attrs[3].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+    attrs[3].value.booldata = true;
+    attrs[4].id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
+    attrs[4].value.s32 = -1;
+
+    ASSERT_EQ(m_ss->get(SAI_OBJECT_TYPE_BRIDGE_PORT, bp, 5, attrs), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(attrs[0].value.oid, SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(attrs[1].value.s32, SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE);
+    EXPECT_EQ(attrs[2].value.s32, SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO);
+    EXPECT_FALSE(attrs[3].value.booldata);
+    EXPECT_EQ(attrs[4].value.s32, SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE);
+
+    // the configuration is valid only on port bridge ports
+    sai_object_id_t tunnel;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_TUNNEL, {}, tunnel), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(m_ss->get(SAI_OBJECT_TYPE_BRIDGE_PORT, tunnel, 1, attrs), SAI_STATUS_NOT_IMPLEMENTED);
+}

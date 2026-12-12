@@ -167,6 +167,38 @@ std::vector<VppCall> VppMock::callsTo(const std::string& api, const std::string&
     return matching;
 }
 
+uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni,
+                                   uint16_t port) const
+{
+    SWSS_LOG_ENTER();
+    auto it = vxlanTunnelKeys.find(vxlanTunnelKey(local, remote, vni, port));
+    if (it != vxlanTunnelKeys.end())
+    {
+        // an IPv6 key has no local address: VPP drops the packet if the
+        // tunnel it finds is another VTEP's, without trying the wildcard
+        auto t = vxlanTunnels.find(it->second);
+        return t == vxlanTunnels.end() || t->second.src == local ? it->second : ~0u;
+    }
+    it = vxlanTunnelKeys.find(vxlanWildcardKey(local, vni, port));
+    return it != vxlanTunnelKeys.end() ? it->second : ~0u;
+}
+
+std::string VppMock::vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni,
+                                    uint16_t port)
+{
+    SWSS_LOG_ENTER();
+    const bool ip6 = local.find(':') != std::string::npos;
+    return (ip6 ? std::string("*") : local) + "|" + remote + "|" + std::to_string(vni) +
+        (port == 4789 ? std::string() : "|" + std::to_string(port));
+}
+
+std::string VppMock::vxlanWildcardKey(const std::string& local, uint32_t vni, uint16_t port)
+{
+    SWSS_LOG_ENTER();
+    const bool ip6 = local.find(':') != std::string::npos;
+    return vxlanTunnelKey(local, ip6 ? local : "0.0.0.0", vni, port);
+}
+
 const std::vector<vpp_pbh_rule_t>& VppMock::lastPbhRules() const
 {
     SWSS_LOG_ENTER();
@@ -679,6 +711,7 @@ extern "C" const char *__wrap_vpp_get_swif_name(const uint32_t swif_idx)
 extern "C" int __wrap_vpp_sw_interface_find_by_ip(vpp_ip_addr_t *, uint32_t, uint32_t *out_sw_if_index)
 {
     SWSS_LOG_ENTER();
+    vppMock().findByIpCalls++;
     if (vppMock().findByIpResult == 0 && out_sw_if_index != nullptr)
     {
         *out_sw_if_index = 1;
@@ -703,7 +736,7 @@ extern "C" int __wrap_create_bvi_interface(uint8_t *mac_address, uint32_t instan
         return -1;
     }
     vppMock().calls.push_back({"create_bvi_interface", macStr(mac_address), instance, 0, true});
-    return 0;
+    return vppMock().bviCreateReplyLost ? -99 : 0;
 }
 
 extern "C" int __wrap_delete_bvi_interface(const char *name)
@@ -776,10 +809,16 @@ extern "C" int __wrap_configure_lcp_interface(const char *name, const char *host
 extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_id, bool add, uint32_t port_type)
 {
     SWSS_LOG_ENTER();
+    if (add && name && vppMock().bridgeJoinsRefused.count(name))
+    {
+        vppMock().calls.push_back({"set_sw_interface_l2_bridge", name, bd_id, port_type, add});
+        return -1;
+    }
     if (add)
     {
         vppMock().bridgePorts.insert(name);
         vppMock().bdMembers[bd_id].insert(name);
+        vppMock().l2ProtAtBridgeJoin[name ? name : ""] = vppMock().l2Prot;
     }
     else
     {
@@ -787,11 +826,16 @@ extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_i
         vppMock().bdMembers[bd_id].erase(name);
     }
     vppMock().calls.push_back({"set_sw_interface_l2_bridge", name ? name : "", bd_id, port_type, add});
+    if (name && (add ? vppMock().bridgeJoinRepliesLost : vppMock().bridgeLeaveRepliesLost).count(name))
+    {
+        return -99;
+    }
     return 0;
 }
 
 extern "C" int __wrap_refresh_interfaces_list() {
     SWSS_LOG_ENTER();
+    vppMock().refreshInterfacesCalls++;
     return 0;
 }
 extern "C" void __wrap_vpp_set_mac_event_cb(vpp_mac_event_cb_fn, void *) {
@@ -892,6 +936,19 @@ extern "C" int __wrap_interface_ip_address_del_all(const char *) {
     return 0;
 }
 
+static std::string mockMacStr(const uint8_t *mac)
+{
+    SWSS_LOG_ENTER();
+
+    char str[18] = {};
+    if (mac)
+    {
+        snprintf(str, sizeof(str), "%02x:%02x:%02x:%02x:%02x:%02x",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+    return str;
+}
+
 extern "C" {
 
 int __wrap_init_vpp_client() {
@@ -954,7 +1011,11 @@ int __wrap_interface_set_state(const char *hwif_name, bool is_up)
 
     auto dot = name.rfind('.');
 
-    if (ret == 0 && is_up && dot != std::string::npos && !vppMock().isAdminUp(name.substr(0, dot)))
+    if (ret == 0 && is_up && vppMock().adminUpFailures.count(name))
+    {
+        ret = -1;
+    }
+    else if (ret == 0 && is_up && dot != std::string::npos && !vppMock().isAdminUp(name.substr(0, dot)))
     {
         ret = -1;
     }
@@ -1034,6 +1095,81 @@ int __wrap_sw_interface_set_mac(const char *hwif_name, uint8_t *mac_address)
     return ret;
 }
 
+int __wrap_sw_interface_set_mac_by_index(uint32_t sw_if_index, uint8_t *mac_address)
+{
+    SWSS_LOG_ENTER();
+
+    char mac[18] = {};
+    if (mac_address)
+    {
+        snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+                mac_address[0], mac_address[1], mac_address[2],
+                mac_address[3], mac_address[4], mac_address[5]);
+    }
+    vppMock().calls.push_back({"sw_interface_set_mac_by_index", mac, sw_if_index, 0, true});
+    return 0;
+}
+
+int __wrap_interface_ip_address_add_del(const char *hw_ifname, vpp_ip_route_t *, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back({"interface_ip_address_add_del", hw_ifname ? hw_ifname : "", 0, 0, is_add});
+    return 0;
+}
+
+// Recorded as name: "<interface> <mac>", sub_id: the returned status.
+int __wrap_sw_interface_add_del_mac_address(const char *hwif_name, const uint8_t *mac_address, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    std::string name = hwif_name ? hwif_name : "";
+    std::string mac = mockMacStr(mac_address);
+    int ret = vppMock().secondaryMacResult;
+
+    if (ret == 0)
+    {
+        if (is_add)
+        {
+            vppMock().secondaryMacs[name].insert(mac);
+        }
+        else
+        {
+            vppMock().secondaryMacs[name].erase(mac);
+        }
+    }
+
+    vppMock().calls.push_back({"sw_interface_add_del_mac_address", name + " " + mac, 0, (uint32_t)ret, is_add});
+    return ret;
+}
+
+// Recorded as name: "<interface> <mac>", id: the bridge domain, sub_id: the
+// returned status.
+int __wrap_l2fib_add_del_bvi(const char *hwif_name, const uint8_t *mac_address, uint32_t bd_id, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    std::string name = hwif_name ? hwif_name : "";
+    std::string mac = mockMacStr(mac_address);
+    int ret = vppMock().l2fibBviResult;
+
+    if (ret == 0)
+    {
+        std::string entry = mac + " bd " + std::to_string(bd_id);
+        if (is_add)
+        {
+            vppMock().bviFibEntries[name].insert(entry);
+        }
+        else
+        {
+            vppMock().bviFibEntries[name].erase(entry);
+        }
+    }
+
+    vppMock().calls.push_back({"l2fib_add_del_bvi", name + " " + mac, bd_id, (uint32_t)ret, is_add});
+    return ret;
+}
+
 /*
  * Neighbor programming. Recorded as name: interface for the interface flag and
  * the adjacency, empty for a route; id: the route's prefix length; sub_id: the
@@ -1056,10 +1192,51 @@ int __wrap_ip4_nbr_add_del(const char *hwif_name, uint32_t sw_if_index, struct s
 {
     SWSS_LOG_ENTER();
 
-    vppMock().calls.push_back({"ip4_nbr_add_del", hwif_name ? hwif_name : "",
-            addr ? addr->sin_addr.s_addr : 0, 0, is_add});
+    std::string label;
+    if (hwif_name)
+    {
+        label = hwif_name;
+    }
+    else if (mac)
+    {
+        char buf[18];
+        snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        label = buf;
+    }
 
-    return 0;
+    int ret = vppMock().nbrAddDelResult;
+    if (addr && vppMock().ip4NbrFailures.count(std::make_tuple(addr->sin_addr.s_addr, sw_if_index, is_add)))
+    {
+        ret = -1;
+    }
+    vppMock().calls.push_back({"ip4_nbr_add_del", label,
+            addr ? addr->sin_addr.s_addr : 0, sw_if_index, is_add});
+
+    return ret;
+}
+
+int __wrap_ip6_nbr_add_del(const char *hwif_name, uint32_t sw_if_index, struct sockaddr_in6 *,
+        bool, bool, uint8_t *mac, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    std::string label;
+    if (hwif_name)
+    {
+        label = hwif_name;
+    }
+    else if (mac)
+    {
+        char buf[18];
+        snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        label = buf;
+    }
+
+    int ret = vppMock().nbrAddDelResult;
+    vppMock().calls.push_back({"ip6_nbr_add_del", label, 0, sw_if_index, is_add});
+    return ret;
 }
 
 int __wrap_set_l2_interface_vlan_tag_rewrite(const char *hwif_name, uint32_t tag1, uint32_t tag2, uint32_t push_dot1q, uint32_t vtr_op) {
@@ -1083,6 +1260,14 @@ int __wrap_bridge_domain_get_member_count(uint32_t bd_id, uint32_t *member_count
 
 int __wrap_vpp_bridge_domain_add_del(uint32_t bridge_id, bool is_add) {
     SWSS_LOG_ENTER();
+    if (!is_add)
+    {
+        vppMock().bdDeletes.emplace_back(bridge_id, vppMock().calls.size());
+    }
+    if (!is_add && vppMock().bdDelResult != 0)
+    {
+        return vppMock().bdDelResult;
+    }
     if (!is_add)
     {
         vppMock().bdMembers.erase(bridge_id);
@@ -1148,6 +1333,75 @@ int __wrap_vpp_add_node_next(const char *node_name, const char *next_name, uint3
     }
     *next_index = next->second;
     return 0;
+}
+
+// sonic-ext L2 protection: kept in vppMock().l2Prot, not in calls
+bool __wrap_vpp_sonic_ext_l2_protection_supported()
+{
+    SWSS_LOG_ENTER();
+
+    return vppMock().l2ProtSupported;
+}
+
+int __wrap_vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
+                                           const vpp_l2_protection_member_t *members,
+                                           uint32_t n_members)
+{
+    SWSS_LOG_ENTER();
+
+    ++vppMock().l2ProtSetCalls;
+
+    int result = vppMock().l2ProtSetResult;
+    bool apply = result == 0 || vppMock().l2ProtApplyOnFailure;
+
+    if (!vppMock().l2ProtSetScript.empty())
+    {
+        result = vppMock().l2ProtSetScript.front().first;
+        apply = vppMock().l2ProtSetScript.front().second;
+        vppMock().l2ProtSetScript.pop_front();
+    }
+
+    if (!apply)
+    {
+        return result;
+    }
+
+    VppMock::L2Protection entry;
+
+    entry.active = active;
+
+    for (uint32_t i = 0; i < n_members; i++)
+    {
+        VppMock::L2ProtectionMember member;
+
+        member.tunnel = members[i].tunnel_sw_if_index;
+        std::copy(members[i].dst_mac, members[i].dst_mac + 6, member.dstMac.begin());
+        member.table = members[i].table_id;
+        std::copy(members[i].src_mac, members[i].src_mac + 6, member.srcMac.begin());
+        entry.members.push_back(member);
+    }
+
+    vppMock().l2Prot[sw_if_index] = entry;
+    return result;
+}
+
+int __wrap_vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
+{
+    SWSS_LOG_ENTER();
+
+    ++vppMock().l2ProtDelCalls;
+
+    if (vppMock().l2ProtDelResult != 0 && !vppMock().l2ProtApplyOnFailure)
+    {
+        return vppMock().l2ProtDelResult;
+    }
+
+    if (vppMock().l2Prot.erase(sw_if_index) == 0)
+    {
+        return -6;
+    }
+
+    return vppMock().l2ProtDelResult;
 }
 
 /*
