@@ -1938,6 +1938,8 @@ sai_status_t SwitchVpp::create_dispatch(
                 SWSS_LOG_ERROR("bridge port %s: protection resync after VLAN member create failed: %s",
                         sai_serialize_object_id(bp->value.oid).c_str(),
                         sai_serialize_status(status).c_str());
+
+                queueBridgePortProtectionRepush(bp->value.oid, status);
             }
         }
         return SAI_STATUS_SUCCESS;
@@ -2487,12 +2489,17 @@ sai_status_t SwitchVpp::remove_dispatch(
             m_crmTracker.onNhgMemberRemoved();
 
             // the member is gone from SAI either way; a bridge port VPP
-            // didn't take this for is pushed again by its next sync
-            if (group_oid != SAI_NULL_OBJECT_ID &&
-                    resyncBridgePortProtections(group_oid) != SAI_STATUS_SUCCESS)
+            // didn't take this for is queued to sync again
+            if (group_oid != SAI_NULL_OBJECT_ID)
             {
-                SWSS_LOG_ERROR("next hop group %s: protection resync after removing member %s failed",
-                        sai_serialize_object_id(group_oid).c_str(), serializedObjectId.c_str());
+                sai_status_t resync = resyncBridgePortProtections(group_oid);
+
+                if (resync != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("next hop group %s: protection resync after removing member %s failed: %s",
+                            sai_serialize_object_id(group_oid).c_str(), serializedObjectId.c_str(),
+                            sai_serialize_status(resync).c_str());
+                }
             }
         }
         return status;
@@ -2584,6 +2591,8 @@ sai_status_t SwitchVpp::remove_dispatch(
                 SWSS_LOG_ERROR("bridge port %s: protection resync after VLAN member remove failed: %s",
                         sai_serialize_object_id(bp_oid).c_str(),
                         sai_serialize_status(status).c_str());
+
+                queueBridgePortProtectionRepush(bp_oid, status);
             }
         }
         return SAI_STATUS_SUCCESS;

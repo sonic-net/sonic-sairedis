@@ -414,7 +414,9 @@ namespace saivs
          *
          * @return SAI_STATUS_ITEM_NOT_FOUND when the tunnel's maps do not yet
          *         take the VRF to a VNI and that VNI back to the VRF, or the
-         *         VRF has no VPP table yet; another error status on failure.
+         *         VRF has no VPP table yet; SAI_STATUS_ITEM_ALREADY_EXISTS
+         *         when another VPP tunnel holds a key the tunnel needs, which
+         *         is waited for; another error status on failure.
          */
         sai_status_t acquire_protection_vxlan_tunnel(
             _In_ sai_object_id_t nexthop_oid,

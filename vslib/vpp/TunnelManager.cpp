@@ -2123,8 +2123,15 @@ TunnelManager::acquire_protection_vxlan_tunnel(
         sai_status_t create_status = create_vpp_vxlan_encap(
             req, tunnel_data, false, dst_mac.data(), nullptr, &vpp_may_hold);
         if (create_status != SAI_STATUS_SUCCESS) {
+            // a refusal whose reply was lost waits for the key as one that came
+            bool waits = create_status == SAI_STATUS_ITEM_ALREADY_EXISTS ||
+                (vpp_may_hold && vxlan_tunnel_key_held(src_ip, dst_ip, vni, m_vxlan_port));
             if (vpp_may_hold) {
                 remove_vxlan_tunnel_after_failed_add(src_ip, dst_ip, req);
+            }
+            // a key another tunnel holds is waited for, the path held back
+            if (waits) {
+                return SAI_STATUS_ITEM_ALREADY_EXISTS;
             }
             return create_status == SAI_STATUS_INVALID_PARAMETER
                 ? create_status : SAI_STATUS_FAILURE;
@@ -2201,10 +2208,13 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                             }
                         }
                     }
-                    if (!active || recreate_vpp_vxlan_encap_with_decap_any(*active, true) != SAI_STATUS_SUCCESS) {
+                    sai_status_t recreate_status = active
+                        ? recreate_vpp_vxlan_encap_with_decap_any(*active, true) : SAI_STATUS_FAILURE;
+                    if (recreate_status != SAI_STATUS_SUCCESS) {
                         SWSS_LOG_ERROR("Failed to enable decap_any on VXLAN tunnel VNI %u for "
                                        "protection next hop %s", vni, nh_id.c_str());
-                        return SAI_STATUS_FAILURE;
+                        return recreate_status == SAI_STATUS_ITEM_ALREADY_EXISTS
+                            ? recreate_status : SAI_STATUS_FAILURE;
                     }
                 }
                 TunnelVPPData decap_data = shared.tunnel_data;
