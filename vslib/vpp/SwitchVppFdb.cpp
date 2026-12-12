@@ -2648,6 +2648,7 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
                 m_tunnel_mgr.refresh_l3_vni_router_mac(vr_attr.value.oid);
                 return refresh_status;
             }
+            resyncBridgePortProtections();
         }
     }
 

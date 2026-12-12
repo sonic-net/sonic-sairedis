@@ -2052,6 +2052,12 @@ namespace saivs
             // only flags that a resync is due, and it runs under m_apimutex.
             void serviceDeferredOperStatusResync();
 
+            // After a request: retry the protection cleanup a request left,
+            // then, when a VXLAN tunnel went while an add failed on its key,
+            // install again the decap terms, next hop decaps and bridge port
+            // protections that failed on one
+            void serviceVxlanKeyRetry();
+
             void startVppEventsThread();
 
         private: // VPP
@@ -2356,6 +2362,224 @@ namespace saivs
 
             TunnelManagerSRv6 m_tunnel_mgr_srv6;
             TunnelManagerIpIp m_tunnel_mgr_ipip;
+
+        protected: // bridge-port protection (SwitchVppBridgePortProtection.cpp)
+
+            /*
+             * A protection next hop group attached to a bridge port moves
+             * traffic for that port between the port and VXLAN tunnels to the
+             * group members, through the sonic-ext l2-protection node on the
+             * port's VPP interface. These keep that node in step with SAI: the
+             * group, its members and the committed path (PROTECTION_STATE).
+             */
+            virtual sai_status_t setBridgePort(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ const sai_attribute_t* attr) override;
+
+            /*
+             * Program VPP for the bridge port as SAI holds it: an entry with
+             * the group's tunnels, or no entry without a group. On failure the
+             * held tunnels are as they were. VPP is too, unless it applied a
+             * push it reported as failed, so the entry kept is marked unsynced
+             * (one is kept even for a first push) and pushed again by the next
+             * sync. With force, the entry is pushed even if unchanged; VPP
+             * turns the node off on an interface that joins or leaves a bridge
+             * domain, and a push turns it back on. A forced sync that fails
+             * pushes the entry VPP has again.
+             */
+            sai_status_t syncBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ bool force = false);
+
+            sai_status_t removeBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId);
+
+            // Take what VPP may hold of the bridge port's pushes off one
+            // interface: sync in its place another bridge port protected
+            // there, or delete it. Fails while VPP may still hold it.
+            sai_status_t dropBridgePortProtectionOn(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ uint32_t sw_if_index);
+
+            /*
+             * Resync the bridge ports that have a protection entry, or only
+             * those using group nhgId. Every one is synced; a failure is logged
+             * and the first is returned. Most callers ignore it: the change
+             * that triggered the resync has been made already.
+             */
+            sai_status_t resyncBridgePortProtections(
+                    _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID);
+
+            // a next hop group of type BRIDGE_PORT
+            bool isBridgePortProtectionGroup(
+                    _In_ sai_object_id_t nhgId);
+
+            /*
+             * INSUFFICIENT_RESOURCES if member memberId would take a
+             * BRIDGE_PORT group past the members a VPP entry can hold
+             */
+            sai_status_t checkBridgePortProtectionGroupSize(
+                    _In_ sai_object_id_t nhgId,
+                    _In_ const std::string& memberId);
+
+            /*
+             * Create a next hop group member. The bridge ports using its group
+             * are resynced, and a member VPP can't take is removed again, so
+             * it can't fail every later sync of the group, such as a
+             * switchover. A member skipped until its VRF has an L3VNI stays.
+             */
+            sai_status_t createNextHopGroupMemberWithProtection(
+                    _In_ const std::string& serializedObjectId,
+                    _In_ sai_object_id_t switch_id,
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
+            /*
+             * Change the next hop of a member. In a BRIDGE_PORT group the
+             * bridge ports using the group follow; if they can't, the member
+             * keeps its next hop and the error is returned.
+             */
+            sai_status_t setNextHopGroupMemberWithProtection(
+                    _In_ const std::string& serializedObjectId,
+                    _In_ const sai_attribute_t* attr);
+
+            /*
+             * Change a tunnel's VXLAN_TUNNEL_MAC, the peer router MAC that
+             * protection members through it carry as inner destination. The
+             * bridge ports whose groups have such a member follow; if they
+             * can't, the tunnel keeps its MAC and the error is returned.
+             */
+            sai_status_t setTunnelMacWithProtection(
+                    _In_ const std::string& serializedObjectId,
+                    _In_ const sai_attribute_t* attr);
+
+            /*
+             * The VRFs of the bridge port's traffic, each needing members of
+             * its own: the virtual router of each of its VLANs' router
+             * interfaces, and the default one for a VLAN with none or a port
+             * in no VLAN. Fails if the default virtual router can't be got.
+             */
+            sai_status_t bridgePortProtectionVrfs(
+                    _In_ sai_object_id_t bridgePortId,
+                    _Out_ std::set<sai_object_id_t>& vrs);
+
+            // Whether VPP has the sonic-ext l2-protection API with the feature
+            // on; fails if the feature query does
+            sai_status_t bridgePortProtectionSupported(
+                    _Out_ bool& supported);
+
+            /*
+             * Release tunnel references. A reference whose release fails in VPP
+             * is kept and retried by the next call, so its tunnel isn't leaked.
+             */
+            void releaseBridgePortProtectionTunnels(
+                    _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>>& held);
+
+            // Whether VPP's entry on the interface may be the bridge port's:
+            // not when another's push VPP took replaced it
+            bool bridgePortProtectionMayBeHeld(
+                    _In_ uint32_t sw_if_index,
+                    _In_ sai_object_id_t bridgePortId) const;
+
+            // Whether the bridge port's entry is only waiting to be deleted:
+            // the bridge port is gone, or has no protection group
+            bool bridgePortProtectionLeft(
+                    _In_ sai_object_id_t bridgePortId);
+
+            std::vector<sai_object_id_t> bridgePortProtectionsLeft();
+
+            /*
+             * VPP covers a VLAN member's sub-interface with the entry it holds
+             * on the port as it joins: refuse the member, for orchagent to
+             * retry, while VPP may hold an entry left there.
+             */
+            sai_status_t checkBridgePortProtectionLeftForVlan(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ sai_object_id_t vlanId);
+
+            /*
+             * Before and after a request, outside its transaction, retry what
+             * failed cleanup left, so it doesn't wait for a protection change
+             * that may never come: the protection of groups that failed to
+             * take a member that could not be removed again, the entries of
+             * bridge ports that are gone (a failed create's) or have no group
+             * (a failed attach's), and, with releases, failed tunnel
+             * releases. Before a request, a tunnel it may take again is left
+             * alone.
+             */
+            void retryBridgePortProtectionCleanup(
+                    _In_ bool releases = true);
+
+            // A member as pushed: the frames of one VRF go over its tunnel
+            struct BridgePortProtectionMember
+            {
+                uint32_t tunnel_sw_if_index = 0;
+
+                // the peer's router MAC
+                std::array<uint8_t, 6> dst_mac = {};
+
+                // the VPP IP table of the member's VRF
+                uint32_t table_id = 0;
+
+                // the VRF's router MAC
+                std::array<uint8_t, 6> src_mac = {};
+
+                bool operator==(const BridgePortProtectionMember& other) const
+                {
+                    return tunnel_sw_if_index == other.tunnel_sw_if_index &&
+                        dst_mac == other.dst_mac &&
+                        table_id == other.table_id &&
+                        src_mac == other.src_mac;
+                }
+            };
+
+            struct BridgePortProtection
+            {
+                sai_object_id_t nhg_oid = SAI_NULL_OBJECT_ID;
+
+                uint32_t sw_if_index = ~0u;
+
+                bool active = false;
+
+                // per VRF, each in member creation order
+                std::vector<BridgePortProtectionMember> members;
+
+                // tunnel references taken for the members
+                std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>> held;
+
+                // false once a VPP call failed: VPP may have applied it without
+                // replying, so the next sync pushes even an unchanged entry.
+                // Only a sync puts it back: VPP may also hold an entry on
+                // another interface, which a push to sw_if_index leaves.
+                bool synced = true;
+            };
+
+            // Push entry to VPP, logging a failure; VPP's result
+            int pushBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ const std::string& sid,
+                    _In_ const BridgePortProtection& entry);
+
+            // A delete of sw_if_index's entry returned rc
+            void bridgePortProtectionDeleted(
+                    _In_ uint32_t sw_if_index,
+                    _In_ int rc);
+
+            std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
+
+            // The bridge ports whose entry VPP may hold on each interface:
+            // the one whose push VPP last took and those pushed since without
+            // success, until a delete there succeeds
+            std::map<uint32_t, std::set<sai_object_id_t>> m_bp_protection_holders;
+
+            // tunnel references whose release failed, to retry
+            std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>> m_bp_protection_unreleased;
+
+            // groups whose protection failed to take a member that could not be removed again, to sync again
+            std::set<sai_object_id_t> m_bp_protection_resync_pending;
+
+            // releases wait in m_bp_protection_unreleased, for after a request
+            bool m_bp_protection_defer_releases = false;
 
         protected: // switch capability related
             virtual sai_status_t set_acl_capabilities() override;

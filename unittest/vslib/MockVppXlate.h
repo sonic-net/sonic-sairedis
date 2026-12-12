@@ -7,6 +7,7 @@
 
 #include <array>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -163,7 +164,31 @@ struct VppMock
     int mtuResult = 0;
     int mplsResult = 0;
     int adminResult = 0;
+    // interfaces VPP refuses to bring up
+    std::set<std::string> adminUpFailures;
     int deleteResult = 0;
+    // vpp_bridge_domain_add_del() result for a delete
+    int bdDelResult = 0;
+    // each bridge domain delete asked for, with calls.size() at the time
+    std::vector<std::pair<uint32_t, size_t>> bdDeletes;
+    // VPP creates the BVI but create_bvi_interface() times out on the reply
+    bool bviCreateReplyLost = false;
+    // VPP joins these interfaces to their bridge domain, creating it, but
+    // set_sw_interface_l2_bridge() times out on the reply
+    std::set<std::string> bridgeJoinRepliesLost;
+    // VPP takes these interfaces out of their bridge domain, but
+    // set_sw_interface_l2_bridge() times out on the reply
+    std::set<std::string> bridgeLeaveRepliesLost;
+    // VPP refuses to join these interfaces to their bridge domain, changing
+    // nothing
+    std::set<std::string> bridgeJoinsRefused;
+    // VPP joins an interface to its bridge domain, but
+    // set_sw_interface_l2_bridge_by_index() times out on the reply
+    bool joinByIndexReplyLost = false;
+    // VPP joins these interfaces to a bridge domain with a split horizon
+    // group, but set_sw_interface_l2_bridge_shg_by_index() times out on the
+    // reply
+    std::set<uint32_t> shgJoinRepliesLost;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
@@ -288,6 +313,9 @@ struct VppMock
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+    // Calls to vpp_sw_interface_find_by_ip() and refresh_interfaces_list()
+    unsigned int findByIpCalls = 0;
+    unsigned int refreshInterfacesCalls = 0;
     // Encap TTL of the interfaces that have one, by name
     std::map<std::string, uint8_t> encapTtls;
     // The interfaces VPP fails to set an encap TTL on, with that TTL
@@ -306,14 +334,127 @@ struct VppMock
     bool rejectDuplicateVxlanTunnels = false;
     std::set<std::string> activeVxlanTunnels;
     int vxlanTunnelDelResult = 0;
+    // "local|remote|VNI" keys whose vpp_vxlan_tunnel_add_del deletes fail,
+    // keeping the tunnel
+    std::set<std::string> vxlanTunnelDelFailKeys;
+    // the next vpp_vxlan_tunnel_add_del adds that fail, changing nothing
+    unsigned int vxlanTunnelAddFailures = 0;
+    // the decap_any of each add that failed so, in order
+    std::vector<bool> failedVxlanTunnelAddDecapAny;
+    // with modelVxlanTunnelKeys, local addresses whose next add creates the
+    // tunnel but loses the reply
+    std::set<std::string> vxlanTunnelAddReplyLostSrcs;
+    // local addresses whose next tunnel output classify bind fails
+    std::set<std::string> outputGuardBindFailSrcs;
+    // local addresses whose next tunnel output classify bind VPP applies,
+    // but whose reply is lost, returning outputGuardBindReplyLostRv
+    std::set<std::string> outputGuardBindReplyLostSrcs;
+    int outputGuardBindReplyLostRv = -99;
+    // local addresses whose next tunnel output classify unbind fails,
+    // changing nothing
+    std::set<std::string> outputGuardUnbindFailSrcs;
     int nbrAddDelResult = 0;
     // IPv4 neighbor adds (true) or deletes (false) VPP fails, by address in
     // network order and sw_if_index
     std::set<std::tuple<uint32_t, uint32_t, bool>> ip4NbrFailures;
 
+    /*
+     * When true, vpp_vxlan_tunnel_add_del keeps VPP's VXLAN tunnel key table,
+     * vxlanTunnelKey() -> sw_if_index. Patch 0017 also keys the
+     * source-independent entry of a decap_any tunnel there,
+     * vxlanWildcardKey(). An add whose key is there fails; a delete removes
+     * the tunnel its key leads to, which need not be the one asked for, and
+     * re-points the source-independent entry at another decap_any tunnel
+     * from the same local address, VNI and UDP port.
+     */
+    bool modelVxlanTunnelKeys = false;
+    struct VxlanTunnel
+    {
+        std::string src;
+        std::string dst;
+        uint32_t vni = 0;
+        bool decapAny = false;
+        uint16_t port = 4789;
+    };
+    std::map<uint32_t, VxlanTunnel> vxlanTunnels;
+    std::map<std::string, uint32_t> vxlanTunnelKeys;
+    // the sw_if_index of each tunnel a delete removed, in order
+    std::vector<uint32_t> deletedVxlanTunnels;
+    // adds refused because a tunnel with the key exists
+    unsigned int refusedVxlanTunnelAdds = 0;
+    // the next refused adds whose TUNNEL_EXIST reply is lost: the add times out
+    unsigned int vxlanTunnelRefusalRepliesLost = 0;
+    // L2 output classify tables (IPv4, IPv6, other) bound to each sw_if_index
+    std::map<uint32_t, std::array<uint32_t, 3>> l2OutputTables;
+
+    /*
+     * sonic-ext L2 protection: what VPP holds, by protected sw_if_index. A
+     * failing set or del changes nothing, unless l2ProtApplyOnFailure, as
+     * when VPP applies a call whose reply times out. A del of an absent entry
+     * returns -6 (NO_SUCH_ENTRY), as VPP does.
+     */
+    struct L2ProtectionMember
+    {
+        uint32_t tunnel = 0;
+        // inner destination MAC
+        std::array<uint8_t, 6> dstMac = {};
+        // VPP IP table of the frames it carries
+        uint32_t table = 0;
+        // inner source MAC
+        std::array<uint8_t, 6> srcMac = {};
+
+        bool operator==(const L2ProtectionMember& other) const
+        {
+            return tunnel == other.tunnel && dstMac == other.dstMac &&
+                table == other.table && srcMac == other.srcMac;
+        }
+    };
+    struct L2Protection
+    {
+        bool active = false;
+        // in the order pushed
+        std::vector<L2ProtectionMember> members;
+    };
+    bool l2ProtSupported = true;
+    int l2ProtSetResult = 0;
+    int l2ProtDelResult = 0;
+    bool l2ProtApplyOnFailure = false;
+    // the next sets, ahead of l2ProtSetResult: each a result and whether VPP applies it
+    std::deque<std::pair<int, bool>> l2ProtSetScript;
+    unsigned int l2ProtSetCalls = 0;
+    unsigned int l2ProtDelCalls = 0;
+    std::map<uint32_t, L2Protection> l2Prot;
+    // l2Prot as each interface joined a bridge domain, by interface name
+    std::map<std::string, std::map<uint32_t, L2Protection>> l2ProtAtBridgeJoin;
+
     void reset();
     bool isAdminUp(const std::string& hwif) const;
     std::vector<VppCall> callsTo(const std::string& api, const std::string& name) const;
+
+    /**
+     * @brief The sw_if_index VPP decapsulates a VXLAN packet to local from
+     * remote with vni to, by modelVxlanTunnelKeys: the tunnel to remote, or
+     * else the source-independent entry. ~0u when neither is there, or when
+     * the tunnel to remote is another local VTEP's (IPv6 keys have no local
+     * address, and VPP then drops the packet).
+     */
+    uint32_t vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni,
+                              uint16_t port = 4789) const;
+
+    /**
+     * @brief VPP's key of a VXLAN tunnel: "local|remote|VNI" for IPv4, and
+     * "*|remote|VNI" for IPv6, whose key has no local address. VPP keys the
+     * local UDP port too: "|port" follows unless it is 4789.
+     */
+    static std::string vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni,
+                                      uint16_t port = 4789);
+
+    /**
+     * @brief Patch 0017's key of the source-independent entry of a decap_any
+     * tunnel: the key of a tunnel to 0.0.0.0 for IPv4, and of a tunnel to
+     * the local address for IPv6.
+     */
+    static std::string vxlanWildcardKey(const std::string& local, uint32_t vni, uint16_t port = 4789);
 
     /**
      * @brief Rule set of the last vpp_pbh_table_add_replace() call, which is
