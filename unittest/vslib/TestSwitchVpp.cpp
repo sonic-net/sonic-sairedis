@@ -15737,8 +15737,10 @@ TEST_F(SwitchVppBridgePortProtectionVpp, NexthopInAnotherVrfLeftOutUnlessTheRequ
  * VLAN with no SVI brings the default VRF, where all its members fit. The
  * tunnels that failed sync took are released, but they are not what left the
  * member out: nothing retries the group until a SAI change does. When the
- * tunnel that left it out goes, the group is woken once; still without room,
- * it gives back the tunnel it took, and that doesn't wake it again.
+ * tunnel that left it out goes, the group wakes; still without room, it gives
+ * back the tunnel it took, and that doesn't wake it again. It keeps waiting
+ * for that tunnel, so when room comes without a sync of it, the next time
+ * the tunnel goes rebuilds it.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
 {
@@ -15803,7 +15805,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
     EXPECT_EQ(nullptr, vppEntry());
     ASSERT_NE(nullptr, vppEntry(8));
     EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
-    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).left_out.empty());
+    EXPECT_EQ(1u, m_sw->m_bp_protection.at(bp).left_out.size());
     EXPECT_FALSE(tunnelUp("10.0.0.2"));
     EXPECT_FALSE(tunnelUp("10.0.0.2", 3000));
     EXPECT_TRUE(tunnelUp("10.0.0.3"));
@@ -15816,6 +15818,49 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
     ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(903));
     EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
     EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
+
+    // the first bridge port takes the shared tunnel back, and a third, in a
+    // VRF of the default VRF's VNI, takes the decap of the group's 512
+    // members there: with a sync of the third only, the group would now fit
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    auto vrC = createVr();
+
+    createEncapMapEntry(vrC, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(vrC, 3000));
+
+    auto third = registerPort("bobm3", "Ethernet12", 12);
+    auto bp3 = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto attrs3 = bridgePortAttrs(third);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp3), m_switchId,
+                static_cast<uint32_t>(attrs3.size()), attrs3.data()));
+
+    addVlanMember(createRoutedVlan(vrC, 300), bp3);
+
+    auto own = createGroup();
+
+    addGroupMember(own, nh);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(own, bp3));
+    ASSERT_NE(nullptr, vppEntry(12));
+    EXPECT_EQ(1u, vppEntry(12)->members.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.3", 3000));
+    EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
+
+    // the shared tunnel going again rebuilds the group, which still waited
+    // for it: 513 members in its VRF, and the default VRF's one it can take
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(static_cast<size_t>(half + 2), vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).synced);
+    EXPECT_EQ(1u, m_sw->m_bp_protection.at(bp).left_out.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 3000));
+    EXPECT_TRUE(tunnelUp("10.0.0.3", 3000));
 }
 
 /*

@@ -340,10 +340,9 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
 
     // the groups of the entries that left a member out for a tunnel whose
     // protection decap a release has taken away since this was last asked.
-    // Each such key wakes an entry once: the sync it gets records the key
-    // again if it still conflicts, and one that fails otherwise, such as for
-    // want of room, waits for a SAI change, rather than waking on the decap
-    // it made and gave back
+    // An entry keeps the key while its sync fails, so a later release of it
+    // wakes the entry again; a failed sync's give-back of what it made itself
+    // wakes nothing (see releaseBridgePortProtectionTunnels)
     auto leftOut = [this]() {
         SWSS_LOG_ENTER();
 
@@ -353,20 +352,14 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
 
         m_bp_protection_decaps_freed.clear();
 
-        for (auto& kv: m_bp_protection)
+        for (const auto& kv: m_bp_protection)
         {
-            auto& out = kv.second.left_out;
-
-            for (auto key = out.begin(); key != out.end();)
+            for (const auto& key: kv.second.left_out)
             {
-                if (freed.count(*key))
+                if (freed.count(key))
                 {
-                    key = out.erase(key);
                     groups.insert(kv.second.nhg_oid);
-                }
-                else
-                {
-                    ++key;
+                    break;
                 }
             }
         }
@@ -517,7 +510,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // entry kept never takes a frame into another VRF, whatever VLANs the
     // port is in now. A push of the entry kept doesn't put an entry out of
     // step back in step: VPP may still hold an entry on another interface
-    // that uses its tunnels.
+    // that uses its tunnels. The undone references free only decaps this sync
+    // made, so they wake no entry that left a member out.
     auto fail = [&](sai_status_t status) {
         SWSS_LOG_ENTER();
 
@@ -584,11 +578,11 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
                     }
                 }
 
-                releaseBridgePortProtectionTunnels(extra);
+                releaseBridgePortProtectionTunnels(extra, false);
             }
             else
             {
-                releaseBridgePortProtectionTunnels(next.held);
+                releaseBridgePortProtectionTunnels(next.held, false);
             }
         }
         else if (pushed)
@@ -605,7 +599,7 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
         }
         else
         {
-            releaseBridgePortProtectionTunnels(next.held);
+            releaseBridgePortProtectionTunnels(next.held, false);
         }
 
         return status;
@@ -1399,10 +1393,13 @@ sai_status_t SwitchVpp::bridgePortProtectionSupported(
 }
 
 void SwitchVpp::releaseBridgePortProtectionTunnels(
-        _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>>& held)
+        _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>>& held,
+        _In_ bool wake)
 {
     SWSS_LOG_ENTER();
 
+    // a deferred release goes after other syncs may have seen its tunnels,
+    // so it wakes those that left them out, whoever gives them back
     if (m_bp_protection_defer_releases)
     {
         m_bp_protection_unreleased.insert(m_bp_protection_unreleased.end(), held.begin(), held.end());
@@ -1414,15 +1411,14 @@ void SwitchVpp::releaseBridgePortProtectionTunnels(
 
     m_bp_protection_unreleased.clear();
 
-    pending.insert(pending.end(), held.begin(), held.end());
+    auto release = [this](const std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>& h, bool wakes) {
+        SWSS_LOG_ENTER();
 
-    for (const auto& h: pending)
-    {
         bool decapFreed = false;
 
         sai_status_t status = m_tunnel_mgr.release_protection_vxlan_tunnel(h.first, h.second, &decapFreed);
 
-        if (decapFreed)
+        if (decapFreed && wakes)
         {
             m_bp_protection_decaps_freed.insert(h.second);
         }
@@ -1434,5 +1430,15 @@ void SwitchVpp::releaseBridgePortProtectionTunnels(
 
             m_bp_protection_unreleased.push_back(h);
         }
+    };
+
+    for (const auto& h: pending)
+    {
+        release(h, true);
+    }
+
+    for (const auto& h: held)
+    {
+        release(h, wake);
     }
 }

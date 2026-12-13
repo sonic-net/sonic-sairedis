@@ -2508,9 +2508,14 @@ namespace saivs
             /*
              * Release tunnel references. A reference whose release fails in VPP
              * is kept and retried by the next call, so its tunnel isn't leaked.
+             * A release that deletes a protection decap wakes the entries that
+             * left its tunnel out, unless !wake: a failed sync giving back, at
+             * once, what it took frees only decaps it made itself, which no
+             * other sync saw, so its own waits are not ended by them.
              */
             void releaseBridgePortProtectionTunnels(
-                    _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>>& held);
+                    _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>>& held,
+                    _In_ bool wake = true);
 
             // Whether VPP's entry on the interface may be the bridge port's:
             // not when another's push VPP took replaced it
@@ -2632,8 +2637,8 @@ namespace saivs
             bool m_bp_protection_defer_releases = false;
 
             // the keys of the tunnels whose protection decap a release took
-            // away: the entries that left a member out for one sync again
-            // after the request
+            // away, other than a failed sync's own: the entries that left a
+            // member out for one sync again after the request
             std::set<TunnelManager::SharedEncapKey> m_bp_protection_decaps_freed;
 
         protected: // switch capability related
