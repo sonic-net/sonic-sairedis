@@ -7622,7 +7622,7 @@ TEST_F(SwitchVppTunnelNexthop, LostL2VniTunnelRefusalLeavesTheTermWithItsKey)
     EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
 }
 
-// A next hop that comes back while the L2VNI holds the tunnel sends through it
+// A next hop that comes back while the L2VNI holds the tunnel sends through it.
 TEST_F(SwitchVppTunnelNexthop, L3NexthopReturnsToTheTunnelItSharedWithAnL2Vni)
 {
     vppMock().modelVxlanTunnelKeys = true;
@@ -7895,7 +7895,7 @@ TEST_F(SwitchVppTunnelNexthop, VrfMapLeavesATunnelSharedWithAnL2VniInItsVlan)
     EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface").size());
 }
 
-// Nor can a next hop that decapsulates into the VRF of the VNI
+// Nor can a next hop that decapsulates into the VRF of the VNI.
 TEST_F(SwitchVppTunnelNexthop, VrfNexthopCannotTakeATunnelSharedWithAnL2Vni)
 {
     vppMock().modelVxlanTunnelKeys = true;
