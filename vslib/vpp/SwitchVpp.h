@@ -2595,10 +2595,11 @@ namespace saivs
                 // push succeeds
                 bool force_pending = false;
 
-                // A member was left out because its tunnel decapsulates into
-                // another VRF or is an L2VNI's: synced again after a release
-                // takes a protection decap away
-                bool left_out = false;
+                // The keys of the tunnels that left a member out, as they
+                // decapsulate into another VRF or are an L2VNI's: synced
+                // again after a release takes the protection decap of one
+                // away
+                std::set<TunnelManager::SharedEncapKey> left_out;
             };
 
             // Push entry to VPP, logging a failure; VPP's result
@@ -2630,9 +2631,10 @@ namespace saivs
             // releases wait in m_bp_protection_unreleased, for after a request
             bool m_bp_protection_defer_releases = false;
 
-            // a release took a protection decap away: the entries that left
-            // a member out sync again after the request
-            bool m_bp_protection_decap_freed = false;
+            // the keys of the tunnels whose protection decap a release took
+            // away: the entries that left a member out for one sync again
+            // after the request
+            std::set<TunnelManager::SharedEncapKey> m_bp_protection_decaps_freed;
 
         protected: // switch capability related
             virtual sai_status_t set_acl_capabilities() override;

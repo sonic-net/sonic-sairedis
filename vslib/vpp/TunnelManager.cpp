@@ -2086,6 +2086,9 @@ TunnelManager::acquire_protection_vxlan_tunnel(
     SharedEncapKey key{l2_tunnel_key(src_ip, dst_ip, vni), m_vxlan_port, m_vxlan_port};
     auto shared_it = m_shared_encap_tunnels.find(key);
 
+    // the key the caller waits on when this refuses it
+    out.key = key;
+
     if (shared_it == m_shared_encap_tunnels.end()) {
         // VPP would refuse a second tunnel for the key of an L2VNI's own
         const L2Tunnel* l2 = l2_tunnel_of(key);

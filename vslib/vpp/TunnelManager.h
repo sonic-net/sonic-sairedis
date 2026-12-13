@@ -418,8 +418,8 @@ namespace saivs
          *         when another VPP tunnel holds a key the tunnel needs, which
          *         is waited for; SAI_STATUS_OBJECT_IN_USE when the tunnel
          *         already decapsulates into another VRF, or an L2VNI holds
-         *         it, which only a SAI change clears; another error status on
-         *         failure.
+         *         it, which only a SAI change clears (@p out.key is then the
+         *         tunnel's key); another error status on failure.
          */
         sai_status_t acquire_protection_vxlan_tunnel(
             _In_ sai_object_id_t nexthop_oid,
