@@ -53,21 +53,44 @@ sai_status_t SwitchVpp::setBridgePort(
 
     CHECK_STATUS(SwitchStateBase::setBridgePort(bridgePortId, attr));
 
-    sai_status_t status = syncBridgePortProtection(bridgePortId);
+    // a group set brings all its members: one its tunnel can't take refuses it
+    std::set<sai_object_id_t> strict;
+
+    if (attr->id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID)
+    {
+        strict = bridgePortProtectionNexthops(attr->value.oid);
+    }
+
+    sai_status_t status = syncBridgePortProtection(bridgePortId, false, strict);
 
     if (status != SAI_STATUS_SUCCESS)
     {
         bridgePorts[sid] = saved;
 
         // VPP may hold the path refused, or the entry kept pushed without its
-        // members: sync the one put back, which pushes nothing if unchanged
+        // members: sync the one put back, which pushes nothing if unchanged,
+        // and again after the request while that fails
         auto entry = m_bp_protection.find(bridgePortId);
 
-        if (entry != m_bp_protection.end() &&
-                syncBridgePortProtection(bridgePortId) != SAI_STATUS_SUCCESS)
+        if (entry != m_bp_protection.end())
         {
-            SWSS_LOG_ERROR("bridge port %s: failed to push the protection path put back",
-                    sid.c_str());
+            sai_status_t back = syncBridgePortProtection(bridgePortId);
+
+            if (back != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("bridge port %s: failed to push the protection path put back: %s",
+                        sid.c_str(), sai_serialize_status(back).c_str());
+
+                // the failed sync left the entry out of step if VPP may hold
+                // another, so its retry pushes what it must
+                auto kept = m_bp_protection.find(bridgePortId);
+
+                if (kept != m_bp_protection.end())
+                {
+                    queueBridgePortProtectionResync(kept->second.nhg_oid, back,
+                            kept->second.force_pending);
+                }
+            }
         }
     }
 
@@ -293,6 +316,34 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
         return;
     }
 
+    // the groups of the entries that left a member out, once a release has
+    // taken a protection decap away since this was last asked
+    auto leftOut = [this]() {
+        SWSS_LOG_ENTER();
+
+        std::set<sai_object_id_t> groups;
+
+        if (m_bp_protection_decap_freed)
+        {
+            m_bp_protection_decap_freed = false;
+
+            for (const auto& kv: m_bp_protection)
+            {
+                if (kv.second.left_out)
+                {
+                    groups.insert(kv.second.nhg_oid);
+                }
+            }
+        }
+
+        return groups;
+    };
+
+    for (auto nhg: leftOut())
+    {
+        m_bp_protection_resync_pending.insert(nhg);
+    }
+
     // a resync queues what still fails, and what it leaves for later
     auto pending = std::move(m_bp_protection_resync_pending);
 
@@ -345,11 +396,18 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
     {
         releaseBridgePortProtectionTunnels({});
     }
+
+    // what the releases above took away may let a member left out in
+    for (auto nhg: leftOut())
+    {
+        resyncBridgePortProtections(nhg);
+    }
 }
 
 sai_status_t SwitchVpp::syncBridgePortProtection(
         _In_ sai_object_id_t bridgePortId,
-        _In_ bool force)
+        _In_ bool force,
+        _In_ const std::set<sai_object_id_t>& strict)
 {
     SWSS_LOG_ENTER();
 
@@ -403,6 +461,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
     auto cur = m_bp_protection.find(bridgePortId);
 
+    force = force || (cur != m_bp_protection.end() && cur->second.force_pending);
+
     auto push = [this, bridgePortId, &sid](const BridgePortProtection& entry) {
         SWSS_LOG_ENTER();
 
@@ -436,6 +496,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             {
                 repushed = push(cur->second) == 0;
 
+                cur->second.force_pending = !repushed;
+
                 if (!repushed)
                 {
                     cur->second.synced = false;
@@ -467,7 +529,27 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             {
                 cur->second.synced = false;
 
-                cur->second.held.insert(cur->second.held.end(), next.held.begin(), next.held.end());
+                // one reference to each tunnel either entry uses is enough,
+                // so pushes that keep failing don't pile them up
+                std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>> extra;
+
+                for (const auto& h: next.held)
+                {
+                    auto& held = cur->second.held;
+
+                    bool kept = std::find(held.begin(), held.end(), h) != held.end();
+
+                    if (kept)
+                    {
+                        extra.push_back(h);
+                    }
+                    else
+                    {
+                        held.push_back(h);
+                    }
+                }
+
+                releaseBridgePortProtectionTunnels(extra);
             }
             else
             {
@@ -600,6 +682,24 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
                 SWSS_LOG_NOTICE("bridge port %s: protection next hop %s waits in VRF %s for a VXLAN key another tunnel holds",
                         sid.c_str(), sai_serialize_object_id(nh.second).c_str(),
                         sai_serialize_object_id(vr).c_str());
+                continue;
+            }
+
+            if (status == SAI_STATUS_OBJECT_IN_USE)
+            {
+                if (strict.count(nh.second))
+                {
+                    return fail(SAI_STATUS_FAILURE);
+                }
+
+                // A change elsewhere since the request that brought it: left
+                // out on its own, as retrying can't help until SAI changes,
+                // which syncs again, or a protection decap goes
+                SWSS_LOG_WARN("bridge port %s: protection next hop %s left out in VRF %s: its tunnel decapsulates into another VRF or is an L2VNI's",
+                        sid.c_str(), sai_serialize_object_id(nh.second).c_str(),
+                        sai_serialize_object_id(vr).c_str());
+
+                next.left_out = true;
                 continue;
             }
 
@@ -888,7 +988,8 @@ sai_status_t SwitchVpp::removeBridgePortProtection(
 }
 
 sai_status_t SwitchVpp::resyncBridgePortProtections(
-        _In_ sai_object_id_t nhgId)
+        _In_ sai_object_id_t nhgId,
+        _In_ const std::set<sai_object_id_t>& strict)
 {
     SWSS_LOG_ENTER();
 
@@ -916,7 +1017,7 @@ sai_status_t SwitchVpp::resyncBridgePortProtections(
 
     for (const auto& bp: bridgePorts)
     {
-        sai_status_t status = syncBridgePortProtection(bp.first);
+        sai_status_t status = syncBridgePortProtection(bp.first, false, strict);
 
         if (status != SAI_STATUS_SUCCESS)
         {
@@ -924,7 +1025,10 @@ sai_status_t SwitchVpp::resyncBridgePortProtections(
                     sai_serialize_object_id(bp.first).c_str(),
                     sai_serialize_status(status).c_str());
 
-            queueBridgePortProtectionResync(bp.second, status);
+            auto entry = m_bp_protection.find(bp.first);
+
+            queueBridgePortProtectionResync(bp.second, status,
+                    entry != m_bp_protection.end() && entry->second.force_pending);
 
             if (result == SAI_STATUS_SUCCESS)
             {
@@ -938,14 +1042,16 @@ sai_status_t SwitchVpp::resyncBridgePortProtections(
 
 void SwitchVpp::queueBridgePortProtectionResync(
         _In_ sai_object_id_t nhgId,
-        _In_ sai_status_t status)
+        _In_ sai_status_t status,
+        _In_ bool always)
 {
     SWSS_LOG_ENTER();
 
     // what fails again the same way until SAI changes, which syncs anyway
-    if (status == SAI_STATUS_NOT_SUPPORTED ||
-            status == SAI_STATUS_INVALID_PARAMETER ||
-            status == SAI_STATUS_INSUFFICIENT_RESOURCES)
+    if (!always &&
+            (status == SAI_STATUS_NOT_SUPPORTED ||
+             status == SAI_STATUS_INVALID_PARAMETER ||
+             status == SAI_STATUS_INSUFFICIENT_RESOURCES))
     {
         return;
     }
@@ -969,7 +1075,39 @@ void SwitchVpp::queueBridgePortProtectionRepush(
     // a sync pushes even an unchanged entry again, turning the node back on
     it->second.synced = false;
 
-    queueBridgePortProtectionResync(it->second.nhg_oid, status);
+    queueBridgePortProtectionResync(it->second.nhg_oid, status, it->second.force_pending);
+}
+
+std::set<sai_object_id_t> SwitchVpp::bridgePortProtectionNexthops(
+        _In_ sai_object_id_t nhgId)
+{
+    SWSS_LOG_ENTER();
+
+    std::set<sai_object_id_t> nexthops;
+
+    if (nhgId == SAI_NULL_OBJECT_ID)
+    {
+        return nexthops;
+    }
+
+    auto nhg = get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, sai_serialize_object_id(nhgId));
+    auto children = nhg ? nhg->get_child_objs(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER) : nullptr;
+
+    if (children)
+    {
+        for (const auto& child: *children)
+        {
+            auto nh = stored_attr(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, child.first,
+                    SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID);
+
+            if (nh != nullptr)
+            {
+                nexthops.insert(nh->value.oid);
+            }
+        }
+    }
+
+    return nexthops;
 }
 
 bool SwitchVpp::isBridgePortProtectionGroup(
@@ -1033,9 +1171,19 @@ sai_status_t SwitchVpp::createNextHopGroupMemberWithProtection(
 
     CHECK_STATUS(createNexthopGroupMember(serializedObjectId, switch_id, attr_count, attr_list));
 
+    auto nh = sai_metadata_get_attr_by_id(
+            SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID, attr_count, attr_list);
+
+    std::set<sai_object_id_t> strict;
+
+    if (nh != nullptr && !existed)
+    {
+        strict.insert(nh->value.oid);
+    }
+
     sai_status_t status = (nhgId == SAI_NULL_OBJECT_ID)
         ? SAI_STATUS_SUCCESS
-        : resyncBridgePortProtections(nhgId);
+        : resyncBridgePortProtections(nhgId, strict);
 
     if (status != SAI_STATUS_SUCCESS && !existed)
     {
@@ -1086,7 +1234,14 @@ sai_status_t SwitchVpp::setNextHopGroupMemberWithProtection(
 
     CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, serializedObjectId, attr));
 
-    sai_status_t status = resyncBridgePortProtections(nhgId);
+    std::set<sai_object_id_t> strict;
+
+    if (attr->id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID)
+    {
+        strict.insert(attr->value.oid);
+    }
+
+    sai_status_t status = resyncBridgePortProtections(nhgId, strict);
 
     if (status != SAI_STATUS_SUCCESS)
     {
@@ -1221,7 +1376,13 @@ void SwitchVpp::releaseBridgePortProtectionTunnels(
 
     for (const auto& h: pending)
     {
-        if (m_tunnel_mgr.release_protection_vxlan_tunnel(h.first, h.second) != SAI_STATUS_SUCCESS)
+        bool decapFreed = false;
+
+        sai_status_t status = m_tunnel_mgr.release_protection_vxlan_tunnel(h.first, h.second, &decapFreed);
+
+        m_bp_protection_decap_freed = m_bp_protection_decap_freed || decapFreed;
+
+        if (status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("failed to release the protection tunnel of next hop %s, will retry",
                     sai_serialize_object_id(h.first).c_str());

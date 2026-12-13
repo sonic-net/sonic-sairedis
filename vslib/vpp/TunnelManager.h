@@ -416,7 +416,10 @@ namespace saivs
          *         take the VRF to a VNI and that VNI back to the VRF, or the
          *         VRF has no VPP table yet; SAI_STATUS_ITEM_ALREADY_EXISTS
          *         when another VPP tunnel holds a key the tunnel needs, which
-         *         is waited for; another error status on failure.
+         *         is waited for; SAI_STATUS_OBJECT_IN_USE when the tunnel
+         *         already decapsulates into another VRF, or an L2VNI holds
+         *         it, which only a SAI change clears; another error status on
+         *         failure.
          */
         sai_status_t acquire_protection_vxlan_tunnel(
             _In_ sai_object_id_t nexthop_oid,
@@ -425,11 +428,13 @@ namespace saivs
 
         /**
          * @brief Drop a reference acquire_protection_vxlan_tunnel took; the
-         * VPP tunnel goes once nothing uses it.
+         * VPP tunnel goes once nothing uses it. @p decap_freed is set when
+         * the release took the tunnel's decapsulation into a VRF away.
          */
         sai_status_t release_protection_vxlan_tunnel(
             _In_ sai_object_id_t nexthop_oid,
-            _In_ const SharedEncapKey& key);
+            _In_ const SharedEncapKey& key,
+            _Out_ bool* decap_freed = nullptr);
 
         /**
          * @brief Inner source MAC of VXLAN traffic routed in @p vr_oid: the

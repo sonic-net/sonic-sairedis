@@ -10238,7 +10238,7 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
 
         // VPP applies group B, through 10.0.0.3, on the port's new interface
         // moved without replying, and neither the push of group A, through
-        // 10.0.0.2, put back nor the deletes reach VPP
+        // 10.0.0.2, put back, nor its retry, nor the deletes reach VPP
         void losePushOnAnotherInterface(
                 uint32_t moved)
         {
@@ -10256,13 +10256,19 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
             EXPECT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
 
             vppMock().swIfIndexByName["bobm1"] = moved;
-            vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+            vppMock().l2ProtSetScript = { { -99, true } };
+            vppMock().l2ProtSetResult = -99;
             vppMock().l2ProtDelResult = -99;
 
             EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
             EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
             EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
             EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+            // the retry queued is dropped, for the caller to see VPP as the
+            // failures left it
+            m_sw->m_bp_protection_resync_pending.clear();
+            vppMock().l2ProtSetResult = 0;
         }
 
         static size_t tunnelAdds()
@@ -10670,6 +10676,10 @@ TEST_F(SwitchVppBridgePortProtectionVpp, TunnelMacSetSyncsOnlyTheGroupsThroughIt
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setSwitchover());
     ASSERT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+    ASSERT_EQ(1u, m_sw->m_bp_protection_resync_pending.count(group));
+
+    // drop the retry queued, to count only what the MAC sets sync
+    m_sw->m_bp_protection_resync_pending.clear();
 
     auto other = createPeerTunnel("10.0.0.3");
     auto sets = vppMock().l2ProtSetCalls;
@@ -10731,6 +10741,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, TunnelMacSetLeavesTheGroupsNotThroughIt
 
     EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr));
     ASSERT_FALSE(m_sw->m_bp_protection.at(bp).synced);
+
+    // drop the retry queued, to count only what the MAC set syncs
+    m_sw->m_bp_protection_resync_pending.clear();
 
     // VPP takes one more push
     vppMock().l2ProtSetScript.push_back({0, true});
@@ -10876,7 +10889,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelSharedWithAn
 
     TunnelManager::ProtectionTunnel out;
 
-    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
+    EXPECT_EQ(SAI_STATUS_OBJECT_IN_USE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
                 createProtectionNexthop("10.0.0.2"), vr, out));
     EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
     EXPECT_TRUE(bridgingOf(tunnel).empty());
@@ -10909,7 +10922,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelAnL2VniHolds
 
     TunnelManager::ProtectionTunnel out;
 
-    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
+    EXPECT_EQ(SAI_STATUS_OBJECT_IN_USE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
                 createProtectionNexthop("10.0.0.2"), vr, out));
     EXPECT_EQ(0u, tunnelAdds());
     EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
@@ -14586,6 +14599,53 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MembersOfAllVrfsCountAgainstTheLimit)
 }
 
 /*
+ * A forced sync can fail for want of room, here as a VLAN of another VRF
+ * brings too many members. If its push of the entry kept fails too, VPP
+ * may have the node off: that sync is retried, forced, though the failure
+ * itself waits for a SAI change, until the push goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ForcedSyncOutOfRoomRetriesThePushBack)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto vlanB = createRoutedVlan(m_vrB, 300);
+    auto group = createGroup();
+    auto nh = createProtectionNexthop("10.0.0.2");
+    const int half = VPP_L2_PROTECTION_MAX_MEMBERS / 2 + 1;
+
+    for (int i = 0; i < half; i++)
+    {
+        addGroupMember(group, nh);
+    }
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    const auto before = vppEntry()->members;
+    auto sets = vppMock().l2ProtSetCalls;
+
+    // VPP refuses the push of the entry kept, and its retry after the request
+    vppMock().l2ProtSetScript = { { -EIO, false }, { -EIO, false } };
+
+    addVlanMember(vlanB, m_bp);
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    EXPECT_EQ(sets + 2, vppMock().l2ProtSetCalls);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).force_pending);
+    EXPECT_EQ(1u, m_sw->m_bp_protection_resync_pending.count(group));
+
+    // the retry before the next request makes it, and is the last
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(900));
+    EXPECT_EQ(sets + 3, vppMock().l2ProtSetCalls);
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).force_pending);
+    EXPECT_TRUE(m_sw->m_bp_protection_resync_pending.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(901));
+    EXPECT_EQ(sets + 3, vppMock().l2ProtSetCalls);
+}
+
+/*
  * A sync that fails as the port moves to another VRF keeps the members of
  * the old one, and their tunnels: they carry only frames of the old VRF's
  * table, which no VLAN of the port is in now, so its frames drop on the
@@ -15511,6 +15571,99 @@ TEST_F(SwitchVppBridgePortProtectionVpp, SameNexthopInAnotherVrfDoesNotShareTheD
 }
 
 /*
+ * A next hop whose tunnel decapsulates into another VRF only refuses the
+ * request that brings it. Brought by an earlier one, as here where the
+ * bridge port's VLAN puts it in the other VRF, it is left out on its own:
+ * the other members reach VPP, nothing retries it, and it is added once
+ * that tunnel goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, NexthopInAnotherVrfLeftOutUnlessTheRequestBringsIt)
+{
+    createEncapMapEntry(m_vrB, 1000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 1000));
+
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+    auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(port);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+
+    auto shared = createProtectionNexthop("10.0.0.2");
+    auto group = createGroup();
+
+    addGroupMember(group, shared);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+
+    // in no VLAN, the bridge port is in the default VRF, which has no L3VNI
+    auto mixed = createGroup();
+
+    addGroupMember(mixed, createProtectionNexthop("10.0.0.3"));
+    addGroupMember(mixed, shared);
+
+    sai_attribute_t attr;
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    attr.value.oid = mixed;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+
+    sai_object_id_t rif;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 200, nullptr, &rif));
+
+    attr.id = SAI_ROUTER_INTERFACE_ATTR_VLAN_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(rif), 1, &attr));
+
+    addVlanMember(attr.value.oid, bp);
+
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(1u, vppEntry(8)->members.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).synced);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).left_out);
+    EXPECT_TRUE(m_sw->m_bp_protection_resync_pending.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(1u, vppEntry()->members.size());
+
+    const auto sets = vppMock().l2ProtSetCalls;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(900));
+    EXPECT_EQ(sets, vppMock().l2ProtSetCalls);
+
+    // a member that brings one is refused, the group's protection unchanged
+    auto other = createProtectionNexthop("10.0.0.4");
+
+    addGroupMember(group, other);
+    ASSERT_EQ(2u, vppEntry()->members.size());
+
+    sai_object_id_t member;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createGroupMember(mixed, other, member));
+    EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(1u, vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).synced);
+    EXPECT_TRUE(m_sw->m_bp_protection_resync_pending.empty());
+
+    // the tunnels going free the decap, which retries what was left out
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_FALSE(tunnelUp("10.0.0.4"));
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(2u, vppEntry(8)->members.size());
+    EXPECT_FALSE(m_sw->m_bp_protection.at(bp).left_out);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    expectDecapInto(m_vrB);
+}
+
+/*
  * A bridge port in no routed VLAN is protected in the default VRF, here with
  * an L3VNI of its own. Removing the bridge port removes its protection and
  * tunnels, unless VPP refuses, in which case the bridge port stays.
@@ -15595,19 +15748,24 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PushVppAppliedButFailedIsRedone)
     EXPECT_FALSE(vppEntry()->active);
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    // VPP applies the switchover without replying, and refuses both the push
+    // back and its retry after the request
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false }, { -99, false } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setSwitchover());
     EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
-    EXPECT_EQ(sets + 4, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(sets + 5, vppMock().l2ProtSetCalls);
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_TRUE(vppEntry()->active);
     EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
 
+    // the retry before the next request makes the push; the set itself,
+    // which changes nothing, pushes nothing more
     ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY));
-    EXPECT_EQ(sets + 5, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(sets + 6, vppMock().l2ProtSetCalls);
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_FALSE(vppEntry()->active);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
     EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
 }
 
@@ -15624,9 +15782,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ResyncRepushesAfterAFailedPush)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    // the retry after the request fails too
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false }, { -99, false } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION));
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
     EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_TRUE(vppEntry()->active);
@@ -15677,10 +15837,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedGroupReplacementPushesTheOldGroup
     EXPECT_TRUE(tunnelUp("10.0.0.2"));
     EXPECT_FALSE(tunnelUp("10.0.0.3"));
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    // VPP refuses the old group back, and its retry after the request
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false }, { -99, false } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
-    EXPECT_EQ(sets + 4, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(sets + 5, vppMock().l2ProtSetCalls);
     ASSERT_NE(nullptr, vppEntry());
     ASSERT_EQ(1u, vppEntry()->members.size());
     EXPECT_EQ(memberTo("10.0.0.3"), vppEntry()->members[0]);
@@ -15689,7 +15850,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedGroupReplacementPushesTheOldGroup
     EXPECT_TRUE(tunnelUp("10.0.0.3"));
 
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
-    EXPECT_EQ(sets + 5, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(sets + 6, vppMock().l2ProtSetCalls);
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_EQ(before, vppEntry()->members);
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
@@ -15698,6 +15859,53 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedGroupReplacementPushesTheOldGroup
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * Syncs that keep failing while VPP may hold what they pushed keep one
+ * reference to each tunnel the entry kept or a push used, however many
+ * fail; the first sync VPP takes lets the unused ones go.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailingSyncsHoldOneReferencePerTunnel)
+{
+    auto groupA = createGroup();
+
+    addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+    auto groupB = createGroup();
+
+    addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(groupA));
+    ASSERT_EQ(1u, m_sw->m_bp_protection.at(m_bp).held.size());
+
+    // VPP applies group B without replying, then refuses every push
+    vppMock().l2ProtSetScript = { { -99, true } };
+    vppMock().l2ProtSetResult = -99;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    ASSERT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_EQ(2u, m_sw->m_bp_protection.at(m_bp).held.size());
+
+    for (int i = 0; i < 3; i++)
+    {
+        EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->resyncBridgePortProtections());
+    }
+
+    EXPECT_EQ(2u, m_sw->m_bp_protection.at(m_bp).held.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+    vppMock().l2ProtSetResult = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_EQ(1u, m_sw->m_bp_protection.at(m_bp).held.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     EXPECT_FALSE(tunnelUp("10.0.0.2"));
 }
 
@@ -15812,8 +16020,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovalAfterAFailedMoveDeletesThePushOn
 
     const uint32_t moved = PORT_SW_IF_INDEX + 100;
 
+    // VPP applies group B on the new interface without replying, then
+    // refuses every push and delete
     vppMock().swIfIndexByName["bobm1"] = moved;
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtSetScript = { { -99, true } };
+    vppMock().l2ProtSetResult = -99;
     vppMock().l2ProtDelResult = -99;
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
@@ -15821,6 +16032,10 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovalAfterAFailedMoveDeletesThePushOn
     ASSERT_NE(nullptr, vppEntry());
     ASSERT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
 
+    // the retry queued is dropped, for the removal to find VPP as the
+    // failures left it
+    m_sw->m_bp_protection_resync_pending.clear();
+    vppMock().l2ProtSetResult = 0;
     vppMock().l2ProtDelResult = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
@@ -15879,14 +16094,21 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovalAfterFailedMovesKeepsTheOthersPu
 
     const uint32_t moved = 8 + 100;
 
+    // VPP applies each move without replying, then refuses every push and
+    // delete; the retries queued are dropped, for what follows to find VPP
+    // as the failures left it
     vppMock().swIfIndexByName["bobm2"] = moved;
+    vppMock().l2ProtSetResult = -99;
     vppMock().l2ProtDelResult = -99;
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtSetScript = { { -99, true } };
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(first, groupB));
+    m_sw->m_bp_protection_resync_pending.clear();
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtSetScript = { { -99, true } };
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(last, groupB));
+    m_sw->m_bp_protection_resync_pending.clear();
+    vppMock().l2ProtSetResult = 0;
 
     ASSERT_NE(nullptr, vppEntry(moved));
     ASSERT_EQ(8u, m_sw->m_bp_protection.at(first).sw_if_index);
@@ -15945,14 +16167,21 @@ TEST_F(SwitchVppBridgePortProtectionVpp, SyncAfterFailedMovesDeletesThePushTheyL
     const uint32_t moved = 8 + 100;
     const uint32_t third = 8 + 200;
 
+    // VPP applies each move without replying, then refuses every push and
+    // delete; the retries queued are dropped, for what follows to find VPP
+    // as the failures left it
     vppMock().swIfIndexByName["bobm2"] = moved;
+    vppMock().l2ProtSetResult = -99;
     vppMock().l2ProtDelResult = -99;
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtSetScript = { { -99, true } };
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(first, groupB));
+    m_sw->m_bp_protection_resync_pending.clear();
 
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtSetScript = { { -99, true } };
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(last, groupB));
+    m_sw->m_bp_protection_resync_pending.clear();
+    vppMock().l2ProtSetResult = 0;
 
     ASSERT_NE(nullptr, vppEntry(moved));
     ASSERT_EQ(1u, m_sw->m_bp_protection_holders.at(moved).count(last));
@@ -15995,9 +16224,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherInterfaceDeletesTheP
     const uint32_t moved = PORT_SW_IF_INDEX + 100;
 
     // VPP applies group B on the new interface without replying, and refuses
-    // group A put back there
+    // group A put back there, and its retry after the request
     vppMock().swIfIndexByName["bobm1"] = moved;
-    vppMock().l2ProtSetScript = { { -99, true }, { -EIO, false } };
+    vppMock().l2ProtSetScript = { { -99, true }, { -EIO, false }, { -EIO, false } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
     EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
@@ -16007,8 +16236,13 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherInterfaceDeletesTheP
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
     EXPECT_FALSE(tunnelUp("10.0.0.3"));
 
-    // and the push of group A put back doesn't reach VPP
-    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    // the retry, queued to move group A, is dropped, for the next set to
+    // move it
+    m_sw->m_bp_protection_resync_pending.clear();
+
+    // and the push of group A put back doesn't reach VPP, nor its retry
+    vppMock().l2ProtSetScript = { { -99, true } };
+    vppMock().l2ProtSetResult = -99;
     vppMock().l2ProtDelResult = -99;
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
@@ -16020,6 +16254,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherInterfaceDeletesTheP
     EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
     EXPECT_TRUE(tunnelUp("10.0.0.3"));
 
+    vppMock().l2ProtSetResult = 0;
     vppMock().l2ProtDelResult = 0;
 
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());

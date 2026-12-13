@@ -1702,7 +1702,8 @@ sai_status_t SwitchVpp::create_dispatch(
             sai_object_id_t object_id;
             sai_deserialize_object_id(serializedObjectId, object_id);
 
-            sai_status_t status = syncBridgePortProtection(object_id);
+            sai_status_t status = syncBridgePortProtection(object_id, false,
+                    bridgePortProtectionNexthops(group->value.oid));
 
             if (status != SAI_STATUS_SUCCESS)
             {

@@ -2093,7 +2093,7 @@ TunnelManager::acquire_protection_vxlan_tunnel(
             SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
                            "it cannot be a protection path into a VRF",
                            l2->data.sw_if_index, vni);
-            return SAI_STATUS_FAILURE;
+            return SAI_STATUS_OBJECT_IN_USE;
         }
 
         vpp_vxlan_tunnel_t req{};
@@ -2154,7 +2154,7 @@ TunnelManager::acquire_protection_vxlan_tunnel(
         if (!shared.decap_owners.empty() && shared.tunnel_data.ip_vrf &&
             shared.tunnel_data.ip_vrf->m_obj_id != vrf->m_obj_id) {
             SWSS_LOG_ERROR("VXLAN tunnel VNI %u already decapsulates into another VRF", vni);
-            return SAI_STATUS_FAILURE;
+            return SAI_STATUS_OBJECT_IN_USE;
         }
         // A decap VPP failed to restore, after it refused a release's tunnel
         // delete, is made again before another reference relies on it
@@ -2188,7 +2188,7 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                     SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
                                    "it cannot be a protection path into a VRF",
                                    shared.tunnel_data.sw_if_index, vni);
-                    return SAI_STATUS_FAILURE;
+                    return SAI_STATUS_OBJECT_IN_USE;
                 }
                 // Next hops that only send created the tunnel without
                 // decap_any. Recreate it with decap_any as a new tunnel would
@@ -2241,9 +2241,14 @@ TunnelManager::acquire_protection_vxlan_tunnel(
 sai_status_t
 TunnelManager::release_protection_vxlan_tunnel(
     _In_ sai_object_id_t nexthop_oid,
-    _In_ const SharedEncapKey& key)
+    _In_ const SharedEncapKey& key,
+    _Out_ bool* decap_freed)
 {
     SWSS_LOG_ENTER();
+
+    if (decap_freed) {
+        *decap_freed = false;
+    }
 
     // as in acquire_protection_vxlan_tunnel
     TxnScope scope{TxnScope::Detached{}};
@@ -2301,6 +2306,9 @@ TunnelManager::release_protection_vxlan_tunnel(
         }
         m_shared_encap_tunnels.erase(shared_it);
         scope.commit();
+        if (decap_freed) {
+            *decap_freed = last_decap;
+        }
         return SAI_STATUS_SUCCESS;
     }
 
@@ -2349,6 +2357,9 @@ TunnelManager::release_protection_vxlan_tunnel(
         }
     }
     scope.commit();
+    if (decap_freed) {
+        *decap_freed = last_decap;
+    }
     return SAI_STATUS_SUCCESS;
 }
 sai_status_t

@@ -2392,13 +2392,17 @@ namespace saivs
              * sync. With force, the entry is pushed even if unchanged; VPP
              * turns the node off on an interface that joins or leaves a bridge
              * domain, and a push turns it back on. A forced sync that fails
-             * pushes the entry VPP has again. A member whose tunnel needs a
-             * VXLAN key another VPP tunnel holds is left out, not failed:
-             * the key's release syncs again.
+             * pushes the entry VPP has again; until one succeeds, every
+             * sync is forced. A member whose tunnel needs a VXLAN key another
+             * VPP tunnel holds is left out, not failed: the key's release
+             * syncs again. So is one whose tunnel decapsulates into another
+             * VRF or is an L2VNI's, unless its next hop is in strict, the
+             * next hops the request being made brings: that fails the sync.
              */
             sai_status_t syncBridgePortProtection(
                     _In_ sai_object_id_t bridgePortId,
-                    _In_ bool force = false);
+                    _In_ bool force = false,
+                    _In_ const std::set<sai_object_id_t>& strict = {});
 
             sai_status_t removeBridgePortProtection(
                     _In_ sai_object_id_t bridgePortId);
@@ -2416,22 +2420,32 @@ namespace saivs
              * and queued, and the first is returned. Most callers ignore it:
              * the change that triggered the resync has been made already.
              * Inside a request, a resync of every group waits for its end.
+             * strict is as for syncBridgePortProtection.
              */
             sai_status_t resyncBridgePortProtections(
-                    _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID);
+                    _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID,
+                    _In_ const std::set<sai_object_id_t>& strict = {});
 
             // Queue group nhgId (every group: SAI_NULL_OBJECT_ID) to sync
             // again after the request, unless its failure was status, which
-            // only a SAI change, which syncs anyway, can clear
+            // only a SAI change, which syncs anyway, can clear. With always,
+            // it is queued whatever the status.
             void queueBridgePortProtectionResync(
                     _In_ sai_object_id_t nhgId,
-                    _In_ sai_status_t status);
+                    _In_ sai_status_t status,
+                    _In_ bool always = false);
 
             // As above, for a bridge port whose forced sync failed with
-            // status: the next sync pushes its entry even if unchanged
+            // status: the next sync pushes its entry even if unchanged. One
+            // whose node the failure may have left off is queued whatever
+            // the status.
             void queueBridgePortProtectionRepush(
                     _In_ sai_object_id_t bridgePortId,
                     _In_ sai_status_t status);
+
+            // the next hops of group nhgId's members
+            std::set<sai_object_id_t> bridgePortProtectionNexthops(
+                    _In_ sai_object_id_t nhgId);
 
             // a next hop group of type BRIDGE_PORT
             bool isBridgePortProtectionGroup(
@@ -2574,6 +2588,17 @@ namespace saivs
                 // Only a sync puts it back: VPP may also hold an entry on
                 // another interface, which a push to sw_if_index leaves.
                 bool synced = true;
+
+                // A forced sync failed, and so did its push of this entry:
+                // VPP may have the node off on the interface, so every sync
+                // is forced, and queued again whatever its failure, until a
+                // push succeeds
+                bool force_pending = false;
+
+                // A member was left out because its tunnel decapsulates into
+                // another VRF or is an L2VNI's: synced again after a release
+                // takes a protection decap away
+                bool left_out = false;
             };
 
             // Push entry to VPP, logging a failure; VPP's result
@@ -2604,6 +2629,10 @@ namespace saivs
 
             // releases wait in m_bp_protection_unreleased, for after a request
             bool m_bp_protection_defer_releases = false;
+
+            // a release took a protection decap away: the entries that left
+            // a member out sync again after the request
+            bool m_bp_protection_decap_freed = false;
 
         protected: // switch capability related
             virtual sai_status_t set_acl_capabilities() override;
