@@ -2365,6 +2365,23 @@ TunnelManager::release_protection_vxlan_tunnel(
     }
     return SAI_STATUS_SUCCESS;
 }
+bool
+TunnelManager::protection_decap_refused(
+    _In_ const SharedEncapKey& key,
+    _In_ sai_object_id_t vr_oid) const
+{
+    SWSS_LOG_ENTER();
+
+    // as in acquire_protection_vxlan_tunnel
+    auto shared_it = m_shared_encap_tunnels.find(key);
+    if (shared_it != m_shared_encap_tunnels.end() && !shared_it->second.decap_owners.empty()) {
+        const auto& vrf = shared_it->second.tunnel_data.ip_vrf;
+        return vrf && vrf->m_obj_id != vr_oid;
+    }
+    auto l2_it = m_l2_tunnel_map.find(key.endpoint);
+    return l2_it != m_l2_tunnel_map.end() && l2_it->second.data.vxlan_port == key.dst_port;
+}
+
 sai_status_t
 TunnelManager::create_tunnel_encap_nexthop(
                     _In_ const std::string& serializedObjectId,

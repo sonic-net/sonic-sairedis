@@ -15739,8 +15739,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, NexthopInAnotherVrfLeftOutUnlessTheRequ
  * member out: nothing retries the group until a SAI change does. When the
  * tunnel that left it out goes, the group wakes; still without room, it gives
  * back the tunnel it took, and that doesn't wake it again. It keeps waiting
- * for that tunnel, so when room comes without a sync of it, the next time
- * the tunnel goes rebuilds it.
+ * for that tunnel. Room then comes without a SAI change to the group, as
+ * another bridge port's sync takes the decap of some of its members into
+ * another VRF, which leaves them out: that wakes the group too.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
 {
@@ -15819,13 +15820,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
     EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
     EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
 
-    // the first bridge port takes the shared tunnel back, and a third, in a
-    // VRF of the default VRF's VNI, takes the decap of the group's 512
-    // members there: with a sync of the third only, the group would now fit
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_NE(nullptr, vppEntry());
-    EXPECT_TRUE(tunnelUp("10.0.0.2"));
-
+    // a third bridge port, in a VRF of the default VRF's VNI, takes the
+    // decap of the group's 512 members there with a sync of its own: the
+    // group wakes, and fits with them left out, the shared tunnel in
     auto vrC = createVr();
 
     createEncapMapEntry(vrC, 3000);
@@ -15844,23 +15841,93 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
 
     addGroupMember(own, nh);
 
+    EXPECT_FALSE(m_sw->m_bp_protection.at(bp).no_room.empty());
+    EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
+
+    // 513 members in its VRF, and the default VRF's one it can take
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(own, bp3));
     ASSERT_NE(nullptr, vppEntry(12));
     EXPECT_EQ(1u, vppEntry(12)->members.size());
     EXPECT_TRUE(tunnelUp("10.0.0.3", 3000));
-    EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
-
-    // the shared tunnel going again rebuilds the group, which still waited
-    // for it: 513 members in its VRF, and the default VRF's one it can take
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
-    EXPECT_EQ(nullptr, vppEntry());
     ASSERT_NE(nullptr, vppEntry(8));
     EXPECT_EQ(static_cast<size_t>(half + 2), vppEntry(8)->members.size());
     EXPECT_TRUE(m_sw->m_bp_protection.at(bp).synced);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).no_room.empty());
     EXPECT_EQ(1u, m_sw->m_bp_protection.at(bp).left_out.size());
     EXPECT_TRUE(tunnelUp("10.0.0.2"));
     EXPECT_TRUE(tunnelUp("10.0.0.2", 3000));
-    EXPECT_TRUE(tunnelUp("10.0.0.3", 3000));
+}
+
+/*
+ * A release VPP refused is retried by the next release call, which can be a
+ * failed sync's give-back of what it took. When that sync shared the decap of
+ * the refused release, the retried release is the last, so it still wakes the
+ * group that left the tunnel out.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RetriedReleaseWakesThoughAFailedSyncSharedItsDecap)
+{
+    createEncapMapEntry(m_vrB, 1000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 1000));
+
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+    auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(port);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+
+    auto shared = createProtectionNexthop("10.0.0.2");
+    auto group = createGroup();
+
+    addGroupMember(group, shared);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    auto nh = createProtectionNexthop("10.0.0.3");
+    auto mixed = createGroup();
+
+    addGroupMember(mixed, nh);
+    addGroupMember(mixed, shared);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(mixed, bp));
+
+    addVlanMember(createRoutedVlan(m_vrB, 200), bp);
+    ASSERT_NE(nullptr, vppEntry(8));
+    ASSERT_EQ(1u, vppEntry(8)->members.size());
+    ASSERT_EQ(1u, m_sw->m_bp_protection.at(bp).left_out.size());
+
+    // VPP keeps the shared tunnel when the first bridge port lets it go, so
+    // its decap stays, and the release waits to be retried
+    vppMock().vxlanTunnelDelFailKeys.insert("10.0.0.1|10.0.0.2|1000");
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
+
+    // a third bridge port in the first's VRF, with a group that takes the
+    // shared tunnel, and another next hop, whose tunnel goes into the
+    // second's VRF
+    auto third = createBridgePort(12);
+    auto refused = createGroup();
+
+    addGroupMember(refused, shared);
+    addGroupMember(refused, nh);
+
+    ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
+    ASSERT_EQ(1u, vppEntry(8)->members.size());
+
+    vppMock().vxlanTunnelDelFailKeys.clear();
+
+    // its sync shares the decap, and is refused: it gives back the shared
+    // tunnel ahead of the retried release, which frees the decap
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(refused, third));
+    EXPECT_EQ(nullptr, vppEntry(12));
+    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(2u, vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).left_out.empty());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
 }
 
 /*

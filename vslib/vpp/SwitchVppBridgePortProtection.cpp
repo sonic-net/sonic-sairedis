@@ -338,12 +338,15 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
         return;
     }
 
-    // the groups of the entries that left a member out for a tunnel whose
+    // The groups of the entries that left a member out for a tunnel whose
     // protection decap a release has taken away since this was last asked.
     // An entry keeps the key while its sync fails, so a later release of it
     // wakes the entry again; a failed sync's give-back of what it made itself
-    // wakes nothing (see releaseBridgePortProtectionTunnels)
-    auto leftOut = [this]() {
+    // wakes nothing (see releaseBridgePortProtectionTunnels). Also those of
+    // the entries whose sync had no room, once a member's tunnel would now be
+    // left out: what a failed sync or a request undid is not there to see,
+    // and a sync that is woken builds without what woke it.
+    auto woken = [this]() {
         SWSS_LOG_ENTER();
 
         std::set<sai_object_id_t> groups;
@@ -354,20 +357,24 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
 
         for (const auto& kv: m_bp_protection)
         {
-            for (const auto& key: kv.second.left_out)
+            bool wake = std::any_of(kv.second.left_out.begin(), kv.second.left_out.end(),
+                    [&freed](const TunnelManager::SharedEncapKey& key) { return freed.count(key) != 0; });
+
+            wake = wake || std::any_of(kv.second.no_room.begin(), kv.second.no_room.end(),
+                    [this](const std::pair<const TunnelManager::SharedEncapKey, sai_object_id_t>& t) {
+                        return m_tunnel_mgr.protection_decap_refused(t.first, t.second);
+                    });
+
+            if (wake)
             {
-                if (freed.count(key))
-                {
-                    groups.insert(kv.second.nhg_oid);
-                    break;
-                }
+                groups.insert(kv.second.nhg_oid);
             }
         }
 
         return groups;
     };
 
-    for (auto nhg: leftOut())
+    for (auto nhg: woken())
     {
         m_bp_protection_resync_pending.insert(nhg);
     }
@@ -426,7 +433,7 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
     }
 
     // what the releases above took away may let a member left out in
-    for (auto nhg: leftOut())
+    for (auto nhg: woken())
     {
         resyncBridgePortProtections(nhg);
     }
@@ -501,6 +508,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // timed out, so after a push it may hold the new entry or the old one
     bool pushed = false;
 
+    // the key of each member's tunnel, with the VRF it decapsulates into
+    std::map<TunnelManager::SharedEncapKey, sai_object_id_t> taken;
+
     // Undo the new references, unless VPP may hold the new entry: then the
     // entry kept here holds them too, so that no tunnel VPP may use goes, and
     // the next sync pushes it even if unchanged. A caller that puts SAI back
@@ -511,7 +521,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // port is in now. A push of the entry kept doesn't put an entry out of
     // step back in step: VPP may still hold an entry on another interface
     // that uses its tunnels. The undone references free only decaps this sync
-    // made, so they wake no entry that left a member out.
+    // made, so they wake no entry that left a member out. The entry kept
+    // after a sync without room for its members syncs again once one of
+    // them is left out.
     auto fail = [&](sai_status_t status) {
         SWSS_LOG_ENTER();
 
@@ -519,6 +531,15 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
         if (cur != m_bp_protection.end())
         {
+            if (status == SAI_STATUS_INSUFFICIENT_RESOURCES)
+            {
+                cur->second.no_room = taken;
+            }
+            else
+            {
+                cur->second.no_room.clear();
+            }
+
             bool repushed = false;
 
             if (force)
@@ -746,6 +767,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
             next.held.emplace_back(nh.second, tunnel.key);
             next.members.push_back(member);
+
+            taken.emplace(tunnel.key, vr);
         }
     }
 
@@ -1432,13 +1455,16 @@ void SwitchVpp::releaseBridgePortProtectionTunnels(
         }
     };
 
-    for (const auto& h: pending)
-    {
-        release(h, true);
-    }
-
+    // held first: a reference taken before the caller's sync, which a
+    // pending one is, then makes the last release of any decap it shares,
+    // and wakes those that left it out
     for (const auto& h: held)
     {
         release(h, wake);
+    }
+
+    for (const auto& h: pending)
+    {
+        release(h, true);
     }
 }

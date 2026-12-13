@@ -2511,7 +2511,9 @@ namespace saivs
              * A release that deletes a protection decap wakes the entries that
              * left its tunnel out, unless !wake: a failed sync giving back, at
              * once, what it took frees only decaps it made itself, which no
-             * other sync saw, so its own waits are not ended by them.
+             * other sync saw, so its own waits are not ended by them. The
+             * retried references go after held, so a decap one of them shares
+             * with held goes with the retried one, which wakes.
              */
             void releaseBridgePortProtectionTunnels(
                     _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::SharedEncapKey>>& held,
@@ -2605,6 +2607,14 @@ namespace saivs
                 // again after a release takes the protection decap of one
                 // away
                 std::set<TunnelManager::SharedEncapKey> left_out;
+
+                // After a sync with more members than VPP takes: the key of
+                // each member's tunnel, with the VRF it decapsulated into.
+                // Once one decapsulates into another VRF or is an L2VNI's,
+                // which a sync of another bridge port or an L3 next hop can
+                // do without a SAI change to the group, its member is left
+                // out, which can make room: synced again then
+                std::map<TunnelManager::SharedEncapKey, sai_object_id_t> no_room;
             };
 
             // Push entry to VPP, logging a failure; VPP's result

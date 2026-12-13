@@ -437,6 +437,15 @@ namespace saivs
             _Out_ bool* decap_freed = nullptr);
 
         /**
+         * @brief Whether acquire_protection_vxlan_tunnel refuses the tunnel
+         * with @p key in @p vr_oid as SAI_STATUS_OBJECT_IN_USE: it
+         * decapsulates into another VRF, or is an L2VNI's.
+         */
+        bool protection_decap_refused(
+            _In_ const SharedEncapKey& key,
+            _In_ sai_object_id_t vr_oid) const;
+
+        /**
          * @brief Inner source MAC of VXLAN traffic routed in @p vr_oid: the
          * VRF's router MAC, else the switch source MAC.
          */
