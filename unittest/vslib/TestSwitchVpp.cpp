@@ -15736,7 +15736,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, NexthopInAnotherVrfLeftOutUnlessTheRequ
  * A group with a member left out may then fail for want of room, here as a
  * VLAN with no SVI brings the default VRF, where all its members fit. The
  * tunnels that failed sync took are released, but they are not what left the
- * member out: nothing retries the group until a SAI change does.
+ * member out: nothing retries the group until a SAI change does. When the
+ * tunnel that left it out goes, the group is woken once; still without room,
+ * it gives back the tunnel it took, and that doesn't wake it again.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
 {
@@ -15793,6 +15795,27 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncDoesNotRetryWhatItLeftOut)
     ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(901));
     EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
     EXPECT_EQ(sets, vppMock().l2ProtSetCalls);
+
+    // the first bridge port lets the shared tunnel go: the group left out of
+    // it wakes, takes it, still has no room, and gives back the tunnel and
+    // decap it made, which wakes it no more
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).left_out.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 3000));
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3", 3000));
+    EXPECT_FALSE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(902));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(903));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+    EXPECT_EQ(static_cast<size_t>(half), vppEntry(8)->members.size());
 }
 
 /*

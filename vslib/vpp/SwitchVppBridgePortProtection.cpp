@@ -339,8 +339,11 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
     }
 
     // the groups of the entries that left a member out for a tunnel whose
-    // protection decap a release has taken away since this was last asked;
-    // a failed sync giving back what it took frees only tunnels it made
+    // protection decap a release has taken away since this was last asked.
+    // Each such key wakes an entry once: the sync it gets records the key
+    // again if it still conflicts, and one that fails otherwise, such as for
+    // want of room, waits for a SAI change, rather than waking on the decap
+    // it made and gave back
     auto leftOut = [this]() {
         SWSS_LOG_ENTER();
 
@@ -350,14 +353,20 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
 
         m_bp_protection_decaps_freed.clear();
 
-        for (const auto& kv: m_bp_protection)
+        for (auto& kv: m_bp_protection)
         {
-            for (const auto& key: kv.second.left_out)
+            auto& out = kv.second.left_out;
+
+            for (auto key = out.begin(); key != out.end();)
             {
-                if (freed.count(key))
+                if (freed.count(*key))
                 {
+                    key = out.erase(key);
                     groups.insert(kv.second.nhg_oid);
-                    break;
+                }
+                else
+                {
+                    ++key;
                 }
             }
         }
