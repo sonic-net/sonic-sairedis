@@ -15931,6 +15931,222 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RetriedReleaseWakesThoughAFailedSyncSha
 }
 
 /*
+ * A changed VXLAN port re-syncs the protection, which takes the tunnels of
+ * the new port and gives back those of the old one.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionTakesTheTunnelsOfANewVxlanPort)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_TRUE(tunnelUp("10.0.0.2"));
+
+    sai_attribute_t vxlanPort;
+
+    vxlanPort.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    vxlanPort.value.u16 = 4790;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &vxlanPort));
+
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(1u, vppEntry()->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+    EXPECT_EQ(1u, vppMock().activeVxlanTunnels.count("10.0.0.1|10.0.0.2|4790|4790|1000"));
+}
+
+/*
+ * A group without room waits for one of its members to be left out. The
+ * tunnels it would take are those of the VXLAN port at the time, so after the
+ * port changes, a tunnel of the new port that goes into another VRF wakes it.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, GroupWithoutRoomWakesOnATunnelOfTheNewPort)
+{
+    createEncapMapEntry(m_vrB, 1000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 1000));
+
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+    auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(port);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+
+    auto mixed = createGroup();
+    auto nh = createProtectionNexthop("10.0.0.3");
+    auto other = createProtectionNexthop("10.0.0.2");
+    const int half = VPP_L2_PROTECTION_MAX_MEMBERS / 2;
+
+    for (int i = 0; i < half; i++)
+    {
+        addGroupMember(mixed, nh);
+    }
+
+    addGroupMember(mixed, other);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(mixed, bp));
+
+    addVlanMember(createRoutedVlan(m_vrB, 200), bp);
+    ASSERT_NE(nullptr, vppEntry(8));
+    ASSERT_EQ(static_cast<size_t>(half + 1), vppEntry(8)->members.size());
+
+    // a bridge port in a VRF of the default VRF's VNI, with no group yet
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+
+    auto vrC = createVr();
+
+    createEncapMapEntry(vrC, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(vrC, 3000));
+
+    auto third = registerPort("bobm3", "Ethernet12", 12);
+    auto bp3 = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto attrs3 = bridgePortAttrs(third);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp3), m_switchId,
+                static_cast<uint32_t>(attrs3.size()), attrs3.data()));
+
+    addVlanMember(createRoutedVlan(vrC, 300), bp3);
+
+    auto own = createGroup();
+
+    addGroupMember(own, nh);
+
+    // the default VRF doubles the first group's members, past the limit
+    addVlanMember(createVlan(600), bp);
+    EXPECT_EQ(static_cast<size_t>(half + 1), vppEntry(8)->members.size());
+    ASSERT_FALSE(m_sw->m_bp_protection.at(bp).no_room.empty());
+
+    sai_attribute_t vxlanPort;
+
+    vxlanPort.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    vxlanPort.value.u16 = 4790;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &vxlanPort));
+    EXPECT_EQ(static_cast<size_t>(half + 1), vppEntry(8)->members.size());
+    EXPECT_FALSE(m_sw->m_bp_protection.at(bp).no_room.empty());
+
+    // the second bridge port takes the decap of the group's 512 members in
+    // the default VRF, through a tunnel of the new port
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(own, bp3));
+    ASSERT_NE(nullptr, vppEntry(12));
+    EXPECT_EQ(1u, vppEntry(12)->members.size());
+    EXPECT_EQ(1u, vppMock().activeVxlanTunnels.count("10.0.0.1|10.0.0.3|4790|4790|3000"));
+
+    // the group wakes, and fits with them left out
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(static_cast<size_t>(half + 2), vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).synced);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).no_room.empty());
+    EXPECT_EQ(1u, m_sw->m_bp_protection.at(bp).left_out.size());
+}
+
+/*
+ * The syncs a cleanup wakes at its end can themselves make room for another
+ * group: a retried release frees a decap, which wakes the group that left
+ * its tunnel out; that group takes it into its own VRF, which leaves out the
+ * members of a group without room. That one wakes in the same cleanup.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, WokenSyncThatTakesATunnelWakesAGroupWithoutRoom)
+{
+    createEncapMapEntry(m_vrB, 1000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 1000));
+
+    auto bare = [this](const std::string& name, const std::string& alias, uint32_t lane) {
+        auto port = registerPort(name, alias, lane);
+        auto id = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+        auto attrs = bridgePortAttrs(port);
+
+        EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(id), m_switchId,
+                    static_cast<uint32_t>(attrs.size()), attrs.data()));
+
+        return id;
+    };
+
+    // a group of 513 members in VRF B
+    auto bp = bare("bobm2", "Ethernet8", 8);
+    auto mixed = createGroup();
+    auto nh = createProtectionNexthop("10.0.0.3");
+    auto other = createProtectionNexthop("10.0.0.2");
+    const int half = VPP_L2_PROTECTION_MAX_MEMBERS / 2;
+
+    for (int i = 0; i < half; i++)
+    {
+        addGroupMember(mixed, nh);
+    }
+
+    addGroupMember(mixed, other);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(mixed, bp));
+
+    addVlanMember(createRoutedVlan(m_vrB, 200), bp);
+    ASSERT_NE(nullptr, vppEntry(8));
+    ASSERT_EQ(static_cast<size_t>(half + 1), vppEntry(8)->members.size());
+
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+
+    auto vrC = createVr();
+
+    createEncapMapEntry(vrC, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(vrC, 3000));
+
+    // a bridge port in the default VRF takes the tunnel of the next hop there
+    auto holder = bare("bobm4", "Ethernet16", 16);
+    auto single = createGroup();
+
+    addGroupMember(single, nh);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(single, holder));
+    ASSERT_NE(nullptr, vppEntry(16));
+    ASSERT_TRUE(tunnelUp("10.0.0.3", 3000));
+
+    // one in VRF C leaves it out, and keeps another
+    auto waiter = bare("bobm3", "Ethernet12", 12);
+    auto pair = createGroup();
+
+    addGroupMember(pair, nh);
+    addGroupMember(pair, createProtectionNexthop("10.0.0.4"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(pair, waiter));
+
+    addVlanMember(createRoutedVlan(vrC, 300), waiter);
+    ASSERT_NE(nullptr, vppEntry(12));
+    ASSERT_EQ(1u, vppEntry(12)->members.size());
+    ASSERT_EQ(1u, m_sw->m_bp_protection.at(waiter).left_out.size());
+
+    // the default VRF has no room for the first group's members
+    addVlanMember(createVlan(600), bp);
+    EXPECT_EQ(static_cast<size_t>(half + 1), vppEntry(8)->members.size());
+    ASSERT_FALSE(m_sw->m_bp_protection.at(bp).no_room.empty());
+
+    // VPP keeps the tunnel when the default VRF's bridge port lets it go
+    vppMock().vxlanTunnelDelFailKeys.insert("10.0.0.1|10.0.0.3|3000");
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID, holder));
+    EXPECT_EQ(nullptr, vppEntry(16));
+    EXPECT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
+    EXPECT_EQ(1u, vppEntry(12)->members.size());
+    EXPECT_EQ(static_cast<size_t>(half + 1), vppEntry(8)->members.size());
+
+    vppMock().vxlanTunnelDelFailKeys.clear();
+
+    // the next request retries the release: the bridge port in VRF C takes
+    // the tunnel, and the group without room wakes and fits
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(900));
+    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
+    EXPECT_EQ(2u, vppEntry(12)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(waiter).left_out.empty());
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(static_cast<size_t>(half + 2), vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).synced);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(bp).no_room.empty());
+}
+
+/*
  * A bridge port in no routed VLAN is protected in the default VRF, here with
  * an L3VNI of its own. Removing the bridge port removes its protection and
  * tunnels, unless VPP refuses, in which case the bridge port stays.

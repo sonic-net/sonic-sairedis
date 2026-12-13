@@ -15,6 +15,9 @@ using namespace saivs;
 
 namespace
 {
+    // the passes of woken syncs at the end of a cleanup
+    constexpr int BRIDGE_PORT_PROTECTION_WAKE_PASSES = 4;
+
     bool isProtectionPathAttr(
             _In_ sai_attr_id_t id)
     {
@@ -345,7 +348,9 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
     // wakes nothing (see releaseBridgePortProtectionTunnels). Also those of
     // the entries whose sync had no room, once a member's tunnel would now be
     // left out: what a failed sync or a request undid is not there to see,
-    // and a sync that is woken builds without what woke it.
+    // and a sync that is woken builds without what woke it. Each wake for
+    // room is used up, and the sync that follows it records the members
+    // again if it still has no room.
     auto woken = [this]() {
         SWSS_LOG_ENTER();
 
@@ -355,15 +360,20 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
 
         m_bp_protection_decaps_freed.clear();
 
-        for (const auto& kv: m_bp_protection)
+        for (auto& kv: m_bp_protection)
         {
             bool wake = std::any_of(kv.second.left_out.begin(), kv.second.left_out.end(),
                     [&freed](const TunnelManager::SharedEncapKey& key) { return freed.count(key) != 0; });
 
-            wake = wake || std::any_of(kv.second.no_room.begin(), kv.second.no_room.end(),
+            if (std::any_of(kv.second.no_room.begin(), kv.second.no_room.end(),
                     [this](const std::pair<const TunnelManager::SharedEncapKey, sai_object_id_t>& t) {
                         return m_tunnel_mgr.protection_decap_refused(t.first, t.second);
-                    });
+                    }))
+            {
+                kv.second.no_room.clear();
+
+                wake = true;
+            }
 
             if (wake)
             {
@@ -432,10 +442,22 @@ void SwitchVpp::retryBridgePortProtectionCleanup(
         releaseBridgePortProtectionTunnels({});
     }
 
-    // what the releases above took away may let a member left out in
-    for (auto nhg: woken())
+    // what the releases above took away may let a member left out in, and
+    // what those syncs take may leave room for another; what still wakes
+    // after a few passes waits for the next request
+    for (int pass = 0; pass < BRIDGE_PORT_PROTECTION_WAKE_PASSES; pass++)
     {
-        resyncBridgePortProtections(nhg);
+        auto groups = woken();
+
+        if (groups.empty())
+        {
+            break;
+        }
+
+        for (auto nhg: groups)
+        {
+            resyncBridgePortProtections(nhg);
+        }
     }
 }
 

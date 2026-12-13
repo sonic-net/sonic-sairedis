@@ -3162,6 +3162,12 @@ sai_status_t SwitchVpp::set_dispatch(
             resyncBridgePortProtections();
         }
 
+        // protection paths take the tunnels of the new port, and wait on them
+        if (attr->id == SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT)
+        {
+            resyncBridgePortProtections();
+        }
+
         return SAI_STATUS_SUCCESS;
     }
 

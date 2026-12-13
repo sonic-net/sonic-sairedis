@@ -438,8 +438,9 @@ namespace saivs
 
         /**
          * @brief Whether acquire_protection_vxlan_tunnel refuses the tunnel
-         * with @p key in @p vr_oid as SAI_STATUS_OBJECT_IN_USE: it
-         * decapsulates into another VRF, or is an L2VNI's.
+         * to the endpoint of @p key, at the current VXLAN port, in @p vr_oid
+         * as SAI_STATUS_OBJECT_IN_USE: it decapsulates into another VRF, or
+         * is an L2VNI's.
          */
         bool protection_decap_refused(
             _In_ const SharedEncapKey& key,

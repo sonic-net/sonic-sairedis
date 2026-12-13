@@ -2372,14 +2372,15 @@ TunnelManager::protection_decap_refused(
 {
     SWSS_LOG_ENTER();
 
-    // as in acquire_protection_vxlan_tunnel
-    auto shared_it = m_shared_encap_tunnels.find(key);
+    // as in acquire_protection_vxlan_tunnel, which takes the current port
+    const SharedEncapKey now{key.endpoint, m_vxlan_port, m_vxlan_port};
+    auto shared_it = m_shared_encap_tunnels.find(now);
     if (shared_it != m_shared_encap_tunnels.end() && !shared_it->second.decap_owners.empty()) {
         const auto& vrf = shared_it->second.tunnel_data.ip_vrf;
         return vrf && vrf->m_obj_id != vr_oid;
     }
-    auto l2_it = m_l2_tunnel_map.find(key.endpoint);
-    return l2_it != m_l2_tunnel_map.end() && l2_it->second.data.vxlan_port == key.dst_port;
+    auto l2_it = m_l2_tunnel_map.find(now.endpoint);
+    return l2_it != m_l2_tunnel_map.end() && l2_it->second.data.vxlan_port == now.dst_port;
 }
 
 sai_status_t
