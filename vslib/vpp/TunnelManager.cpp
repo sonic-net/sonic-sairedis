@@ -2089,6 +2089,21 @@ TunnelManager::acquire_protection_vxlan_tunnel(
     // the key the caller waits on when this refuses it
     out.key = key;
 
+    // After a VXLAN port change, the protection paths that had the tunnel at
+    // the old port take it first at the new one: a path into another VRF
+    // waits for the decap they hold there to go, which their sync releases
+    auto held_off = [&]() {
+        SharedEncapKey other;
+        if (!protection_decap_at_another_port(key, vr_oid, &other)) {
+            return false;
+        }
+        SWSS_LOG_NOTICE("VXLAN tunnel VNI %u at UDP port %u waits for the protection paths "
+                        "that decapsulate it into another VRF at port %u",
+                        vni, key.dst_port, other.dst_port);
+        out.key = other;
+        return true;
+    };
+
     if (shared_it == m_shared_encap_tunnels.end()) {
         // VPP would refuse a second tunnel for the key of an L2VNI's own
         const L2Tunnel* l2 = l2_tunnel_of(key);
@@ -2096,6 +2111,9 @@ TunnelManager::acquire_protection_vxlan_tunnel(
             SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
                            "it cannot be a protection path into a VRF",
                            l2->data.sw_if_index, vni);
+            return SAI_STATUS_OBJECT_IN_USE;
+        }
+        if (held_off()) {
             return SAI_STATUS_OBJECT_IN_USE;
         }
 
@@ -2191,6 +2209,9 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                     SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
                                    "it cannot be a protection path into a VRF",
                                    shared.tunnel_data.sw_if_index, vni);
+                    return SAI_STATUS_OBJECT_IN_USE;
+                }
+                if (held_off()) {
                     return SAI_STATUS_OBJECT_IN_USE;
                 }
                 // Next hops that only send created the tunnel without
@@ -2380,7 +2401,40 @@ TunnelManager::protection_decap_refused(
         return vrf && vrf->m_obj_id != vr_oid;
     }
     auto l2_it = m_l2_tunnel_map.find(now.endpoint);
-    return l2_it != m_l2_tunnel_map.end() && l2_it->second.data.vxlan_port == now.dst_port;
+    if (l2_it != m_l2_tunnel_map.end() && l2_it->second.data.vxlan_port == now.dst_port) {
+        return true;
+    }
+    return protection_decap_at_another_port(now, vr_oid, nullptr);
+}
+
+bool
+TunnelManager::protection_decap_at_another_port(
+    _In_ const SharedEncapKey& key,
+    _In_ sai_object_id_t vr_oid,
+    _Out_ SharedEncapKey* other) const
+{
+    SWSS_LOG_ENTER();
+
+    // The map sorts by endpoint first, so the tunnels to it at every port
+    // follow its key at port 0
+    for (auto it = m_shared_encap_tunnels.lower_bound(SharedEncapKey{key.endpoint, 0, 0});
+         it != m_shared_encap_tunnels.end() && it->first.endpoint == key.endpoint; ++it) {
+        const SharedVxlanEncapTunnel& shared = it->second;
+        const auto& vrf = shared.tunnel_data.ip_vrf;
+        if (it->first == key || shared.decap_owners.empty() || !vrf || vrf->m_obj_id == vr_oid) {
+            continue;
+        }
+        // a route next hop's decap stays at its port, so it holds nothing off
+        if (!std::all_of(shared.decap_owners.begin(), shared.decap_owners.end(),
+                [&shared](sai_object_id_t owner) { return shared.protection_owners.count(owner) != 0; })) {
+            continue;
+        }
+        if (other) {
+            *other = it->first;
+        }
+        return true;
+    }
+    return false;
 }
 
 sai_status_t

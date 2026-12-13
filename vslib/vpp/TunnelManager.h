@@ -419,7 +419,11 @@ namespace saivs
          *         is waited for; SAI_STATUS_OBJECT_IN_USE when the tunnel
          *         already decapsulates into another VRF, or an L2VNI holds
          *         it, which only a SAI change clears (@p out.key is then the
-         *         tunnel's key); another error status on failure.
+         *         tunnel's key), or when it has no decap and only protection
+         *         paths decapsulate the tunnel to that peer and VNI at another
+         *         VXLAN port into another VRF, which waits for their sync to
+         *         release it (@p out.key is then that tunnel's key); another
+         *         error status on failure.
          */
         sai_status_t acquire_protection_vxlan_tunnel(
             _In_ sai_object_id_t nexthop_oid,
@@ -439,12 +443,23 @@ namespace saivs
         /**
          * @brief Whether acquire_protection_vxlan_tunnel refuses the tunnel
          * to the endpoint of @p key, at the current VXLAN port, in @p vr_oid
-         * as SAI_STATUS_OBJECT_IN_USE: it decapsulates into another VRF, or
-         * is an L2VNI's.
+         * as SAI_STATUS_OBJECT_IN_USE: it decapsulates into another VRF, is
+         * an L2VNI's, or waits for the protection paths that decapsulate it
+         * into another VRF at another port.
          */
         bool protection_decap_refused(
             _In_ const SharedEncapKey& key,
             _In_ sai_object_id_t vr_oid) const;
+
+        /**
+         * @brief Whether a tunnel to the endpoint of @p key at another VXLAN
+         * port decapsulates into a VRF other than @p vr_oid for protection
+         * paths alone; @p other, if given, is set to its key.
+         */
+        bool protection_decap_at_another_port(
+            _In_ const SharedEncapKey& key,
+            _In_ sai_object_id_t vr_oid,
+            _Out_ SharedEncapKey* other) const;
 
         /**
          * @brief Inner source MAC of VXLAN traffic routed in @p vr_oid: the

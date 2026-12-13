@@ -15958,6 +15958,79 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionTakesTheTunnelsOfANewVxlanPor
 }
 
 /*
+ * The bridge port that has a tunnel at the old VXLAN port keeps it at the new
+ * one, though a bridge port that left it out for another VRF re-syncs first:
+ * that one waits until the owner gives back the old tunnel, then leaves out
+ * the new one.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, OwnerKeepsItsTunnelAcrossAVxlanPortChange)
+{
+    createEncapMapEntry(m_vrB, 1000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 1000));
+
+    auto bare = [this](const std::string& name, const std::string& alias, uint32_t lane) {
+        auto port = registerPort(name, alias, lane);
+        auto id = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+        auto attrs = bridgePortAttrs(port);
+
+        EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(id), m_switchId,
+                    static_cast<uint32_t>(attrs.size()), attrs.data()));
+
+        return id;
+    };
+
+    // the waiter re-syncs first
+    auto waiterBp = bare("bobm3", "Ethernet12", 12);
+    auto ownerBp = bare("bobm2", "Ethernet8", 8);
+
+    ASSERT_LT(waiterBp, ownerBp);
+
+    addVlanMember(createRoutedVlan(m_vrB, 200), ownerBp);
+
+    auto shared = createProtectionNexthop("10.0.0.2");
+    auto owner = createGroup();
+
+    addGroupMember(owner, shared);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(owner, ownerBp));
+    ASSERT_NE(nullptr, vppEntry(8));
+    ASSERT_EQ(1u, vppEntry(8)->members.size());
+
+    auto waiter = createGroup();
+
+    addGroupMember(waiter, createProtectionNexthop("10.0.0.3"));
+    addGroupMember(waiter, shared);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(waiter, waiterBp));
+
+    addVlanMember(createRoutedVlan(m_vrA, 300), waiterBp);
+    ASSERT_NE(nullptr, vppEntry(12));
+    ASSERT_EQ(1u, vppEntry(12)->members.size());
+    ASSERT_EQ(1u, m_sw->m_bp_protection.at(waiterBp).left_out.size());
+
+    sai_attribute_t vxlanPort;
+
+    vxlanPort.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    vxlanPort.value.u16 = 4790;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &vxlanPort));
+
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_EQ(1u, vppEntry(8)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(ownerBp).synced);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(ownerBp).left_out.empty());
+
+    ASSERT_NE(nullptr, vppEntry(12));
+    EXPECT_EQ(1u, vppEntry(12)->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(waiterBp).synced);
+    EXPECT_EQ(1u, m_sw->m_bp_protection.at(waiterBp).left_out.size());
+
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+    EXPECT_EQ(1u, vppMock().activeVxlanTunnels.count("10.0.0.1|10.0.0.2|4790|4790|1000"));
+    EXPECT_EQ(1u, vppMock().activeVxlanTunnels.count("10.0.0.1|10.0.0.3|4790|4790|1000"));
+}
+
+/*
  * A group without room waits for one of its members to be left out. The
  * tunnels it would take are those of the VXLAN port at the time, so after the
  * port changes, a tunnel of the new port that goes into another VRF wakes it.
