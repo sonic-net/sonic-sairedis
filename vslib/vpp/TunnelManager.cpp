@@ -2298,6 +2298,10 @@ TunnelManager::release_protection_vxlan_tunnel(
     const bool last_decap = shared.decap_owners.size() == 1 &&
                             shared.decap_owners.count(nexthop_oid) != 0;
     const bool last_user = shared.owner_neighbors.empty() && shared.protection_owners.size() == 1;
+    // the paths held off at the current port wait for the last protection
+    // path of a tunnel at another port, whatever route next hops keep there
+    const SharedEncapKey current{key.endpoint, m_vxlan_port, m_vxlan_port};
+    const bool held_off_freed = shared.protection_owners.size() == 1 && !(key == current);
 
     // as in release_shared_vxlan_encap: the decap goes before the tunnel,
     // and comes back if the tunnel delete fails
@@ -2331,7 +2335,7 @@ TunnelManager::release_protection_vxlan_tunnel(
         m_shared_encap_tunnels.erase(shared_it);
         scope.commit();
         if (decap_freed) {
-            *decap_freed = last_decap;
+            *decap_freed = last_decap || held_off_freed;
         }
         return SAI_STATUS_SUCCESS;
     }
@@ -2382,7 +2386,7 @@ TunnelManager::release_protection_vxlan_tunnel(
     }
     scope.commit();
     if (decap_freed) {
-        *decap_freed = last_decap;
+        *decap_freed = last_decap || held_off_freed;
     }
     return SAI_STATUS_SUCCESS;
 }
@@ -2421,12 +2425,10 @@ TunnelManager::protection_decap_at_another_port(
          it != m_shared_encap_tunnels.end() && it->first.endpoint == key.endpoint; ++it) {
         const SharedVxlanEncapTunnel& shared = it->second;
         const auto& vrf = shared.tunnel_data.ip_vrf;
-        if (it->first == key || shared.decap_owners.empty() || !vrf || vrf->m_obj_id == vr_oid) {
-            continue;
-        }
-        // a route next hop's decap stays at its port, so it holds nothing off
-        if (!std::all_of(shared.decap_owners.begin(), shared.decap_owners.end(),
-                [&shared](sai_object_id_t owner) { return shared.protection_owners.count(owner) != 0; })) {
+        // A route next hop's decap stays at its port, so only the protection
+        // paths there, which re-sync onto the current port, hold a path off;
+        // every protection path decapsulates
+        if (it->first == key || shared.protection_owners.empty() || !vrf || vrf->m_obj_id == vr_oid) {
             continue;
         }
         if (other) {

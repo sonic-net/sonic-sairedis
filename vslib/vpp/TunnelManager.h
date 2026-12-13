@@ -419,9 +419,9 @@ namespace saivs
          *         is waited for; SAI_STATUS_OBJECT_IN_USE when the tunnel
          *         already decapsulates into another VRF, or an L2VNI holds
          *         it, which only a SAI change clears (@p out.key is then the
-         *         tunnel's key), or when it has no decap and only protection
-         *         paths decapsulate the tunnel to that peer and VNI at another
-         *         VXLAN port into another VRF, which waits for their sync to
+         *         tunnel's key), or when it has no decap and protection paths
+         *         decapsulate the tunnel to that peer and VNI at another VXLAN
+         *         port into another VRF, which waits for their syncs to
          *         release it (@p out.key is then that tunnel's key); another
          *         error status on failure.
          */
@@ -433,7 +433,9 @@ namespace saivs
         /**
          * @brief Drop a reference acquire_protection_vxlan_tunnel took; the
          * VPP tunnel goes once nothing uses it. @p decap_freed is set when
-         * the release took the tunnel's decapsulation into a VRF away.
+         * the release took the tunnel's decapsulation into a VRF away, or
+         * took the last protection path from a tunnel at a VXLAN port other
+         * than the current one, which no longer holds paths off.
          */
         sai_status_t release_protection_vxlan_tunnel(
             _In_ sai_object_id_t nexthop_oid,
@@ -454,7 +456,8 @@ namespace saivs
         /**
          * @brief Whether a tunnel to the endpoint of @p key at another VXLAN
          * port decapsulates into a VRF other than @p vr_oid for protection
-         * paths alone; @p other, if given, is set to its key.
+         * paths, whatever route next hops share it; @p other, if given, is
+         * set to its key.
          */
         bool protection_decap_at_another_port(
             _In_ const SharedEncapKey& key,
