@@ -389,7 +389,7 @@ struct VppMock
 
     /*
      * sonic-ext L2 protection: what VPP holds, by protected sw_if_index. A
-     * failing set or del changes nothing, unless l2ProtApplyOnFailure, as
+     * failing set or del changes nothing, unless the mock applies failures, as
      * when VPP applies a call whose reply times out. A del of an absent entry
      * returns -6 (NO_SUCH_ENTRY), as VPP does.
      */
@@ -419,12 +419,12 @@ struct VppMock
     int l2ProtSetResult = 0;
     int l2ProtDelResult = 0;
     bool l2ProtApplyOnFailure = false;
-    // the next sets, ahead of l2ProtSetResult: each a result and whether VPP applies it
+    // the next sets, ahead of the default set result: each a result and whether VPP applies it
     std::deque<std::pair<int, bool>> l2ProtSetScript;
     unsigned int l2ProtSetCalls = 0;
     unsigned int l2ProtDelCalls = 0;
     std::map<uint32_t, L2Protection> l2Prot;
-    // l2Prot as each interface joined a bridge domain, by interface name
+    // the entries as each interface joined a bridge domain, by interface name
     std::map<std::string, std::map<uint32_t, L2Protection>> l2ProtAtBridgeJoin;
 
     void reset();

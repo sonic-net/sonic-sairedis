@@ -1335,7 +1335,7 @@ int __wrap_vpp_add_node_next(const char *node_name, const char *next_name, uint3
     return 0;
 }
 
-// sonic-ext L2 protection: kept in vppMock().l2Prot, not in calls
+// sonic-ext L2 protection: kept in the mock's entries, not in calls
 bool __wrap_vpp_sonic_ext_l2_protection_supported()
 {
     SWSS_LOG_ENTER();

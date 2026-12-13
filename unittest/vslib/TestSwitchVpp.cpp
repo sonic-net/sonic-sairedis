@@ -9564,7 +9564,7 @@ TEST_F(SwitchVppBridgePortProtection, ChecksAndStateGoThroughDispatch)
  * Bridge port protection in VPP: a bridge port of a physical port, tagged in
  * VLAN 100, which is routed in virtual router A, whose L3VNI 1000 the tunnel
  * maps both ways. The group members are bridge-port next hops to remote VTEPs
- * over that tunnel. vppMock().l2Prot holds what VPP was given.
+ * over that tunnel. The mock keeps the entries VPP was given.
  */
 class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
 {
@@ -10534,7 +10534,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MembersFollowTheAttachedGroup)
 /*
  * A member is usable once its VRF's VNI decapsulates back into that VRF, and
  * stops being usable when that mapping goes. One added to the attached group
- * meanwhile waits too; it isn't refused.
+ * meanwhile waits too; it is not refused.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, MembersWaitForTheL3VniDecapMapping)
 {
@@ -11792,7 +11792,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovedMemberGivesBackItsKeyWhileAnothe
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
 }
 
-// the local VTEP of the waiting path of the link-th group of a chain
+// the local VTEP of the waiting path of the group at position link of a chain
 static std::string waitingVtep(
         int link)
 {
@@ -14002,7 +14002,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovingTheBridgePortThatPushedLastPush
  * VPP applies the push for a bridge port created with its group but fails
  * it, and fails the delete after it, which leaves an active entry for a
  * bridge port that is not. The next request, here another bridge port on
- * that port with no group, deletes it, so the port isn't left dropping its
+ * that port with no group, deletes it, so the port is not left dropping its
  * traffic.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedCreateLeftGoesAfterTheNextRequest)
@@ -14129,7 +14129,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, AVlanMemberWaitsForALeftEntryVppMayHold
  * VPP applies the push for a group set on a bridge port in protection mode
  * but fails it, and fails the delete after it: the bridge port is left with
  * no group but VPP with an active entry. The next request deletes it, so the
- * port isn't left dropping its traffic.
+ * port is not left dropping its traffic.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedGroupSetLeftGoesAfterTheNextRequest)
 {
@@ -14307,7 +14307,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LagBridgePortIsProtectedOnItsBond)
 }
 
 /*
- * Without the VPP node, or when VPP says it isn't supported, protection is
+ * Without the VPP node, or when VPP says it is not supported, protection is
  * NOT_SUPPORTED, and bridge-port groups are only advertised with the node.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, NotSupportedWithoutTheVppNode)
@@ -14900,7 +14900,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, AnUntaggedVlanOfAnotherVrfJoinsAsTheEnt
 
 /*
  * A tunnel VPP fails to delete is kept, and its release is retried on the
- * next one, so it isn't leaked.
+ * next one, so it is not leaked.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedTunnelReleaseIsRetried)
 {
@@ -17288,7 +17288,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MoveKeepsTheOldTunnelsUntilTheOldEntryG
 /*
  * Inside a request, a resync of every group waits for the request to end:
  * the tunnel references protection takes are kept apart from the request,
- * so they mustn't rely on what its rollback undoes.
+ * so they must not rely on what its rollback undoes.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, ResyncOfEveryGroupInARequestWaitsForItsEnd)
 {
