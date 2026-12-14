@@ -557,14 +557,14 @@ namespace saivs
             // tunnel; tunnel_data.ip_vrf only says where its decap BVI routes.
             bool any_vrf = false;
         };
-        sai_status_t recreate_vpp_vxlan_encap_with_decap_any(
+        sai_status_t recreate_vpp_vxlan_encap_with_l3_promisc(
             _Inout_ VxlanEncapEntry& entry,
-            _In_ bool decap_any);
+            _In_ bool l3_promisc);
         // Moves every next hop entry on one VXLAN tunnel to another
         void repoint_vxlan_encap_entries(
             _In_ uint32_t from_sw_if_index,
             _In_ uint32_t to_sw_if_index,
-            _In_ bool decap_any,
+            _In_ bool l3_promisc,
             _In_ bool has_encap_router_mac,
             _In_ const std::array<uint8_t, 6>& encap_router_mac);
         /*
@@ -629,9 +629,9 @@ namespace saivs
         // Whether a VXLAN tunnel of an L3 next hop, an L2VNI or a decap term
         // has the key VPP gives a tunnel from src_ip to dst_ip with vni on
         // the UDP port: VPP's IPv4 key has the local address, its IPv6 key
-        // does not. An IPv6 decap_any tunnel also has the key of a tunnel to
-        // its local address, that of its source-independent decap entry,
-        // unless exact_only.
+        // does not. An IPv6 decap term also has the key of a tunnel to its
+        // local address, that of its source-independent decap entry, unless
+        // exact_only.
         bool vxlan_tunnel_key_held(
             _In_ const sai_ip_address_t& src_ip,
             _In_ const sai_ip_address_t& dst_ip,
@@ -639,8 +639,8 @@ namespace saivs
             _In_ uint16_t port,
             _In_ bool exact_only = false) const;
 
-        // Whether the source-independent decap entry of an IPv6 decap_any
-        // tunnel from local would take the key of a tunnel held here to
+        // Whether the source-independent decap entry of an IPv6 decap term
+        // from local would take the key of a tunnel held here to
         // local: VPP adds that entry over the tunnel's, and deleting either
         // tunnel would then delete the other's. Logs and waits for that key.
         bool decap_any_would_replace_held_key(
@@ -650,8 +650,8 @@ namespace saivs
 
         // VPP's key of a VXLAN tunnel: the local address (IPv4 only), the
         // remote, the VNI and the UDP port. The source-independent decap
-        // entry of a decap_any tunnel has the key of a tunnel to its local
-        // address (IPv6) or from it to 0.0.0.0 (IPv4).
+        // entry of a decap_any tunnel, a decap term, has the key of a tunnel
+        // to its local address (IPv6) or from it to 0.0.0.0 (IPv4).
         using VxlanVppKey = std::tuple<std::string, std::string, uint32_t, uint16_t>;
 
         static VxlanVppKey vxlan_vpp_key(
@@ -667,10 +667,9 @@ namespace saivs
             _In_ uint32_t vni,
             _In_ uint16_t port);
 
-        // Whether a decap_any tunnel VPP has for a next hop or a decap term,
-        // other than the one with sw_if_index, has the key of the
-        // source-independent decap entry of req's: VPP hands the entry from
-        // one to the other when either comes or goes.
+        // Whether a decap term VPP has, other than the one with sw_if_index,
+        // has the key of the source-independent decap entry of req's: VPP
+        // hands the entry from one to the other when either comes or goes.
         bool decap_any_entry_shared(
             _In_ const vpp_vxlan_tunnel_t& req,
             _In_ uint32_t sw_if_index) const;
@@ -821,7 +820,7 @@ namespace saivs
 
         /*
          * Decapsulate into ip_vrf from the tunnel of one next hop's entry
-         * that names its VNI, enabling decap_any first on a P2MP one. A
+         * that names its VNI, enabling l3_promisc first on a P2MP one. A
          * failure leaves the entry and its tunnel as they were.
          */
         sai_status_t attach_nexthop_vxlan_decap(
@@ -842,10 +841,10 @@ namespace saivs
 
         /*
          * Once nothing decapsulates from the shared tunnel at key, recreate
-         * it without decap_any: VPP reads decap_any only when it creates a
+         * it without l3_promisc: VPP reads l3_promisc only when it creates a
          * tunnel, and an L2VNI can share one only without it.
          */
-        void clear_shared_vxlan_decap_any(
+        void clear_shared_vxlan_l3_promisc(
                         _In_ const SharedEncapKey& key);
 
         void remove_nexthop_vxlan_decap_for_map_entry(

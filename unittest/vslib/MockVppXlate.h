@@ -339,8 +339,8 @@ struct VppMock
     std::set<std::string> vxlanTunnelDelFailKeys;
     // the next vpp_vxlan_tunnel_add_del adds that fail, changing nothing
     unsigned int vxlanTunnelAddFailures = 0;
-    // the decap_any of each add that failed so, in order
-    std::vector<bool> failedVxlanTunnelAddDecapAny;
+    // the l3_promisc of each add that failed so, in order
+    std::vector<bool> failedVxlanTunnelAddL3Promisc;
     // with modelVxlanTunnelKeys, local addresses whose next add creates the
     // tunnel but loses the reply
     std::set<std::string> vxlanTunnelAddReplyLostSrcs;
@@ -362,7 +362,8 @@ struct VppMock
      * When true, vpp_vxlan_tunnel_add_del keeps VPP's VXLAN tunnel key table,
      * vxlanTunnelKey() -> sw_if_index. Patch 0017 also keys the
      * source-independent entry of a decap_any tunnel there,
-     * vxlanWildcardKey(). An add whose key is there fails; a delete removes
+     * vxlanWildcardKey(), but not of one that is only l3_promisc. An add
+     * whose key is there fails; a delete removes
      * the tunnel its key leads to, which need not be the one asked for, and
      * re-points the source-independent entry at another decap_any tunnel
      * from the same local address, VNI and UDP port.
@@ -375,6 +376,8 @@ struct VppMock
         uint32_t vni = 0;
         bool decapAny = false;
         uint16_t port = 4789;
+        // L3-promiscuous receive without the source-independent entry
+        bool l3Promisc = false;
     };
     std::map<uint32_t, VxlanTunnel> vxlanTunnels;
     std::map<std::string, uint32_t> vxlanTunnelKeys;

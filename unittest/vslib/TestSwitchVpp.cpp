@@ -127,6 +127,7 @@ namespace
     // destination address of each VXLAN tunnel the stub created, by sw_if_index
     std::map<uint32_t, std::string> g_vxlanTunnelDst;
     std::map<uint32_t, bool> g_vxlanTunnelDecapAny;
+    std::map<uint32_t, bool> g_vxlanTunnelL3Promisc;
     // results of the next VXLAN tunnel creates; a failed one creates nothing
     std::vector<int> g_vxlanTunnelAddResults;
 
@@ -475,7 +476,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
     if (is_add && mock.vxlanTunnelAddFailures > 0)
     {
         mock.vxlanTunnelAddFailures--;
-        mock.failedVxlanTunnelAddDecapAny.push_back(tunnel->decap_any);
+        mock.failedVxlanTunnelAddL3Promisc.push_back(tunnel->l3_promisc);
         return -1;
     }
     if (!is_add && mock.vxlanTunnelDelFailKeys.count(delFailKey))
@@ -503,7 +504,9 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             *sw_if_index = g_nextSwIfIndex++;
             g_vxlanTunnelDst[*sw_if_index] = dst;
             g_vxlanTunnelDecapAny[*sw_if_index] = tunnel->decap_any;
-            mock.vxlanTunnels[*sw_if_index] = {src, dst, tunnel->vni, tunnel->decap_any, port};
+            g_vxlanTunnelL3Promisc[*sw_if_index] = tunnel->l3_promisc;
+            mock.vxlanTunnels[*sw_if_index] = {src, dst, tunnel->vni, tunnel->decap_any, port,
+                                               tunnel->l3_promisc};
             mock.vxlanTunnelKeys[vppKey] = *sw_if_index;
             if (tunnel->decap_any)
             {
@@ -575,6 +578,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
         *sw_if_index = g_nextSwIfIndex++;
         g_vxlanTunnelDst[*sw_if_index] = dst;
         g_vxlanTunnelDecapAny[*sw_if_index] = tunnel->decap_any;
+        g_vxlanTunnelL3Promisc[*sw_if_index] = tunnel->l3_promisc;
         vppMock().activeVxlanTunnels.insert(key);
     }
     else
@@ -4628,6 +4632,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             vppMock().fibRoutePaths.clear();
             g_nextSwIfIndex = 100;
             g_vxlanTunnelDecapAny.clear();
+            g_vxlanTunnelL3Promisc.clear();
             g_vxlanTunnelAddResults.clear();
         }
 
@@ -5082,7 +5087,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
             EXPECT_NE(~0u, tunnel);
-            EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+            EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
             return tunnel;
         }
 
@@ -5240,7 +5245,7 @@ TEST_F(SwitchVppTunnelNexthop, NexthopWithAVniDecapsulatesInTheVrfOfItsVni)
 
     ASSERT_EQ(1u, tunnels.size());
     EXPECT_EQ(2000u, tunnels[0].id);
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnels[0].sub_id));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(tunnels[0].sub_id));
 
     auto bvis = vppCallsTo("create_bvi_interface");
 
@@ -5271,7 +5276,7 @@ TEST_F(SwitchVppTunnelNexthop, NexthopWithAnUnmappedVniHasNoDecap)
     auto tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
 
     ASSERT_EQ(1u, tunnels.size());
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(tunnels[0].sub_id));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(tunnels[0].sub_id));
     EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
 
     uint32_t sw_if_index = 0;
@@ -5380,7 +5385,7 @@ TEST_F(SwitchVppTunnelNexthop, DecapTermWithoutLocalReceiveLeavesNothingBehind)
 }
 
 /*
- * A late decap that fails after its tunnel was recreated with decap_any fails
+ * A late decap that fails after its tunnel was recreated L3-promiscuous fails
  * the map entry, gets the tunnel recreated as it was, and the next hop's
  * routes rebound to it.
  */
@@ -5406,13 +5411,13 @@ TEST_F(SwitchVppTunnelNexthop, FailedLateDecapRestoresTheTunnel)
     ASSERT_EQ(4u, tunnels.size());
     EXPECT_FALSE(tunnels[0].flag);
     EXPECT_TRUE(tunnels[1].flag);
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnels[1].sub_id));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(tunnels[1].sub_id));
     EXPECT_FALSE(tunnels[2].flag);
     EXPECT_TRUE(tunnels[3].flag);
 
     const uint32_t restored_sw_if = tunnels[3].sub_id;
 
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(restored_sw_if));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(restored_sw_if));
 
     auto bvis = vppCallsTo("create_bvi_interface");
 
@@ -5423,7 +5428,7 @@ TEST_F(SwitchVppTunnelNexthop, FailedLateDecapRestoresTheTunnel)
 
     ASSERT_EQ(1u, entries.size());
     EXPECT_FALSE(entries[0].has_decap);
-    EXPECT_FALSE(entries[0].req.decap_any);
+    EXPECT_FALSE(entries[0].req.l3_promisc);
     EXPECT_EQ(nullptr, entries[0].tunnel_data.ip_vrf);
     EXPECT_EQ(restored_sw_if, entries[0].tunnel_data.sw_if_index);
 
@@ -5444,7 +5449,7 @@ TEST_F(SwitchVppTunnelNexthop, TunnelMapEntryArrivingAfterNexthopInstallsDecap)
     uint32_t initial_sw_if = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, initial_sw_if));
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(initial_sw_if));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(initial_sw_if));
 
     vppMock().calls.clear();
 
@@ -5461,7 +5466,7 @@ TEST_F(SwitchVppTunnelNexthop, TunnelMapEntryArrivingAfterNexthopInstallsDecap)
     uint32_t recreated_sw_if = tunnels[1].sub_id;
 
     EXPECT_NE(initial_sw_if, recreated_sw_if);
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(recreated_sw_if));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(recreated_sw_if));
 
     auto bvis = vppCallsTo("create_bvi_interface");
 
@@ -5507,7 +5512,7 @@ TEST_F(SwitchVppTunnelNexthop, TunnelMapEntryArrivingAfterNexthopInstallsDecap)
     uint32_t reverted_sw_if = tunnels[1].sub_id;
 
     EXPECT_NE(recreated_sw_if, reverted_sw_if);
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(reverted_sw_if));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(reverted_sw_if));
 
     vppMock().calls.clear();
 
@@ -5531,7 +5536,7 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
     uint32_t initial_sw_if = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, initial_sw_if));
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(initial_sw_if));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(initial_sw_if));
 
     vppMock().calls.clear();
 
@@ -5543,7 +5548,7 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, recreated_sw_if));
     EXPECT_NE(initial_sw_if, recreated_sw_if);
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(recreated_sw_if));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(recreated_sw_if));
 
     auto bvis = vppCallsTo("create_bvi_interface");
 
@@ -5582,7 +5587,7 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
     EXPECT_TRUE(vppCallsTo("delete_bvi_interface", nhBvi).empty());
     EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface", termBvi).size());
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(recreated_sw_if));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(recreated_sw_if));
 
     vppMock().calls.clear();
 
@@ -5593,17 +5598,16 @@ TEST_F(SwitchVppTunnelNexthop, DecapMapEntryArrivingAfterNexthopInstallsDecap)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, reverted_sw_if));
     EXPECT_NE(recreated_sw_if, reverted_sw_if);
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(reverted_sw_if));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(reverted_sw_if));
 }
 
 /*
- * The decap term of an L3VNI and the decap_any tunnel of an EVPN next hop
- * with that VNI come from the same VTEP. Patch 0017 keys the
- * source-independent decap entry of a decap_any tunnel on (VTEP, 0.0.0.0,
- * VNI), so a term to 0.0.0.0 has that key as its own, and VPP would refuse
- * the term once the next hop's tunnel is there.
+ * The decap term of an L3VNI and the tunnel of an EVPN next hop with that VNI
+ * come from the same VTEP. The next hop's tunnel is L3-promiscuous only, so
+ * it keeps its exact key and the term alone has the VNI's source-independent
+ * decap entry.
  */
-TEST_F(SwitchVppTunnelNexthop, DecapTermInstallsAfterADecapAnyNexthopTunnelOfItsVni)
+TEST_F(SwitchVppTunnelNexthop, DecapTermInstallsAfterANexthopTunnelOfItsVni)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -5614,7 +5618,7 @@ TEST_F(SwitchVppTunnelNexthop, DecapTermInstallsAfterADecapAnyNexthopTunnelOfIts
     uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, nhTunnel);
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).l3Promisc);
 
     sai_object_id_t decapEntry = SAI_NULL_OBJECT_ID;
     uint32_t term;
@@ -5650,11 +5654,11 @@ TEST_F(SwitchVppTunnelNexthop, DecapTermInstallsAfterADecapAnyNexthopTunnelOfIts
 }
 
 /*
- * The other order: a decap_any next-hop tunnel added after the term takes
- * over the source-independent key. With the term to 0.0.0.0, removing the
- * term looked that key up and deleted the next hop's tunnel instead.
+ * The other order: a next-hop tunnel added after the term leaves the term
+ * the source-independent decap entry, and removing the term keeps the next
+ * hop's tunnel, which never takes that entry.
  */
-TEST_F(SwitchVppTunnelNexthop, RemovingDecapTermKeepsADecapAnyNexthopTunnelOfItsVni)
+TEST_F(SwitchVppTunnelNexthop, RemovingDecapTermKeepsANexthopTunnelOfItsVni)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -5671,7 +5675,9 @@ TEST_F(SwitchVppTunnelNexthop, RemovingDecapTermKeepsADecapAnyNexthopTunnelOfIts
     uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, nhTunnel);
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).l3Promisc);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+    EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
 
     vppMock().deletedVxlanTunnels.clear();
 
@@ -5679,7 +5685,7 @@ TEST_F(SwitchVppTunnelNexthop, RemovingDecapTermKeepsADecapAnyNexthopTunnelOfIts
     EXPECT_EQ(std::vector<uint32_t>{term}, vppMock().deletedVxlanTunnels);
     EXPECT_EQ(1u, vppMock().vxlanTunnels.count(nhTunnel));
     EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 2000));
-    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+    EXPECT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
 }
 
 /*
@@ -6038,7 +6044,7 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyDeletesTheTunnel)
     sai_object_id_t nh;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).l3Promisc);
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
     EXPECT_EQ(retried, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 2000));
     EXPECT_EQ(retried, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
@@ -6179,7 +6185,7 @@ TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermLeavesATunnelWithTheKeyOfItsPlacehol
     const uint32_t nhTunnel = vxlanTunnelTo(peer);
 
     ASSERT_NE(~0u, nhTunnel);
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).l3Promisc);
 
     const std::string route = createIpv4Route(m_vrA, "192.0.2.0", "255.255.255.0", nh);
     const auto routeKey = std::make_pair(tableOf(m_vrA), std::string("192.0.2.0/24"));
@@ -6418,12 +6424,13 @@ TEST_F(SwitchVppTunnelNexthop, NexthopToThePlaceholderOfAnIpv4DecapTermFails)
 }
 
 /*
- * VPP keys the source-independent decap entry of an IPv6 decap_any tunnel like
- * a tunnel to its local address, and refuses a tunnel to that address for the
+ * VPP keys the source-independent decap entry of an IPv6 decap term like a
+ * tunnel to its local address, and refuses a tunnel to that address for the
  * VNI from another local VTEP. If the refusal is lost, the next hop leaves the
- * decap_any tunnel alone, whether a route next hop's or a decap term's.
+ * term alone. A route next hop's tunnel is only L3-promiscuous, so it has no
+ * such entry and a next hop to its VTEP gets a tunnel.
  */
-TEST_F(SwitchVppTunnelNexthop, Ipv6NexthopToTheVtepOfADecapAnyTunnelFails)
+TEST_F(SwitchVppTunnelNexthop, Ipv6NexthopToTheVtepOfADecapTermFails)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -6448,16 +6455,28 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6NexthopToTheVtepOfADecapAnyTunnelFails)
                     holder = kv.first;
                 }
             }
+            ASSERT_NE(~0u, holder);
+            ASSERT_TRUE(vppMock().vxlanTunnels.at(holder).decapAny);
+            ASSERT_EQ(holder, vppMock().vxlanDecapLookup(vtepB, "2001:db8:9::9", 2000));
         }
         else
         {
             ASSERT_EQ(SAI_STATUS_SUCCESS,
                       createIpv6Nexthop(2000, held, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
             holder = vxlanTunnelTo("2001:db8:9::2");
+            ASSERT_NE(~0u, holder);
+            ASSERT_TRUE(vppMock().vxlanTunnels.at(holder).l3Promisc);
+            EXPECT_EQ(~0u, vppMock().vxlanDecapLookup(vtepB, "2001:db8:9::9", 2000));
+
+            sai_object_id_t nh;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, createIpv6Nexthop(2000, nh, tunnelA, vtepB.c_str(), REMOTE_ROUTER_MAC));
+            EXPECT_NE(~0u, vxlanTunnelTo(vtepB));
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(held)));
+            EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+            continue;
         }
-        ASSERT_NE(~0u, holder);
-        ASSERT_TRUE(vppMock().vxlanTunnels.at(holder).decapAny);
-        ASSERT_EQ(holder, vppMock().vxlanDecapLookup(vtepB, "2001:db8:9::9", 2000));
 
         for (bool lost : {false, true})
         {
@@ -6479,8 +6498,7 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6NexthopToTheVtepOfADecapAnyTunnelFails)
 
         vppMock().refusedVxlanTunnelAdds = 0;
         ASSERT_EQ(SAI_STATUS_SUCCESS,
-                  m_sw->remove(term ? SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY : SAI_OBJECT_TYPE_NEXT_HOP,
-                               sai_serialize_object_id(held)));
+                  m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(held)));
         EXPECT_EQ(0u, vppMock().vxlanTunnels.count(holder));
     }
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
@@ -6560,7 +6578,7 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv6TunnelAddReplyToTheVtepOfASendingTunnelIs
     const uint32_t sending = vxlanTunnelTo("2001:db8:9::2");
 
     ASSERT_NE(~0u, sending);
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).l3Promisc);
 
     sai_object_id_t nhA;
 
@@ -6682,10 +6700,11 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6DecapTermWaitsForTheOutermostRequest)
 }
 
 /*
- * The same for a next hop's decap_any tunnel from that VTEP: the next hop
- * fails without asking VPP and can be made once the tunnel to the VTEP goes.
+ * A next hop's tunnel from that VTEP is only L3-promiscuous: it has no
+ * source-independent decap entry, so it does not take the key of the tunnel
+ * to the VTEP and VPP makes it right away.
  */
-TEST_F(SwitchVppTunnelNexthop, Ipv6DecapAnyNexthopFromTheVtepOfAnExactTunnelFails)
+TEST_F(SwitchVppTunnelNexthop, Ipv6NexthopFromTheVtepOfAnExactTunnelLeavesItsKey)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -6703,33 +6722,29 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6DecapAnyNexthopFromTheVtepOfAnExactTunnelFail
     sai_object_id_t nhB;
 
     vppMock().deletedVxlanTunnels.clear();
-    EXPECT_NE(SAI_STATUS_SUCCESS, createIpv6Nexthop(2000, nhB, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createIpv6Nexthop(2000, nhB, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
     EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
-    EXPECT_EQ(~0u, vxlanTunnelFrom("2001:db8:1:2::2"));
-    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at("*|2001:db8:1:2::2|2000"));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhA)));
-    EXPECT_EQ(std::vector<uint32_t>{toVtep}, vppMock().deletedVxlanTunnels);
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createIpv6Nexthop(2000, nhB, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
 
     const uint32_t tunnel = vxlanTunnelTo("2001:db8:9::2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
-    EXPECT_EQ(tunnel, vppMock().vxlanDecapLookup("2001:db8:1:2::2", "2001:db8:9::9", 2000));
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at("*|2001:db8:1:2::2|2000"));
+    EXPECT_EQ(tunnel, vppMock().vxlanDecapLookup("2001:db8:1:2::2", "2001:db8:9::2", 2000));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhB)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhA)));
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
 }
 
 /*
- * And for a next hop that would make a tunnel from that VTEP decap_any, which
- * a next hop with no VRF shares and VPP made without it: the tunnel stays as
- * it is until the tunnel to the VTEP goes.
+ * The same for a next hop that makes a sending tunnel from that VTEP, which
+ * a next hop with no VRF shares, L3-promiscuous: the tunnel is recreated with
+ * it right away, and the tunnel to the VTEP keeps its key.
  */
-TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelStaysSending)
+TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelGetsItsDecap)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -6744,7 +6759,7 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelStaysS
     const uint32_t sending = vxlanTunnelTo("2001:db8:9::2");
 
     ASSERT_NE(~0u, sending);
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).l3Promisc);
 
     sai_object_id_t nhA;
 
@@ -6757,35 +6772,29 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelStaysS
     sai_object_id_t nhB;
 
     vppMock().deletedVxlanTunnels.clear();
-    EXPECT_EQ(SAI_STATUS_FAILURE, createIpv6Nexthop(2000, nhB, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
-    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
-    ASSERT_EQ(1u, vppMock().vxlanTunnels.count(sending));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
-    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at("*|2001:db8:1:2::2|2000"));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhA)));
-    EXPECT_EQ(std::vector<uint32_t>{toVtep}, vppMock().deletedVxlanTunnels);
-
     ASSERT_EQ(SAI_STATUS_SUCCESS, createIpv6Nexthop(2000, nhB, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_EQ(std::vector<uint32_t>{sending}, vppMock().deletedVxlanTunnels);
 
     const uint32_t shared = vxlanTunnelTo("2001:db8:9::2");
 
     ASSERT_NE(~0u, shared);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(shared).decapAny);
-    EXPECT_EQ(shared, vppMock().vxlanDecapLookup("2001:db8:1:2::2", "2001:db8:9::9", 2000));
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(shared).l3Promisc);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(shared).decapAny);
+    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at("*|2001:db8:1:2::2|2000"));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhB)));
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(sendingNh)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhA)));
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
 }
 
 /*
- * A late VRF for the VNI of a sending next hop from that VTEP would make its
- * tunnel decap_any. The tunnel stays sending until the tunnel to the VTEP
- * goes, and then gets the decap, its route following it, with no other change.
+ * A late VRF for the VNI of a sending next hop from that VTEP gives its tunnel
+ * the decap right away, its route following it, and leaves the tunnel to the
+ * VTEP alone.
  */
-TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelGetsItsDecapWhenItGoes)
+TEST_F(SwitchVppTunnelNexthop, Ipv6LateVrfOfASendingTunnelFromTheVtepOfAnExactTunnelGivesItsDecap)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -6809,7 +6818,7 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelGetsIt
     const uint32_t sending = vxlanTunnelTo(peer);
 
     ASSERT_NE(~0u, sending);
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).l3Promisc);
 
     std::string route = createIpv4Route(m_vrA, "192.0.2.0", "255.255.255.0", nh);
     const auto routeKey = std::make_pair(tableOf(m_vrA), std::string("192.0.2.0/24"));
@@ -6819,23 +6828,18 @@ TEST_F(SwitchVppTunnelNexthop, Ipv6SendingTunnelFromTheVtepOfAnExactTunnelGetsIt
     vppMock().deletedVxlanTunnels.clear();
     createEncapMapEntry(createVr(), 4000);
     EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
-    ASSERT_EQ(1u, vppMock().vxlanTunnels.count(sending));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
-    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at(std::string("*|") + vtep + "|4000"));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(toVtepNh)));
-    EXPECT_EQ((std::vector<uint32_t>{toVtep, sending}), vppMock().deletedVxlanTunnels);
+    EXPECT_EQ(std::vector<uint32_t>{sending}, vppMock().deletedVxlanTunnels);
 
     const uint32_t decap = vxlanTunnelTo(peer);
 
     ASSERT_NE(~0u, decap);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(decap).decapAny);
-    EXPECT_EQ(decap, vppMock().vxlanDecapLookup(vtep, "2001:db8:9::9", 4000));
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(decap).l3Promisc);
+    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at(std::string("*|") + vtep + "|4000"));
     EXPECT_EQ((std::vector<uint32_t>{decap}), vppMock().fibRoutePaths.at(routeKey));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(toVtepNh)));
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
 }
 
@@ -6925,22 +6929,23 @@ TEST_F(SwitchVppTunnelNexthop, NexthopToAnUnspecifiedOrMulticastVtepFails)
 
 /*
  * VPP keys a tunnel on its UDP port too, so the source-independent entry of a
- * decap_any tunnel on 4789 is not the key of a tunnel to its VTEP on 4790.
- * When VPP makes the latter and loses the reply, the next hop deletes it and
- * leaves the decap_any tunnel.
+ * decap term on 4789 is not the key of a tunnel to its VTEP on 4790. When VPP
+ * makes the latter and loses the reply, the next hop deletes it and leaves
+ * the term.
  */
-TEST_F(SwitchVppTunnelNexthop, LostIpv6TunnelAddReplyOnAnotherPortLeavesTheDecapAnyTunnel)
+TEST_F(SwitchVppTunnelNexthop, LostIpv6TunnelAddReplyOnAnotherPortLeavesTheDecapTerm)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
     const sai_object_id_t tunnelA = createIpv6Vtep("2001:db8:1:2::1", false);
-    const sai_object_id_t tunnelB = createIpv6Vtep("2001:db8:1:2::2", false);
 
-    sai_object_id_t nhB;
+    createIpv6Vtep("2001:db8:1:2::2", true);
 
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createIpv6Nexthop(2000, nhB, tunnelB, "2001:db8:9::2", REMOTE_ROUTER_MAC));
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
 
-    const uint32_t decapAny = vxlanTunnelTo("2001:db8:9::2");
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    const uint32_t decapAny = vxlanTunnelFrom("2001:db8:1:2::2");
 
     ASSERT_NE(~0u, decapAny);
     ASSERT_TRUE(vppMock().vxlanTunnels.at(decapAny).decapAny);
@@ -6953,6 +6958,7 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv6TunnelAddReplyOnAnotherPortLeavesTheDecap
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &port));
 
     sai_object_id_t nhA;
+    const size_t tunnels = vppMock().vxlanTunnels.size();
 
     vppMock().deletedVxlanTunnels.clear();
     vppMock().vxlanTunnelAddReplyLostSrcs.insert("2001:db8:1:2::1");
@@ -6962,12 +6968,12 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv6TunnelAddReplyOnAnotherPortLeavesTheDecap
     ASSERT_EQ(1u, vppMock().deletedVxlanTunnels.size());
     EXPECT_NE(decapAny, vppMock().deletedVxlanTunnels[0]);
     EXPECT_EQ(~0u, vxlanTunnelTo("2001:db8:1:2::2"));
-    EXPECT_EQ(1u, vppMock().vxlanTunnels.size());
+    EXPECT_EQ(tunnels, vppMock().vxlanTunnels.size());
     EXPECT_EQ(decapAny, vppMock().vxlanDecapLookup("2001:db8:1:2::2", "2001:db8:9::9", 2000));
 
     port.value.u16 = 4789;
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &port));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhB)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
 }
 
@@ -7019,11 +7025,11 @@ TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermGoesAfterTheVxlanPortChanges)
 }
 
 /*
- * A decap_any next-hop tunnel of the VNI holds the source-independent entry
- * when VPP creates an IPv4 term's tunnel and loses the reply. The term deletes
- * its tunnel by key, and the entry goes back to the next hop's tunnel.
+ * VPP creates an IPv4 term's tunnel and loses the reply. The term deletes its
+ * tunnel by key and leaves the next-hop tunnel of the VNI, which never has
+ * the source-independent entry.
  */
-TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyGivesTheWildcardBack)
+TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyLeavesTheNexthopTunnel)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -7034,8 +7040,8 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyGivesTheWildcardBack)
     const uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, nhTunnel);
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
-    ASSERT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).l3Promisc);
+    ASSERT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
 
     sai_object_id_t entry = SAI_NULL_OBJECT_ID;
 
@@ -7048,16 +7054,15 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyGivesTheWildcardBack)
     EXPECT_NE(nhTunnel, vppMock().deletedVxlanTunnels[0]);
     EXPECT_EQ(1u, vppMock().vxlanTunnels.size());
     EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 2000));
-    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+    EXPECT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
 }
 
 /*
- * VPP creates the decap_any tunnel of a route next hop and loses the reply.
- * The tunnel would take the source-independent decap entry of the VNI from
- * its IPv4 decap term: the next hop deletes it by its key, the entry goes
- * back to the term, and the next hop can be made again.
+ * VPP creates the tunnel of a route next hop and loses the reply. The next
+ * hop deletes it by its key, the IPv4 decap term of the VNI keeps the
+ * source-independent decap entry, and the next hop can be made again.
  */
-TEST_F(SwitchVppTunnelNexthop, LostNexthopTunnelAddReplyGivesTheWildcardBack)
+TEST_F(SwitchVppTunnelNexthop, LostNexthopTunnelAddReplyLeavesTheDecapTerm)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -7086,7 +7091,7 @@ TEST_F(SwitchVppTunnelNexthop, LostNexthopTunnelAddReplyGivesTheWildcardBack)
     const uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, nhTunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).l3Promisc);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
     EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
@@ -7347,8 +7352,7 @@ TEST_F(SwitchVppTunnelNexthop, LostGuardBindReplyUnbindsBeforeTheTableGoes)
 /*
  * A guard bind VPP refuses changes nothing, so the rollback deletes the table
  * and the tunnel without an unbind, which VPP could fail, keeping the tunnel.
- * The VNI's source-independent entry goes back to the next hop's tunnel that
- * held it.
+ * The next hop's tunnel of the VNI stays.
  */
 TEST_F(SwitchVppTunnelNexthop, RefusedGuardBindTakesTheTermTunnelWithoutAnUnbind)
 {
@@ -7361,7 +7365,7 @@ TEST_F(SwitchVppTunnelNexthop, RefusedGuardBindTakesTheTermTunnelWithoutAnUnbind
     const uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, nhTunnel);
-    ASSERT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+    ASSERT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
 
     const size_t tables = g_tables.size();
     sai_object_id_t entry = SAI_NULL_OBJECT_ID;
@@ -7378,7 +7382,8 @@ TEST_F(SwitchVppTunnelNexthop, RefusedGuardBindTakesTheTermTunnelWithoutAnUnbind
     EXPECT_EQ(~0u, term);
     EXPECT_EQ(1u, vppMock().deletedVxlanTunnels.size());
     EXPECT_EQ(tables, g_tables.size());
-    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+    EXPECT_EQ(1u, vppMock().vxlanTunnels.count(nhTunnel));
+    EXPECT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
 
     // the ID went back with the tunnel
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
@@ -7830,7 +7835,7 @@ TEST_F(SwitchVppTunnelNexthop, L2VniCannotShareTheTunnelOfAnL3NexthopThatDecapsu
     EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, mapL2Vni("10.0.0.2", 2000, 300, l2Entry));
     EXPECT_TRUE(bridgingOf(tunnel).empty());
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 }
 
 /*
@@ -7853,7 +7858,7 @@ TEST_F(SwitchVppTunnelNexthop, VrfMapLeavesATunnelSharedWithAnL2VniInItsVlan)
     EXPECT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 4000));
     EXPECT_EQ(0, std::count(vppMock().deletedVxlanTunnels.begin(),
                             vppMock().deletedVxlanTunnels.end(), tunnel));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
     EXPECT_TRUE(bridgingOf(tunnel).empty());
 
     vppMock().calls.clear();
@@ -7861,15 +7866,17 @@ TEST_F(SwitchVppTunnelNexthop, VrfMapLeavesATunnelSharedWithAnL2VniInItsVlan)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry)));
 
-    // the P2MP next hop's tunnel is recreated to decapsulate from any source
+    // the P2MP next hop's tunnel is recreated L3-promiscuous, and the VNI's
+    // decap term still has what other VTEPs send
     EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
 
     uint32_t vrfTunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, vrfTunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(vrfTunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vrfTunnel).l3Promisc);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(vrfTunnel).decapAny);
     EXPECT_EQ(vrfTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 4000));
-    EXPECT_EQ(vrfTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 4000));
+    EXPECT_NE(vrfTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 4000));
 
     uint32_t sw_if_index = ~0u;
 
@@ -7953,17 +7960,17 @@ TEST_F(SwitchVppTunnelNexthop, VrfNexthopCannotTakeATunnelSharedWithAnL2Vni)
     EXPECT_EQ(SAI_STATUS_FAILURE,
             m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh3), m_switchId, 4, attrs));
 
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
     EXPECT_TRUE(bridgingOf(tunnel).empty());
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 }
 
 /*
  * Next hops that only send keep the tunnel when the last one that
- * decapsulates goes. The tunnel loses its decap_any with the decap, so an
- * L2VNI can take it, and gets it back with the next decap.
+ * decapsulates goes. The tunnel loses its L3-promiscuous receive with the
+ * decap, so an L2VNI can take it, and gets it back with the next decap.
  */
-TEST_F(SwitchVppTunnelNexthop, TunnelLosesDecapAnyWithItsLastDecap)
+TEST_F(SwitchVppTunnelNexthop, TunnelLosesL3PromiscWithItsLastDecap)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -7976,7 +7983,7 @@ TEST_F(SwitchVppTunnelNexthop, TunnelLosesDecapAnyWithItsLastDecap)
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     sai_object_id_t sendNh;
 
@@ -7996,7 +8003,7 @@ TEST_F(SwitchVppTunnelNexthop, TunnelLosesDecapAnyWithItsLastDecap)
         tunnel = vxlanTunnelTo("10.0.0.2");
 
         ASSERT_NE(~0u, tunnel);
-        EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+        EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
         uint32_t sw_if_index = ~0u;
 
@@ -8018,7 +8025,7 @@ TEST_F(SwitchVppTunnelNexthop, TunnelLosesDecapAnyWithItsLastDecap)
         tunnel = vxlanTunnelTo("10.0.0.2");
 
         ASSERT_NE(~0u, tunnel);
-        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
         EXPECT_EQ(tunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 2000));
 
         ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrA, sw_if_index));
@@ -8049,7 +8056,7 @@ TEST_F(SwitchVppTunnelNexthop, LateTunnelMapEntryRebindsDirectAndEcmpRoutesToRec
     uint32_t initial_sw_if = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, initial_sw_if));
-    ASSERT_FALSE(g_vxlanTunnelDecapAny.at(initial_sw_if));
+    ASSERT_FALSE(g_vxlanTunnelL3Promisc.at(initial_sw_if));
 
     std::string directRoute = createIpv4Route(m_vrA, "192.0.2.0", "255.255.255.0", nh);
 
@@ -8086,7 +8093,7 @@ TEST_F(SwitchVppTunnelNexthop, LateTunnelMapEntryRebindsDirectAndEcmpRoutesToRec
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, recreated_sw_if));
     EXPECT_NE(initial_sw_if, recreated_sw_if);
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(recreated_sw_if));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(recreated_sw_if));
     EXPECT_EQ((std::vector<uint32_t>{recreated_sw_if}), vppMock().fibRoutePaths.at(directKey));
     EXPECT_EQ((std::vector<uint32_t>{recreated_sw_if}), vppMock().fibRoutePaths.at(ecmpKey));
 
@@ -8096,7 +8103,7 @@ TEST_F(SwitchVppTunnelNexthop, LateTunnelMapEntryRebindsDirectAndEcmpRoutesToRec
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, reverted_sw_if));
     EXPECT_NE(recreated_sw_if, reverted_sw_if);
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(reverted_sw_if));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(reverted_sw_if));
     EXPECT_EQ((std::vector<uint32_t>{reverted_sw_if}), vppMock().fibRoutePaths.at(directKey));
     EXPECT_EQ((std::vector<uint32_t>{reverted_sw_if}), vppMock().fibRoutePaths.at(ecmpKey));
 
@@ -8139,21 +8146,21 @@ TEST_F(SwitchVppTunnelNexthop, RecreatedSharedTunnelKeepsEachNexthopInnerMac)
     uint32_t tunnel = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(last, m_vrA, tunnel));
-    ASSERT_FALSE(g_vxlanTunnelDecapAny.at(tunnel));
+    ASSERT_FALSE(g_vxlanTunnelL3Promisc.at(tunnel));
 
     vppMock().calls.clear();
 
     sai_object_id_t mapEntry = createEncapMapEntry(m_vrB, 4000);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(last, m_vrA, tunnel));
-    ASSERT_TRUE(g_vxlanTunnelDecapAny.at(tunnel));
+    ASSERT_TRUE(g_vxlanTunnelL3Promisc.at(tunnel));
     expectActiveMac();
 
     vppMock().calls.clear();
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(mapEntry)));
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(last, m_vrA, tunnel));
-    ASSERT_FALSE(g_vxlanTunnelDecapAny.at(tunnel));
+    ASSERT_FALSE(g_vxlanTunnelL3Promisc.at(tunnel));
     expectActiveMac();
 }
 
@@ -8176,7 +8183,7 @@ TEST_F(SwitchVppTunnelNexthop, LateDecapIntoAnotherVrfOfASharedTunnelFails)
     uint32_t tunnel = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nhA, m_vrA, tunnel));
-    ASSERT_TRUE(g_vxlanTunnelDecapAny.at(tunnel));
+    ASSERT_TRUE(g_vxlanTunnelL3Promisc.at(tunnel));
 
     vppMock().calls.clear();
 
@@ -8189,7 +8196,7 @@ TEST_F(SwitchVppTunnelNexthop, LateDecapIntoAnotherVrfOfASharedTunnelFails)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nhA, m_vrA, after));
     EXPECT_EQ(tunnel, after);
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(after));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(after));
 }
 
 TEST_F(SwitchVppTunnelNexthop, P2pTunnelKeepsSourceCheckWhenMapEntryArrivesLate)
@@ -8235,7 +8242,7 @@ TEST_F(SwitchVppTunnelNexthop, P2pTunnelKeepsSourceCheckWhenMapEntryArrivesLate)
     uint32_t sw_if_index = 0;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh, m_vrA, sw_if_index));
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(sw_if_index));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(sw_if_index));
 
     vppMock().calls.clear();
 
@@ -8243,7 +8250,7 @@ TEST_F(SwitchVppTunnelNexthop, P2pTunnelKeepsSourceCheckWhenMapEntryArrivesLate)
 
     EXPECT_EQ(1u, vppCallsTo("create_bvi_interface").size());
     EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(sw_if_index));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(sw_if_index));
 }
 
 TEST_F(SwitchVppTunnelNexthop, DecapBviAndTunnelUseL3VniSviMacIgnoringL2VniAndNumberedSvis)
@@ -10452,7 +10459,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, AttachPushesStandbyMembersOverTheL3VniT
     EXPECT_EQ(1000u, tunnels[1].id);
     EXPECT_TRUE(tunnelUp("10.0.0.2"));
     EXPECT_TRUE(tunnelUp("10.0.0.3"));
-    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnelIndex("10.0.0.2")));
+    EXPECT_TRUE(g_vxlanTunnelL3Promisc.at(tunnelIndex("10.0.0.2")));
 
     auto entry = vppEntry();
 
@@ -10891,7 +10898,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelSharedWithAn
 
     EXPECT_EQ(SAI_STATUS_OBJECT_IN_USE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
                 createProtectionNexthop("10.0.0.2"), vr, out));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
     EXPECT_TRUE(bridgingOf(tunnel).empty());
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 }
@@ -10926,7 +10933,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelAnL2VniHolds
                 createProtectionNexthop("10.0.0.2"), vr, out));
     EXPECT_EQ(0u, tunnelAdds());
     EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 }
 
@@ -11178,7 +11185,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PartlyFailedMapEntryRemovalStillLetsThe
 
 /*
  * A protection path leaves a tunnel it shared with a next hop that only
- * sends without decap_any, so an L2VNI can take the tunnel.
+ * sends without L3-promiscuous receive, so an L2VNI can take the tunnel.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, ReleasedProtectionLeavesTheTunnelToAnL2Vni)
 {
@@ -11193,7 +11200,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ReleasedProtectionLeavesTheTunnelToAnL2
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     sai_object_id_t sendNh;
 
@@ -11211,7 +11218,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ReleasedProtectionLeavesTheTunnelToAnL2
     tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     uint32_t sw_if_index = ~0u;
 
@@ -11234,7 +11241,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ReleasedProtectionLeavesTheTunnelToAnL2
 
 /*
  * A protection path through orchagent's P2P tunnel to the peer creates the
- * VPP tunnel with decap_any, so a route next hop through the P2MP VTEP that
+ * VPP tunnel L3-promiscuous, so a route next hop through the P2MP VTEP that
  * decapsulates can share it.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, PeerTunnelIsSharedWithRouteNexthops)
@@ -11251,7 +11258,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PeerTunnelIsSharedWithRouteNexthops)
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     sai_object_id_t routeNh;
 
@@ -11265,12 +11272,12 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PeerTunnelIsSharedWithRouteNexthops)
 }
 
 /*
- * A protection path gives decap_any to a tunnel it shares with a next hop
- * that only sends, as a tunnel it created would have, so a route next hop
- * that decapsulates can share the tunnel too; again after its release took
- * decap_any away.
+ * A protection path makes L3-promiscuous a tunnel it shares with a next hop
+ * that only sends, as a tunnel it created would be, so a route next hop that
+ * decapsulates can share the tunnel too; again after its release took the
+ * flag away.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionMakesASendOnlyTunnelL3Promiscuous)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -11281,7 +11288,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     auto group = createGroup();
 
@@ -11299,7 +11306,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
         tunnel = vxlanTunnelTo("10.0.0.2");
 
         ASSERT_NE(~0u, tunnel);
-        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
         ASSERT_NE(nullptr, vppEntry());
         ASSERT_EQ(1u, vppEntry()->members.size());
         EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
@@ -11325,7 +11332,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
         tunnel = vxlanTunnelTo("10.0.0.2");
 
         ASSERT_NE(~0u, tunnel);
-        EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+        EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
         ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrB, sw_if_index));
         EXPECT_EQ(tunnel, sw_if_index);
@@ -11334,9 +11341,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
 
 /*
  * A protection path that upgraded a send-only tunnel but cannot add its
- * decap takes decap_any away again.
+ * decap takes L3-promiscuous receive away again.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesL3PromiscBack)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -11358,13 +11365,13 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
 
     vppMock().setVrfResult = 0;
 
-    // recreated with decap_any, then without it
+    // recreated L3-promiscuous, then not
     EXPECT_EQ(2u, vppMock().deletedVxlanTunnels.size());
 
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     uint32_t sw_if_index = ~0u;
 
@@ -11374,7 +11381,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
     EXPECT_EQ((std::vector<uint32_t>{tunnel}), vppMock().fibRoutePaths.at(routeKey));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).l3Promisc);
     EXPECT_EQ((std::vector<uint32_t>{vxlanTunnelTo("10.0.0.2")}), vppMock().fibRoutePaths.at(routeKey));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
@@ -11382,12 +11389,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
 }
 
 /*
- * VPP creates the decap_any tunnel of a protection path and loses the reply.
- * The tunnel would take the source-independent decap entry of the VNI from
- * its IPv4 decap term: the path deletes it by its key, the entry goes back to
- * the term, and the group can be set again.
+ * VPP creates the tunnel of a protection path and loses the reply. The path
+ * deletes it by its key, the IPv4 decap term of the VNI keeps the
+ * source-independent decap entry throughout, and the group can be set again.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, LostProtectionTunnelAddReplyGivesTheWildcardBack)
+TEST_F(SwitchVppBridgePortProtectionVpp, LostProtectionTunnelAddReplyLeavesTheTermItsWildcard)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -11424,7 +11430,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostProtectionTunnelAddReplyGivesTheWil
     const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
     ASSERT_NE(nullptr, vppEntry());
     ASSERT_EQ(1u, vppEntry()->members.size());
     EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
@@ -11521,7 +11527,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, Ipv6ProtectionPathComesWhenTheTunnelWit
 
     ASSERT_NE(~0u, path);
     EXPECT_EQ(peer, vppMock().vxlanTunnels.at(path).dst);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(path).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(path).l3Promisc);
     ASSERT_NE(nullptr, vppEntry());
     ASSERT_EQ(1u, vppEntry()->members.size());
     EXPECT_EQ(path, vppEntry()->members[0].tunnel);
@@ -11530,11 +11536,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, Ipv6ProtectionPathComesWhenTheTunnelWit
 }
 
 /*
- * An IPv6 protection path's tunnel is decap_any, and VPP would let its
- * source-independent entry replace the key of a tunnel to its local VTEP from
- * another one. The path waits, without asking VPP, until that tunnel goes.
+ * An IPv6 protection path's tunnel is only L3-promiscuous: it has no
+ * source-independent decap entry, so it does not take the key of a tunnel to
+ * its local VTEP from another one, and the path comes right away.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, Ipv6ProtectionPathFromTheVtepOfAnExactTunnelWaitsForIt)
+TEST_F(SwitchVppBridgePortProtectionVpp, Ipv6ProtectionPathFromTheVtepOfAnExactTunnelLeavesItsKey)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -11563,21 +11569,20 @@ TEST_F(SwitchVppBridgePortProtectionVpp, Ipv6ProtectionPathFromTheVtepOfAnExactT
     ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
     EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
-    EXPECT_EQ(~0u, vxlanTunnelFrom(vtep));
-    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at(std::string("*|") + vtep + "|1000"));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(toVtepNh)));
-    EXPECT_EQ(std::vector<uint32_t>{toVtep}, vppMock().deletedVxlanTunnels);
 
     const uint32_t path = vxlanTunnelFrom(vtep);
 
     ASSERT_NE(~0u, path);
-    EXPECT_EQ(path, vppMock().vxlanDecapLookup(vtep, "2001:db8:9::9", 1000));
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(path).l3Promisc);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(path).decapAny);
+    EXPECT_EQ(toVtep, vppMock().vxlanTunnelKeys.at(std::string("*|") + vtep + "|1000"));
+    EXPECT_EQ(path, vppMock().vxlanDecapLookup(vtep, peer, 1000));
     ASSERT_NE(nullptr, vppEntry());
     ASSERT_EQ(1u, vppEntry()->members.size());
     EXPECT_EQ(path, vppEntry()->members[0].tunnel);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(toVtepNh)));
 }
 
 /*
@@ -12004,28 +12009,24 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MemberHeldBackForAKeyIsTriedOnlyWhenItI
 }
 
 /*
- * Two paths of a group from one VTEP share the source-independent decap
- * entry of their tunnels, which has the key a third path, to that VTEP,
- * needs: the third is held back, and the group keeps the two. Requests that
- * free no key leave it so. VPP hands the entry from the first path to go to
- * the second, and the third comes only once the second goes too.
+ * Two paths of a group from one VTEP are only L3-promiscuous, so they have no
+ * source-independent decap entry, which would have the key of a third path
+ * to that VTEP: all three come at once.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, PathNeedingTheDecapEntryOfItsGroupsPathsWaitsForTheLastToGo)
+TEST_F(SwitchVppBridgePortProtectionVpp, PathsFromAVtepLeaveTheKeyOfAPathToIt)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
     const char *vtep = "2001:db8:1:2::3";
     const char *otherVtep = "2001:db8:1:2::5";
-    const std::string entryKey = std::string("*|") + vtep + "|1000";
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
 
     auto group = createGroup();
-    std::vector<sai_object_id_t> members;
 
     for (const char *peer : {"2001:db8:9::2", "2001:db8:9::4"})
     {
-        members.push_back(addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep))));
+        addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
     }
     addGroupMember(group, createProtectionNexthop(vtep, createPeerTunnel(vtep, otherVtep)));
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
@@ -12033,95 +12034,24 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PathNeedingTheDecapEntryOfItsGroupsPath
     vppMock().refusedVxlanTunnelAdds = 0;
     vppMock().deletedVxlanTunnels.clear();
     ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
-    EXPECT_EQ(~0u, vxlanTunnelFrom(otherVtep));
-    EXPECT_EQ(1u, vppMock().vxlanTunnelKeys.count(entryKey));
+    EXPECT_NE(~0u, vxlanTunnelBetween(vtep, "2001:db8:9::2"));
+    EXPECT_NE(~0u, vxlanTunnelBetween(vtep, "2001:db8:9::4"));
+    EXPECT_NE(~0u, vxlanTunnelBetween(otherVtep, vtep));
     ASSERT_NE(nullptr, vppEntry());
-    EXPECT_EQ(2u, vppEntry()->members.size());
-
-    // with no decap, the next hop resyncs no group when it comes or goes;
-    // the tunnel it makes is the only one it adds
-    const size_t adds = tunnelAdds();
-    sai_object_id_t otherNh;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(3000, otherNh, REMOTE_ROUTER_MAC, SAI_NULL_OBJECT_ID, "10.0.0.9"));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(otherNh)));
-    EXPECT_EQ(adds + 1, tunnelAdds());
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_EQ(~0u, vxlanTunnelFrom(otherVtep));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(members[0])));
-    EXPECT_TRUE(protectsWith(PORT_SW_IF_INDEX, vxlanTunnelBetween(vtep, "2001:db8:9::4")));
-    EXPECT_EQ(1u, vppMock().vxlanTunnelKeys.count(entryKey));
-    EXPECT_EQ(~0u, vxlanTunnelFrom(otherVtep));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(members[1])));
-    EXPECT_EQ(~0u, vxlanTunnelFrom(vtep));
-    EXPECT_TRUE(protectsWith(PORT_SW_IF_INDEX, vxlanTunnelBetween(otherVtep, vtep)));
+    EXPECT_EQ(3u, vppEntry()->members.size());
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
 }
 
 /*
- * The source-independent decap entry two groups' paths share from a VTEP
- * stays while either has its path: VPP hands it to the one that remains.
- * Only when the last goes may the path a third group has waiting for its key
- * come; the first leaves it waiting, without asking VPP again.
- */
-TEST_F(SwitchVppBridgePortProtectionVpp, DecapEntryTwoPathsShareIsFreedByTheLastToGo)
-{
-    vppMock().modelVxlanTunnelKeys = true;
-
-    const char *vtep = "2001:db8:1:2::3";
-    const char *otherVtep = "2001:db8:1:2::5";
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
-
-    std::vector<sai_object_id_t> bridgePorts = {m_bp, createBridgePort(8), createBridgePort(9)};
-    std::vector<sai_object_id_t> members;
-    const std::vector<std::pair<const char *, const char *>> paths = {
-        {vtep, "2001:db8:9::2"}, {vtep, "2001:db8:9::4"}, {otherVtep, vtep}};
-
-    for (size_t i = 0; i < paths.size(); i++)
-    {
-        auto group = createGroup();
-
-        members.push_back(addGroupMember(group,
-                    createProtectionNexthop(paths[i].second, createPeerTunnel(paths[i].second, paths[i].first))));
-        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group, bridgePorts[i]));
-    }
-
-    vppMock().refusedVxlanTunnelAdds = 0;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_TRUE(protectsWith(PORT_SW_IF_INDEX, vxlanTunnelBetween(vtep, "2001:db8:9::2")));
-    EXPECT_TRUE(protectsWith(8, vxlanTunnelBetween(vtep, "2001:db8:9::4")));
-    EXPECT_TRUE(unprotected(9));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(members[0])));
-    EXPECT_TRUE(unprotected(PORT_SW_IF_INDEX));
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_EQ(~0u, vxlanTunnelFrom(otherVtep));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(members[1])));
-    EXPECT_TRUE(unprotected(8));
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_TRUE(protectsWith(9, vxlanTunnelBetween(otherVtep, vtep)));
-
-    for (auto bp: bridgePorts)
-    {
-        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID, bp));
-    }
-}
-
-/*
- * A path that shares a sending tunnel recreates it decap_any. Another path to
- * that peer, from another VTEP, needs the tunnel's key: it is held back, and
- * the group and the route keep the shared tunnel. The tunnel keeps its key
- * throughout, so each later sync of the group asks VPP once more, and no
- * retry asks again. Once the group goes, the route's tunnel is made without
- * decap_any again.
+ * A path that shares a sending tunnel recreates it L3-promiscuous. Another
+ * path to that peer, from another VTEP, needs the tunnel's key: it is held
+ * back, and the group and the route keep the shared tunnel. The tunnel keeps
+ * its key throughout, so each later sync of the group asks VPP once more, and
+ * no retry asks again. Once the group goes, the route's tunnel is made
+ * without L3-promiscuous receive again.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, PathToThePeerOfASharedSendingTunnelWaitsBesideIt)
 {
@@ -12161,7 +12091,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PathToThePeerOfASharedSendingTunnelWait
     for (unsigned int i = 1; i <= 3; i++)
     {
         EXPECT_EQ(tunnel, vxlanTunnelTo(peer));
-        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
         EXPECT_EQ((std::vector<uint32_t>{tunnel}), vppMock().fibRoutePaths.at(routeKey));
         EXPECT_TRUE(protectsWith(PORT_SW_IF_INDEX, tunnel));
         EXPECT_EQ(i, vppMock().refusedVxlanTunnelAdds);
@@ -12175,130 +12105,18 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PathToThePeerOfASharedSendingTunnelWait
     const uint32_t sending = vxlanTunnelTo(peer);
 
     ASSERT_NE(~0u, sending);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(sending).l3Promisc);
     EXPECT_EQ((std::vector<uint32_t>{sending}), vppMock().fibRoutePaths.at(routeKey));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
 }
 
 /*
- * While another path from the VTEP has the source-independent decap entry,
- * recreating a shared sending tunnel decap_any and back hands the entry to
- * and from it: the path waiting for its key is not tried again.
- */
-TEST_F(SwitchVppBridgePortProtectionVpp, RecreateBesideAnotherHolderOfTheDecapEntryWakesNothing)
-{
-    vppMock().modelVxlanTunnelKeys = true;
-
-    const char *vtep = "2001:db8:1:2::3";
-    const char *peer = "2001:db8:9::2";
-
-    sai_object_id_t sendNh;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS,
-              createIpv6Nexthop(1000, sendNh, createIpv6P2pVtep(vtep, peer, false), peer, REMOTE_ROUTER_MAC));
-
-    const sai_object_id_t holderBp = createBridgePort(8);
-    const sai_object_id_t waiterBp = createBridgePort(9);
-    const sai_object_id_t waitMap = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID);
-    auto holder = createGroup();
-    auto waiter = createGroup();
-
-    addGroupMember(holder, createProtectionNexthop("2001:db8:9::4", createPeerTunnel("2001:db8:9::4", vtep)));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(holder, holderBp));
-    addGroupMember(waiter, createProtectionNexthop(vtep, createPeerTunnel(vtep, "2001:db8:1:2::5", waitMap)));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(waiter, waiterBp));
-    vppMock().refusedVxlanTunnelAdds = 0;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, nullptr, waitMap));
-    ASSERT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    ASSERT_TRUE(unprotected(9));
-
-    auto group = createGroup();
-    auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_TRUE(unprotected(9));
-
-    for (auto bp: {m_bp, holderBp, waiterBp})
-    {
-        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID, bp));
-    }
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(sendNh)));
-}
-
-/*
- * A shared sending tunnel that VPP twice refuses to recreate without
- * decap_any is gone: restored with it, it would take the source-independent
- * decap entry from another path from the VTEP that still has it. The path
- * waiting for its key is not tried again. The tunnel that is gone has no part
- * in the entry, so when that path goes too, the waiter gets the key.
- */
-TEST_F(SwitchVppBridgePortProtectionVpp, FailedRestoreBesideAnotherHolderOfTheDecapEntryWakesNothing)
-{
-    vppMock().modelVxlanTunnelKeys = true;
-
-    const char *vtep = "2001:db8:1:2::3";
-    const char *peer = "2001:db8:9::2";
-
-    sai_object_id_t sendNh;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS,
-              createIpv6Nexthop(1000, sendNh, createIpv6P2pVtep(vtep, peer, false), peer, REMOTE_ROUTER_MAC));
-
-    const sai_object_id_t holderBp = createBridgePort(8);
-    const sai_object_id_t waiterBp = createBridgePort(9);
-    const sai_object_id_t waitMap = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID);
-    auto holder = createGroup();
-    auto waiter = createGroup();
-    auto holdMember =
-        addGroupMember(holder, createProtectionNexthop("2001:db8:9::4", createPeerTunnel("2001:db8:9::4", vtep)));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(holder, holderBp));
-    addGroupMember(waiter, createProtectionNexthop(vtep, createPeerTunnel(vtep, "2001:db8:1:2::5", waitMap)));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(waiter, waiterBp));
-    vppMock().refusedVxlanTunnelAdds = 0;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, nullptr, waitMap));
-    ASSERT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    ASSERT_TRUE(unprotected(9));
-
-    auto group = createGroup();
-    auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
-
-    // VPP twice refuses to make the tunnel without decap_any
-    vppMock().vxlanTunnelAddFailures = 2;
-    vppMock().failedVxlanTunnelAddDecapAny.clear();
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
-    EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
-    EXPECT_EQ((std::vector<bool>{false, false}), vppMock().failedVxlanTunnelAddDecapAny);
-    EXPECT_EQ(~0u, vxlanTunnelTo(peer));
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
-    EXPECT_TRUE(unprotected(9));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(holdMember)));
-    EXPECT_TRUE(unprotected(8));
-    EXPECT_TRUE(protectsWith(9, vxlanTunnelBetween("2001:db8:1:2::5", vtep)));
-
-    for (auto bp: {m_bp, holderBp, waiterBp})
-    {
-        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID, bp));
-    }
-}
-
-/*
  * The last protection path through a shared sending tunnel goes beside the
  * decap term of its VTEP, and VPP refuses once to recreate the tunnel without
- * decap_any. Restored with it, the tunnel would take the source-independent
- * decap entry from the term, as VPP points the entry at the tunnel added
- * last, and traffic for the term would reach a tunnel that no longer
- * decapsulates: it is made again without, and the entry stays the term's.
+ * L3-promiscuous receive. The tunnel is restored as it was, which is
+ * harmless with no bridge domain. It never had decap_any, so the
+ * source-independent decap entry stays the term's throughout.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedDowngradeBesideADecapTermLeavesItTheDecapEntry)
 {
@@ -12322,20 +12140,21 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDowngradeBesideADecapTermLeavesIt
 
     ASSERT_EQ(SAI_STATUS_SUCCESS,
               createIpv6Nexthop(1000, sendNh, createIpv6P2pVtep(vtep, peer, false), peer, REMOTE_ROUTER_MAC));
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
 
     auto group = createGroup();
     auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
-    ASSERT_EQ(vxlanTunnelTo(peer), vppMock().vxlanTunnelKeys.at(wildcard));
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    EXPECT_EQ(term, vppMock().vxlanTunnelKeys.at(wildcard));
 
     vppMock().vxlanTunnelAddFailures = 1;
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
     EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
     ASSERT_NE(~0u, vxlanTunnelTo(peer));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
     EXPECT_EQ(term, vppMock().vxlanTunnelKeys.at(wildcard));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
@@ -12345,90 +12164,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDowngradeBesideADecapTermLeavesIt
 }
 
 /*
- * As above, but VPP refuses to delete the tunnel, which keeps decap_any and
- * the source-independent decap entry it took from the term. The decap comes
- * back, so that traffic for the term still decapsulates, the path keeps the
- * tunnel, and the release, tried again once VPP takes the delete, leaves the
- * term the entry.
- */
-TEST_F(SwitchVppBridgePortProtectionVpp, RefusedDowngradeDeleteBesideADecapTermKeepsTheDecap)
-{
-    vppMock().modelVxlanTunnelKeys = true;
-
-    const char *vtep = "2001:db8:1:2::3";
-    const char *peer = "2001:db8:9::2";
-
-    const sai_object_id_t termMap = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID);
-    const sai_object_id_t termTunnel = createIpv6Vtep(vtep, true, termMap);
-    sai_object_id_t termEntry;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &termEntry, termMap));
-    const uint32_t term = vxlanTunnelFrom(vtep);
-    const std::string wildcard = VppMock::vxlanWildcardKey(vtep, 1000, 4789);
-
-    ASSERT_NE(~0u, term);
-
-    sai_object_id_t sendNh;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS,
-              createIpv6Nexthop(1000, sendNh, createIpv6P2pVtep(vtep, peer, false), peer, REMOTE_ROUTER_MAC));
-
-    auto group = createGroup();
-    auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-
-    const uint32_t shared = vxlanTunnelTo(peer);
-
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(shared).decapAny);
-    ASSERT_EQ(shared, vppMock().vxlanTunnelKeys.at(wildcard));
-
-    // whether the tunnel's last bridge domain join or leave is a join
-    auto bridged = [&]() {
-        auto calls = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index");
-
-        for (auto it = calls.rbegin(); it != calls.rend(); ++it)
-        {
-            if (it->name == std::to_string(shared))
-            {
-                return it->flag;
-            }
-        }
-        return false;
-    };
-
-    ASSERT_TRUE(bridged());
-
-    vppMock().vxlanTunnelDelResult = -EIO;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
-    vppMock().vxlanTunnelDelResult = 0;
-
-    EXPECT_EQ(shared, vxlanTunnelTo(peer));
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(shared).decapAny);
-    EXPECT_EQ(shared, vppMock().vxlanTunnelKeys.at(wildcard));
-    EXPECT_TRUE(bridged());
-    ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
-
-    // the sync taking the group off tries the release again
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
-    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
-
-    const uint32_t downgraded = vxlanTunnelTo(peer);
-
-    ASSERT_NE(~0u, downgraded);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(downgraded).decapAny);
-    EXPECT_EQ(term, vppMock().vxlanTunnelKeys.at(wildcard));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(sendNh)));
-    EXPECT_EQ(~0u, vxlanTunnelTo(peer));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(termEntry)));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL, sid(termTunnel)));
-}
-
-/*
- * VPP makes the tunnel without decap_any, but its reply is lost. The tunnel
- * goes again, so that the second add takes its key, and the tunnel saivpp
- * keeps is one that VPP has and that goes with its next hop.
+ * VPP makes the tunnel without L3-promiscuous receive, but its reply is
+ * lost. That tunnel goes again, so that the restore takes its key, and the
+ * tunnel saivpp keeps is one that VPP has and that goes with its next hop.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, LostDowngradeReplyBesideADecapTermLeavesNoTunnelBehind)
 {
@@ -12456,16 +12194,16 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostDowngradeReplyBesideADecapTermLeave
     auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
 
     vppMock().vxlanTunnelAddReplyLostSrcs.insert(vtep);
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
     EXPECT_TRUE(vppMock().vxlanTunnelAddReplyLostSrcs.empty());
 
-    const uint32_t downgraded = vxlanTunnelTo(peer);
+    const uint32_t restored = vxlanTunnelTo(peer);
 
-    ASSERT_NE(~0u, downgraded);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(downgraded).decapAny);
+    ASSERT_NE(~0u, restored);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(restored).l3Promisc);
     EXPECT_EQ(term, vppMock().vxlanTunnelKeys.at(wildcard));
 
     size_t tunnelsToPeer = 0;
@@ -12513,7 +12251,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, NexthopLeftWithoutATunnelLeavesTheTunne
     auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
 
     vppMock().vxlanTunnelAddFailures = 2;
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
@@ -12587,7 +12325,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RouteThroughANexthopLeftWithoutATunnelC
 
     const uint32_t upgraded = vxlanTunnelTo(peer);
 
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(upgraded).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(upgraded).l3Promisc);
     ASSERT_EQ((std::vector<uint32_t>{upgraded}), vppMock().fibRoutePaths.at(routeKey));
 
     auto noPath = [&]() {
@@ -12662,7 +12400,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, NexthopLeftWithoutATunnelLeavesANewTunn
 }
 
 /*
- * VPP twice refuses to recreate with decap_any a sending tunnel that two next
+ * VPP twice refuses to recreate L3-promiscuous a sending tunnel that two next
  * hops share, so both are left without a tunnel, and the group is not set.
  * Each goes on its own without a VPP delete, and the group can be set again.
  */
@@ -12683,7 +12421,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedUpgradeLeavesEveryNexthopOfTheTun
     const uint32_t sending = vxlanTunnelTo(peer);
 
     ASSERT_NE(~0u, sending);
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(sending).l3Promisc);
     ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
 
     auto group = createGroup();
@@ -12691,10 +12429,10 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedUpgradeLeavesEveryNexthopOfTheTun
     addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
 
     vppMock().vxlanTunnelAddFailures = 2;
-    vppMock().failedVxlanTunnelAddDecapAny.clear();
+    vppMock().failedVxlanTunnelAddL3Promisc.clear();
     EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
     EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
-    EXPECT_EQ((std::vector<bool>{true, false}), vppMock().failedVxlanTunnelAddDecapAny);
+    EXPECT_EQ((std::vector<bool>{true, false}), vppMock().failedVxlanTunnelAddL3Promisc);
     EXPECT_EQ(~0u, vxlanTunnelTo(peer));
     EXPECT_TRUE(unprotected(PORT_SW_IF_INDEX));
 
@@ -12714,14 +12452,13 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedUpgradeLeavesEveryNexthopOfTheTun
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
 }
 
 /*
- * VPP makes the tunnel with decap_any, but the reply is lost: that tunnel
- * goes again, with its source-independent entry, and the tunnel is put back
- * without decap_any. When VPP then refuses the upgrade and the reply to the
+ * VPP makes the tunnel L3-promiscuous, but the reply is lost: that tunnel
+ * goes again, and the tunnel is put back as it was. When VPP then refuses the upgrade and the reply to the
  * restore is lost, the restored tunnel goes as well, so the next hop is left
  * without one.
  */
@@ -12750,7 +12487,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostUpgradeOrRestoreReplyLeavesNoTunnel
     EXPECT_EQ(2u, vppMock().deletedVxlanTunnels.size());
     ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
     ASSERT_NE(~0u, vxlanTunnelTo(peer));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
     EXPECT_EQ(0u, vppMock().vxlanTunnelKeys.count(wildcard));
     EXPECT_TRUE(unprotected(PORT_SW_IF_INDEX));
 
@@ -12772,7 +12509,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostUpgradeOrRestoreReplyLeavesNoTunnel
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).l3Promisc);
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
 }
 
@@ -12836,13 +12573,13 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LateDecapLeavesANexthopWithoutATunnelAs
     sai_object_id_t sendNh;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, createIpv6Nexthop(1000, sendNh, vtepTunnel, peer, REMOTE_ROUTER_MAC));
-    ASSERT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, peer)).decapAny);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, peer)).l3Promisc);
 
     auto group = createGroup();
     auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, peer)).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, peer)).l3Promisc);
 
     vppMock().vxlanTunnelAddFailures = 2;
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
@@ -12867,17 +12604,18 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LateDecapLeavesANexthopWithoutATunnelAs
 }
 
 /*
- * A protection path from the remote address of a shared sending tunnel waits
- * for the key of its source-independent decap entry, which the tunnel to that
- * address has. VPP twice refuses to recreate the tunnel, so it is gone, and
- * the path gets the key.
+ * A protection path from another VTEP to the remote address of a shared
+ * sending tunnel waits for the tunnel's IPv6 key, which has no local address.
+ * VPP twice refuses to recreate the tunnel, so it is gone, and the path gets
+ * the key.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, TunnelGoneAfterAFailedRestoreFreesItsKeyForAWaiter)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
     const char *vtep = "2001:db8:1:2::3";
-    const char *peer = "2001:db8:1:2::5";
+    const char *waitVtep = "2001:db8:1:2::5";
+    const char *peer = "2001:db8:9::2";
 
     sai_object_id_t sendNh;
 
@@ -12888,7 +12626,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, TunnelGoneAfterAFailedRestoreFreesItsKe
     const sai_object_id_t waitMap = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID);
     auto waiter = createGroup();
 
-    addGroupMember(waiter, createProtectionNexthop(vtep, createPeerTunnel(vtep, peer, waitMap)));
+    addGroupMember(waiter, createProtectionNexthop(peer, createPeerTunnel(peer, waitVtep, waitMap)));
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(waiter, waiterBp));
     ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, nullptr, waitMap));
     ASSERT_TRUE(unprotected(9));
@@ -12897,14 +12635,14 @@ TEST_F(SwitchVppBridgePortProtectionVpp, TunnelGoneAfterAFailedRestoreFreesItsKe
     auto member = addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, peer)).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, peer)).l3Promisc);
     ASSERT_TRUE(unprotected(9));
 
     vppMock().vxlanTunnelAddFailures = 2;
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
     EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
     EXPECT_EQ(~0u, vxlanTunnelBetween(vtep, peer));
-    EXPECT_TRUE(protectsWith(9, vxlanTunnelBetween(peer, vtep)));
+    EXPECT_TRUE(protectsWith(9, vxlanTunnelBetween(waitVtep, peer)));
 
     for (auto bp: {m_bp, waiterBp})
     {
@@ -12914,14 +12652,12 @@ TEST_F(SwitchVppBridgePortProtectionVpp, TunnelGoneAfterAFailedRestoreFreesItsKe
 }
 
 /*
- * The decap term of a VTEP and a protection path from it share the
- * source-independent decap entry. The path going leaves it to the term,
- * trying no path that waits for its key; the term going too frees it. The
- * other way round, the path keeps it until it goes. A tunnel's removal
- * resyncs every group, so the waiter is asked for again then, and refused
- * while the path has the entry.
+ * A protection path from the VTEP of a decap term is only L3-promiscuous, so
+ * the term alone has the source-independent decap entry, whose IPv6 key is
+ * that of a path to the VTEP. Such a path waits for the term to go, whether
+ * the path from the VTEP goes before or after it.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, DecapTermAndPathFromAVtepShareItsDecapEntry)
+TEST_F(SwitchVppBridgePortProtectionVpp, PathFromTheVtepOfADecapTermLeavesItItsDecapEntry)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -12956,6 +12692,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, DecapTermAndPathFromAVtepShareItsDecapE
 
         ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(holder, holderBp));
         ASSERT_TRUE(protectsWith(holderIf, vxlanTunnelBetween(vtep, "2001:db8:9::4")));
+        EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelBetween(vtep, "2001:db8:9::4")).decapAny);
         addGroupMember(waiter,
                 createProtectionNexthop(vtep.c_str(), createPeerTunnel(vtep.c_str(), waitVtep.c_str(), waitMap)));
         ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(waiter, waiterBp));
@@ -12968,9 +12705,8 @@ TEST_F(SwitchVppBridgePortProtectionVpp, DecapTermAndPathFromAVtepShareItsDecapE
         {
             ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL, sid(termTunnel)));
             EXPECT_EQ(0u, vppMock().vxlanTunnels.count(term));
-            EXPECT_EQ(2u, vppMock().refusedVxlanTunnelAdds);
             EXPECT_TRUE(protectsWith(holderIf, vxlanTunnelBetween(vtep, "2001:db8:9::4")));
-            EXPECT_TRUE(unprotected(waiterIf));
+            EXPECT_TRUE(protectsWith(waiterIf, vxlanTunnelBetween(waitVtep, vtep)));
 
             ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(holdMember)));
         }
@@ -12978,7 +12714,6 @@ TEST_F(SwitchVppBridgePortProtectionVpp, DecapTermAndPathFromAVtepShareItsDecapE
         {
             ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(holdMember)));
             EXPECT_TRUE(unprotected(holderIf));
-            EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
             EXPECT_TRUE(unprotected(waiterIf));
 
             ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL, sid(termTunnel)));
@@ -13123,7 +12858,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RejectedTunnelDeleteKeepsTheNeighbor)
     vppMock().vxlanTunnelDelResult = 0;
 
     EXPECT_EQ(tunnel, vxlanTunnelTo("10.0.0.2"));
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     // taken off for the delete, and put back
     auto nbrs = vppCallsTo("ip4_nbr_add_del");
@@ -13141,7 +12876,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RejectedTunnelDeleteKeepsTheNeighbor)
     EXPECT_EQ((std::vector<uint32_t>{tunnel}), vppMock().fibRoutePaths.at(routeKey));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).l3Promisc);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
@@ -13182,7 +12917,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPa
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     // the tunnel stays, and swaps VRF A's router MAC for VRF B's, the switch MAC
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
@@ -13195,12 +12930,12 @@ TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPa
 }
 
 /*
- * VPP refuses the delete that takes decap_any from a tunnel a next hop that
- * only sends shares, so the release waits to be tried again. When that next
- * hop goes, with no protection change to come, the request removing it tries
- * the release again, and the tunnel, no longer used, goes.
+ * VPP refuses the delete that takes L3-promiscuous receive from a tunnel a
+ * next hop that only sends shares. The release is done all the same: with
+ * no bridge domain, the tunnel receives nothing it would not otherwise.
+ * When that next hop goes, the tunnel goes.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, PendingReleaseIsRetriedWhenTheSendingNexthopGoes)
+TEST_F(SwitchVppBridgePortProtectionVpp, RefusedL3PromiscClearLeavesTheTunnelToItsSendingNexthop)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -13213,29 +12948,38 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PendingReleaseIsRetriedWhenTheSendingNe
     addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).l3Promisc);
 
     vppMock().vxlanTunnelDelResult = -EIO;
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     vppMock().vxlanTunnelDelResult = 0;
 
-    ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
-    ASSERT_NE(~0u, vxlanTunnelTo("10.0.0.2"));
+    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
+
+    const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+
+    // the tunnel's last bridge domain join or leave is a leave
+    auto joins = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index");
+    auto last = std::find_if(joins.rbegin(), joins.rend(),
+            [&](const auto& call) { return call.name == std::to_string(tunnel); });
+
+    ASSERT_NE(joins.rend(), last);
+    EXPECT_FALSE(last->flag);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(sendNh)));
-    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
     EXPECT_EQ(~0u, vxlanTunnelTo("10.0.0.2"));
 }
 
 /*
- * A tunnel VPP gets back when it refuses the one without decap_any has the
- * MAC of a next hop that only sends. Keeping decap_any, it gets its decap,
- * and with it its VRF's router MAC, back until the release, tried again, goes
- * through, and a decap that comes later works on the tunnel left. The VTEP
- * has no decap term, so the restored tunnel takes the source-independent
- * decap entry from no one.
+ * A tunnel VPP gets back when it refuses the one without L3-promiscuous
+ * receive has the MAC of a next hop that only sends, and no decap. The next
+ * release clears the flag, and a decap that comes later works on the tunnel
+ * left, with its VRF's router MAC.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, RestoredTunnelGetsItsDecapBackWithTheRouterMac)
+TEST_F(SwitchVppBridgePortProtectionVpp, RestoredTunnelGetsALaterDecapWithTheRouterMac)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
@@ -13260,42 +13004,32 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RestoredTunnelGetsItsDecapBackWithTheRo
 
     vppMock().vxlanTunnelAddFailures = 1;
     vppMock().calls.clear();
-
-    {
-        // nested in a request, which would try the release again once done
-        TxnScope outer;
-
-        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
-        outer.commit();
-    }
-
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
 
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
-    EXPECT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
-    expectDecapInto(m_vrA);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
 
     auto tunMacs = vppCallsTo("sw_interface_set_mac_by_index");
 
-    ASSERT_LE(2u, tunMacs.size());
-    EXPECT_EQ(tunnel, tunMacs[tunMacs.size() - 2].id);
-    EXPECT_EQ("22:fd:e1:99:49:9e", tunMacs[tunMacs.size() - 2].name);
+    ASSERT_FALSE(tunMacs.empty());
     EXPECT_EQ(tunnel, tunMacs.back().id);
-    EXPECT_EQ("02:11:22:33:44:55", tunMacs.back().name);
+    EXPECT_EQ("22:fd:e1:99:49:9e", tunMacs.back().name);
 
-    // the group coming back holds the tunnel again, and taking it off
-    // releases both that hold and the one left to try again
+    // the group coming back takes the tunnel as it is, and taking it off
+    // clears the flag
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(tunnel, vxlanTunnelTo("10.0.0.2"));
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
 
     tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     vppMock().calls.clear();
 
@@ -13344,7 +13078,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RefusedHeldBackDecapLeavesTheTunnelSend
     uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     ASSERT_NE(~0u, tunnel);
-    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
 
     uint32_t sw_if_index = ~0u;
 
@@ -13357,7 +13091,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RefusedHeldBackDecapLeavesTheTunnelSend
 
     createEncapMapEntry(m_vrB, 1000, otherMap);
     expectDecapInto(m_vrB);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).l3Promisc);
 }
 
 /*
@@ -13473,8 +13207,8 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedNexthopRemovalKeepsTheProtectionP
 
 /*
  * When the next hop holding a tunnel's decap goes while another next hop
- * still sends through it, the tunnel is created again without decap_any,
- * then with it for the protection path kept out. The sending next hop's
+ * still sends through it, the tunnel is created again without L3-promiscuous
+ * receive, then with it for the protection path kept out. The sending next hop's
  * route and the protection member both end on the last tunnel.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, KeptOutProtectionPathAndASendingNexthopEndOnOneTunnel)
@@ -13521,12 +13255,12 @@ TEST_F(SwitchVppBridgePortProtectionVpp, KeptOutProtectionPathAndASendingNexthop
     }
 
     ASSERT_EQ(2u, added.size());
-    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(added[0]));
+    EXPECT_FALSE(g_vxlanTunnelL3Promisc.at(added[0]));
 
     const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
 
     EXPECT_EQ(added[1], tunnel);
-    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
     expectDecapInto(m_vrA);
 
     ASSERT_EQ(1u, vppEntry()->members.size());

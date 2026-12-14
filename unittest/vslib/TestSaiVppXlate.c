@@ -37,6 +37,7 @@ static int feature_reply_lost;
 static unsigned int vxlan_requests;
 static uint8_t vxlan_sent_is_add;
 static uint32_t vxlan_sent_context;
+static uint32_t vxlan_sent_decap_next_index;
 static int vxlan_reply_lost;
 
 /* the last MAC age or trim setting request put on the wire, and its tag */
@@ -231,6 +232,7 @@ int __wrap_vl_socket_client_read(int wait)
         ++vxlan_requests;
         vxlan_sent_is_add = tunnel->is_add;
         vxlan_sent_context = tunnel->context;
+        vxlan_sent_decap_next_index = ntohl(tunnel->decap_next_index);
         if (!vxlan_reply_lost) {
             /* the late reply to an add that timed out: VPP had the key */
             reply.context = late_context;
@@ -686,6 +688,21 @@ static int test_vxlan_tunnel_requests(void)
         sw_if_index != 5)
         return 56;
     idx_map.index_map = held;
+
+    /* patch 0017 reads decap_any from bit 31 and L3-promiscuous receive
+     * from bit 30, over the L2-input next index */
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 ||
+        vxlan_sent_decap_next_index != ~0u)
+        return 59;
+    tunnel.decap_any = true;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 ||
+        vxlan_sent_decap_next_index != (VPP_VXLAN_DECAP_ANY_FLAG | VPP_VXLAN_DECAP_NEXT_L2_INPUT))
+        return 60;
+    tunnel.decap_any = false;
+    tunnel.l3_promisc = true;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 ||
+        vxlan_sent_decap_next_index != (VPP_VXLAN_L3_PROMISC_FLAG | VPP_VXLAN_DECAP_NEXT_L2_INPUT))
+        return 61;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;

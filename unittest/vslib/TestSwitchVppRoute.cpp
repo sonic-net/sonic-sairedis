@@ -645,8 +645,8 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedMacRestoreKeepsSharedVrfDecapForRetr
 /*
  * Two explicit-VNI next hops share a P2MP tunnel with different inner
  * destination MAC addresses, and only one of their tunnels uses the encap
- * mapper. When the VNI is mapped, the shared tunnel is recreated with
- * decap_any, which first removes the extra inner MAC neighbor. A failure there
+ * mapper. When the VNI is mapped, the shared tunnel is recreated
+ * L3-promiscuous, which first removes the extra inner MAC neighbor. A failure there
  * fails the map entry and leaves the tunnel and both neighbors as they were; a
  * retry installs the decap.
  */
@@ -699,7 +699,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedExtraNeighborDeleteFailsLateMapEntry
     {
         const auto& entry = encapEntry(nh, 4000);
         EXPECT_FALSE(entry.has_decap);
-        EXPECT_FALSE(entry.req.decap_any);
+        EXPECT_FALSE(entry.req.l3_promisc);
         EXPECT_EQ(nullptr, entry.tunnel_data.ip_vrf);
         EXPECT_EQ(plainSwIf, entry.tunnel_data.sw_if_index);
     }
@@ -728,7 +728,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedExtraNeighborDeleteFailsLateMapEntry
 
     const auto& mappedEntry = encapEntry(mappedNh, 4000);
     EXPECT_TRUE(mappedEntry.has_decap);
-    EXPECT_TRUE(mappedEntry.req.decap_any);
+    EXPECT_TRUE(mappedEntry.req.l3_promisc);
     ASSERT_NE(nullptr, mappedEntry.tunnel_data.ip_vrf);
     EXPECT_NE(0u, mappedEntry.tunnel_data.bd_id);
     EXPECT_FALSE(encapEntry(plainNh, 4000).has_decap);
@@ -802,7 +802,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedSecondLateDecapUndoesTheFirst)
 
     EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(failedEntry)));
 
-    // the first got its decap BVI and a decap_any tunnel, then lost both
+    // the first got its decap BVI and an L3-promiscuous tunnel, then lost both
     auto bvis = vppCallsTo("create_bvi_interface");
     ASSERT_EQ(1u, bvis.size());
     EXPECT_EQ(1u, vppMock().callsTo("delete_bvi_interface", "bvi" + std::to_string(bvis[0].id)).size());
@@ -818,7 +818,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedSecondLateDecapUndoesTheFirst)
     {
         const auto& entry = encapEntry(nh, 4000);
         EXPECT_FALSE(entry.has_decap);
-        EXPECT_FALSE(entry.req.decap_any);
+        EXPECT_FALSE(entry.req.l3_promisc);
         EXPECT_EQ(nullptr, entry.tunnel_data.ip_vrf);
     }
 
@@ -885,7 +885,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, RebuildPreservesAllSharedNextHopMacsAndDro
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh2, m_defaultVr, oldSwif2, false, &nbr2));
     ASSERT_EQ(oldSwif, oldSwif2);
 
-    // Late VR-to-VNI map entry rebuilds the shared tunnel with decap_any=true.
+    // Late VR-to-VNI map entry rebuilds the shared tunnel with l3_promisc=true.
     // Both active next-hop MAC rewrites must be restored on the rebuilt tunnel.
     vppMock().calls.clear();
     auto mapEntry = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, m_switchId);

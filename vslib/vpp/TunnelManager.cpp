@@ -432,11 +432,13 @@ TunnelManager::tunnel_encap_nexthop_action(
     }
 
     // SAI_TUNNEL_ATTR_PEER_MODE is CREATE_ONLY with a SAI default of P2MP.
-    // decap_any (source-independent decap) is only correct for a P2MP tunnel;
-    // a P2P tunnel has a single fixed remote peer (SAI marks ENCAP_DST_IP
-    // validonly when PEER_MODE == P2P) and must keep exact outer-source
-    // validation. Soft-read and default to P2MP so an omitted attribute
-    // (get_attr returns SAI_STATUS_ITEM_NOT_FOUND) does not regress creation.
+    // The EVPN next hops of a P2MP tunnel get L3-promiscuous receive, which
+    // routes what their tunnel decapsulates whatever its inner destination
+    // MAC, as an ASIC's decap-and-route does; a P2P tunnel keeps VPP's strict
+    // BVI MAC check. Neither takes the source-independent decap entry of
+    // the VNI, which is the decap term's. Soft-read and default to P2MP so an
+    // omitted attribute (get_attr returns SAI_STATUS_ITEM_NOT_FOUND) does not
+    // regress creation.
     bool tunnel_is_p2mp = true;
     attr.id = SAI_TUNNEL_ATTR_PEER_MODE;
     if (tunnel_obj->get_attr(attr) == SAI_STATUS_SUCCESS) {
@@ -525,7 +527,7 @@ TunnelManager::tunnel_encap_nexthop_action(
         req.instance = ~0u;
         req.decap_next_index = ~0u;
         req.vni = pair.first;
-        req.decap_any = tunnel_is_p2mp && pair.second != nullptr;
+        req.l3_promisc = tunnel_is_p2mp && pair.second != nullptr;
         sai_ip_address_t_to_vpp_ip_addr_t(src_ip, req.src_address);
         sai_ip_address_t_to_vpp_ip_addr_t(dst_ip, req.dst_address);
 
@@ -652,13 +654,13 @@ TunnelManager::find_l3_vxlan_vrf_for_vni(
 }
 
 sai_status_t
-TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
+TunnelManager::recreate_vpp_vxlan_encap_with_l3_promisc(
     _Inout_ VxlanEncapEntry& entry,
-    _In_ bool decap_any)
+    _In_ bool l3_promisc)
 {
     SWSS_LOG_ENTER();
 
-    if (entry.req.decap_any == decap_any) {
+    if (entry.req.l3_promisc == l3_promisc) {
         return SAI_STATUS_SUCCESS;
     }
 
@@ -666,23 +668,16 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     // recreate, and its key may since be another tunnel's
     if (entry.tunnel_data.sw_if_index == UINT32_MAX) {
         SWSS_LOG_ERROR("VXLAN tunnel for VNI %u is gone from VPP; "
-                       "cannot recreate it with decap_any=%d", entry.req.vni, decap_any);
+                       "cannot recreate it with l3_promisc=%d", entry.req.vni, l3_promisc);
         return SAI_STATUS_FAILURE;
     }
 
     // Recreating the tunnel would take it out of the VLAN that bridges it
     if (l2_tunnel_of(entry.key) != nullptr) {
         SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is also an L2 tunnel; "
-                       "cannot recreate it with decap_any=%d",
-                       entry.tunnel_data.sw_if_index, entry.req.vni, decap_any);
+                       "cannot recreate it with l3_promisc=%d",
+                       entry.tunnel_data.sw_if_index, entry.req.vni, l3_promisc);
         return SAI_STATUS_FAILURE;
-    }
-
-    // Refused before the tunnel goes, so that it stays as it is
-    if (decap_any &&
-        decap_any_would_replace_held_key(entry.req.src_address, entry.req.vni,
-                                         entry.req.dst_port)) {
-        return SAI_STATUS_ITEM_ALREADY_EXISTS;
     }
 
     // Undo a partial recreate here, so a caller that keeps going after a
@@ -690,7 +685,7 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     TxnScope scope;
     auto& txn = scope.txn();
     const uint32_t old_sw_if_index = entry.tunnel_data.sw_if_index;
-    const bool old_decap_any = entry.req.decap_any;
+    const bool old_l3_promisc = entry.req.l3_promisc;
 
     std::vector<sai_object_id_t> affected_nhs;
     for (const auto& nh_pair : m_tunnel_encap_nexthop_map) {
@@ -736,16 +731,6 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         active_neighbors.emplace_back(vpp_nbr, entry.dst_mac);
     }
 
-    // A tunnel losing decap_any no longer decapsulates. Restored with it, it
-    // would take the source-independent decap entry from another tunnel that
-    // has it and does, as VPP points the entry at the tunnel added last: VPP
-    // is asked once more for the tunnel without, and the tunnel stays out if
-    // that fails too.
-    vpp_vxlan_tunnel_t restore_req = entry.req;
-    restore_req.decap_any = true;
-    const bool restore_takes_entry =
-        old_decap_any && !decap_any && decap_any_entry_shared(restore_req, old_sw_if_index);
-
     for (size_t i = 1; i < active_neighbors.size(); ++i) {
         if (set_vpp_vxlan_encap_neighbor(active_neighbors[i].first, old_sw_if_index,
                                          active_neighbors[i].second, false) != SAI_STATUS_SUCCESS) {
@@ -759,8 +744,7 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         }
     }
 
-    // The tunnel keeps its key: only the source-independent decap entry
-    // changes hands, noted below
+    // The tunnel keeps its key
     VxlanKeyNotesPause notes_pause(*this);
 
     if (remove_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
@@ -801,25 +785,19 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
 
     txn.onRollback("removal of VXLAN tunnel sw_if " + std::to_string(old_sw_if_index),
             [this, old_req = entry.req, old_vrf, active_neighbors, old_sw_if_index,
-             restore_takes_entry, key = entry.key, create]() mutable
+             key = entry.key, create]() mutable
             {
                 // The next hops keep their entries, with no tunnel, until they
                 // go. The shared tunnel goes now: VPP no longer has it, and its
                 // key, which for IPv6 has no local address, may become another
                 // tunnel's, which deleting it again would delete.
                 auto stays_out = [&]() {
-                    repoint_vxlan_encap_entries(old_sw_if_index, UINT32_MAX, old_req.decap_any,
+                    repoint_vxlan_encap_entries(old_sw_if_index, UINT32_MAX, old_req.l3_promisc,
                                                 false, {});
                     m_shared_encap_tunnels.erase(key);
                     note_vxlan_keys_freed(old_req, old_sw_if_index);
                     return -1;
                 };
-                if (restore_takes_entry) {
-                    SWSS_LOG_ERROR("VXLAN tunnel for VNI %u stays out: restored with decap_any, "
-                                   "it would take the source-independent decap entry",
-                                   old_req.vni);
-                    return stays_out();
-                }
                 TunnelVPPData restored;
                 restored.ip_vrf = old_vrf;
                 bool created;
@@ -829,8 +807,8 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
                     created = create(old_req, restored, active_neighbors[0]);
                 }
                 if (!created) {
-                    SWSS_LOG_ERROR("Failed to restore VXLAN tunnel for VNI %u with decap_any=%d",
-                                   old_req.vni, old_req.decap_any);
+                    SWSS_LOG_ERROR("Failed to restore VXLAN tunnel for VNI %u with l3_promisc=%d",
+                                   old_req.vni, old_req.l3_promisc);
                     return stays_out();
                 }
                 for (size_t i = 1; i < active_neighbors.size(); ++i) {
@@ -841,25 +819,18 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
                                        restored.sw_if_index);
                     }
                 }
-                repoint_vxlan_encap_entries(old_sw_if_index, restored.sw_if_index, old_req.decap_any,
+                repoint_vxlan_encap_entries(old_sw_if_index, restored.sw_if_index, old_req.l3_promisc,
                                             restored.has_encap_router_mac, restored.encap_router_mac);
                 return 0;
             });
 
     vpp_vxlan_tunnel_t new_req = entry.req;
-    new_req.decap_any = decap_any;
+    new_req.l3_promisc = l3_promisc;
     TunnelVPPData new_tunnel;
     new_tunnel.ip_vrf = old_vrf;
-    bool created = create(new_req, new_tunnel, active_neighbors[0]);
-    if (!created && restore_takes_entry) {
-        SWSS_LOG_WARN("Failed to recreate VXLAN tunnel for VNI %u without decap_any; "
-                      "trying again, as restoring it would take the source-independent "
-                      "decap entry", entry.req.vni);
-        created = create(new_req, new_tunnel, active_neighbors[0]);
-    }
-    if (!created) {
-        SWSS_LOG_ERROR("Failed to recreate VXLAN tunnel for VNI %u with decap_any=%d",
-                       entry.req.vni, decap_any);
+    if (!create(new_req, new_tunnel, active_neighbors[0])) {
+        SWSS_LOG_ERROR("Failed to recreate VXLAN tunnel for VNI %u with l3_promisc=%d",
+                       entry.req.vni, l3_promisc);
         return SAI_STATUS_FAILURE;
     }
     const uint32_t new_sw_if_index = new_tunnel.sw_if_index;
@@ -882,42 +853,16 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         }
     }
 
-    repoint_vxlan_encap_entries(old_sw_if_index, new_sw_if_index, decap_any,
+    repoint_vxlan_encap_entries(old_sw_if_index, new_sw_if_index, l3_promisc,
                                 new_tunnel.has_encap_router_mac, new_tunnel.encap_router_mac);
     txn.onRollback("next hops of VXLAN tunnel sw_if " + std::to_string(new_sw_if_index),
-            [this, new_sw_if_index, old_sw_if_index, old_decap_any,
+            [this, new_sw_if_index, old_sw_if_index, old_l3_promisc,
              old_has_encap_router_mac, old_encap_router_mac]()
             {
-                repoint_vxlan_encap_entries(new_sw_if_index, old_sw_if_index, old_decap_any,
+                repoint_vxlan_encap_entries(new_sw_if_index, old_sw_if_index, old_l3_promisc,
                                             old_has_encap_router_mac, old_encap_router_mac);
                 return 0;
             });
-
-    // Only the source-independent decap entry changes hands, and only if no
-    // other decap_any tunnel has it. Checked once the entries above say what
-    // the tunnel is now, so that it does not count itself.
-    vpp_vxlan_tunnel_t any_req = new_req;
-    any_req.decap_any = true;
-    if (!decap_any_entry_shared(any_req, new_sw_if_index)) {
-        const VxlanVppKey any_key =
-            vxlan_decap_any_key(new_req.src_address, new_req.vni, new_req.dst_port);
-        notes_pause.resume();
-        if (decap_any) {
-            note_vxlan_key_added(any_key);
-        } else {
-            note_vxlan_key_freed(any_key);
-        }
-        txn.onRollback("decap_any note of VXLAN tunnel sw_if " + std::to_string(new_sw_if_index),
-                [this, any_key, decap_any]()
-                {
-                    if (decap_any) {
-                        note_vxlan_key_freed(any_key);
-                    } else {
-                        note_vxlan_key_added(any_key);
-                    }
-                    return 0;
-                });
-    }
 
     m_switch_db->reattachRoutesForNexthops(detached_routes);
     txn.onRollback("routes over VXLAN tunnel sw_if " + std::to_string(new_sw_if_index),
@@ -934,7 +879,7 @@ void
 TunnelManager::repoint_vxlan_encap_entries(
     _In_ uint32_t from_sw_if_index,
     _In_ uint32_t to_sw_if_index,
-    _In_ bool decap_any,
+    _In_ bool l3_promisc,
     _In_ bool has_encap_router_mac,
     _In_ const std::array<uint8_t, 6>& encap_router_mac)
 {
@@ -946,7 +891,7 @@ TunnelManager::repoint_vxlan_encap_entries(
                 candidate.tunnel_data.sw_if_index = to_sw_if_index;
                 candidate.tunnel_data.has_encap_router_mac = has_encap_router_mac;
                 candidate.tunnel_data.encap_router_mac = encap_router_mac;
-                candidate.req.decap_any = decap_any;
+                candidate.req.l3_promisc = l3_promisc;
             }
         }
     }
@@ -955,7 +900,7 @@ TunnelManager::repoint_vxlan_encap_entries(
             shared_pair.second.tunnel_data.sw_if_index = to_sw_if_index;
             shared_pair.second.tunnel_data.has_encap_router_mac = has_encap_router_mac;
             shared_pair.second.tunnel_data.encap_router_mac = encap_router_mac;
-            shared_pair.second.req.decap_any = decap_any;
+            shared_pair.second.req.l3_promisc = l3_promisc;
         }
     }
 }
@@ -1101,20 +1046,12 @@ TunnelManager::attach_nexthop_vxlan_decap(
         return SAI_STATUS_SUCCESS;
     }
 
-    // VPP reads decap_any only when creating the VXLAN tunnel, so a
+    // VPP reads l3_promisc only when creating the VXLAN tunnel, so a
     // P2MP tunnel created before its VNI was mapped must be recreated
-    // with decap_any enabled while any routes referencing it are rebound.
-    if (tunnel_is_p2mp && !entry.req.decap_any) {
-        sai_status_t status = recreate_vpp_vxlan_encap_with_decap_any(entry, true);
-        // Another tunnel holds the key of the source-independent decap
-        // entry: held back, not failed, until that tunnel goes
-        if (status == SAI_STATUS_ITEM_ALREADY_EXISTS) {
-            SWSS_LOG_ERROR("VXLAN tunnel VNI %u of next hop %s keeps sending only "
-                           "while another tunnel holds its decap key", vni, nh_id.c_str());
-            return SAI_STATUS_SUCCESS;
-        }
-        if (status != SAI_STATUS_SUCCESS) {
-            SWSS_LOG_ERROR("Failed to enable decap_any for VNI %u on next hop %s",
+    // with it while any routes referencing it are rebound.
+    if (tunnel_is_p2mp && !entry.req.l3_promisc) {
+        if (recreate_vpp_vxlan_encap_with_l3_promisc(entry, true) != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to enable l3_promisc for VNI %u on next hop %s",
                            vni, nh_id.c_str());
             return SAI_STATUS_FAILURE;
         }
@@ -1217,14 +1154,14 @@ TunnelManager::install_nexthop_vxlan_decap_for_key(
 }
 
 void
-TunnelManager::clear_shared_vxlan_decap_any(
+TunnelManager::clear_shared_vxlan_l3_promisc(
     _In_ const SharedEncapKey& key)
 {
     SWSS_LOG_ENTER();
 
     auto shared_it = m_shared_encap_tunnels.find(key);
     if (shared_it == m_shared_encap_tunnels.end() ||
-        !shared_it->second.req.decap_any ||
+        !shared_it->second.req.l3_promisc ||
         !shared_it->second.decap_owners.empty() ||
         shared_it->second.owner_neighbors.empty()) {
         return;
@@ -1239,8 +1176,8 @@ TunnelManager::clear_shared_vxlan_decap_any(
     }
     for (auto& entry : nh_it->second) {
         if (entry.key == key) {
-            if (recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
-                SWSS_LOG_ERROR("Failed to clear decap_any of VXLAN tunnel VNI %u with no decap",
+            if (recreate_vpp_vxlan_encap_with_l3_promisc(entry, false) != SAI_STATUS_SUCCESS) {
+                SWSS_LOG_ERROR("Failed to clear l3_promisc of VXLAN tunnel VNI %u with no decap",
                                key.endpoint.vni);
             }
             return;
@@ -1343,10 +1280,10 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
             entry.tunnel_data.bd_id = 0;
             entry.tunnel_data.decap_host_if.clear();
 
-            if (entry.req.decap_any && !shared_still_has_decap &&
+            if (entry.req.l3_promisc && !shared_still_has_decap &&
                 shared_it == m_shared_encap_tunnels.end()) {
-                if (recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
-                    SWSS_LOG_ERROR("Failed to clear decap_any for VNI %u on next hop %s",
+                if (recreate_vpp_vxlan_encap_with_l3_promisc(entry, false) != SAI_STATUS_SUCCESS) {
+                    SWSS_LOG_ERROR("Failed to clear l3_promisc for VNI %u on next hop %s",
                                    vni, nh_obj->get_id().c_str());
                 }
             }
@@ -1355,9 +1292,9 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
 
     for (const auto& key : no_decap_keys) {
         // a next hop kept out of the decap into this VRF can have its own
-        // now, before decap_any goes
+        // now, before l3_promisc goes
         install_nexthop_vxlan_decap_for_key(key, map_entry_oid);
-        clear_shared_vxlan_decap_any(key);
+        clear_shared_vxlan_l3_promisc(key);
     }
 }
 
@@ -1474,12 +1411,12 @@ TunnelManager::acquire_shared_vxlan_encap(
          * The L2VNI of the VNI kept the VPP tunnel when the last next hop
          * through it went: send through it again, as when the next hop came
          * first. It is in the VLAN's bridge domain and created without
-         * decap_any, so it cannot decapsulate into a VRF.
+         * l3_promisc, so it cannot decapsulate into a VRF.
          */
         const L2Tunnel* l2 = l2_tunnel_of(key);
         if (l2) {
             const TunnelVPPData& l2_data = l2->data;
-            if (l2_data.tunnel_term_oid != SAI_NULL_OBJECT_ID || vrf || req.decap_any) {
+            if (l2_data.tunnel_term_oid != SAI_NULL_OBJECT_ID || vrf || req.l3_promisc) {
                 SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel%s; "
                                "a next hop cannot %s through it",
                                l2_data.sw_if_index, req.vni,
@@ -1487,7 +1424,7 @@ TunnelManager::acquire_shared_vxlan_encap(
                                    ? " of a static termination" : "",
                                l2_data.tunnel_term_oid != SAI_NULL_OBJECT_ID
                                    ? "send" : "decapsulate into a VRF");
-                return req.decap_any ? SAI_STATUS_NOT_SUPPORTED : SAI_STATUS_FAILURE;
+                return req.l3_promisc ? SAI_STATUS_NOT_SUPPORTED : SAI_STATUS_FAILURE;
             }
             std::array<uint8_t, 6> local_mac{};
             if (get_vxlan_inner_src_mac(SAI_NULL_OBJECT_ID, local_mac) != SAI_STATUS_SUCCESS) {
@@ -1569,9 +1506,9 @@ TunnelManager::acquire_shared_vxlan_encap(
     }
 
     SharedVxlanEncapTunnel& shared = shared_it->second;
-    if (req.decap_any && !shared.req.decap_any) {
+    if (req.l3_promisc && !shared.req.l3_promisc) {
         /*
-         * VPP reads decap_any only when it creates a tunnel: recreate the
+         * VPP reads l3_promisc only when it creates a tunnel: recreate the
          * tunnel with it, through a next hop of the tunnel, as for a VRF map
          * that comes after the next hop.
          */
@@ -1589,11 +1526,11 @@ TunnelManager::acquire_shared_vxlan_encap(
             }
         }
         if (!active) {
-            SWSS_LOG_ERROR("Existing VXLAN encap tunnel VNI %u lacks source-independent decap",
+            SWSS_LOG_ERROR("Existing VXLAN encap tunnel VNI %u lacks L3-promiscuous receive",
                            req.vni);
             return SAI_STATUS_NOT_SUPPORTED;
         }
-        if (recreate_vpp_vxlan_encap_with_decap_any(*active, true) != SAI_STATUS_SUCCESS) {
+        if (recreate_vpp_vxlan_encap_with_l3_promisc(*active, true) != SAI_STATUS_SUCCESS) {
             return SAI_STATUS_FAILURE;
         }
     }
@@ -1847,7 +1784,7 @@ TunnelManager::release_shared_vxlan_encap(
         txn.onRollback("decap of shared VXLAN tunnel sw_if " + std::to_string(saved_decap.sw_if_index),
                 [this, key = entry.key, nexthop_oid, saved_decap]() mutable
                 {
-                    // a decap_any clear after the release recreates the tunnel
+                    // an l3_promisc clear after the release recreates the tunnel
                     auto sit = m_shared_encap_tunnels.find(key);
                     if (sit != m_shared_encap_tunnels.end()) {
                         saved_decap.sw_if_index = sit->second.tunnel_data.sw_if_index;
@@ -1908,8 +1845,8 @@ TunnelManager::release_shared_vxlan_encap(
     if (last_decap) {
         // a next hop kept out of the decap into another VRF can have its own
         install_nexthop_vxlan_decap_for_key(entry.key);
-        // the release is done; a tunnel left with decap_any only bars an L2VNI
-        clear_shared_vxlan_decap_any(entry.key);
+        // the release is done; a tunnel left with l3_promisc only bars an L2VNI
+        clear_shared_vxlan_l3_promisc(entry.key);
     }
     scope.commit();
     return SAI_STATUS_SUCCESS;
@@ -2125,10 +2062,12 @@ TunnelManager::acquire_protection_vxlan_tunnel(
         req.vni = vni;
         // Create the tunnel the way an EVPN route next hop to this peer and
         // L3VNI through the P2MP VTEP does, so that next hop can share it:
-        // VPP reads decap_any only when it creates a tunnel. The protection
+        // VPP reads l3_promisc only when it creates a tunnel. The protection
         // next hop's own tunnel is orchagent's P2P tunnel to the peer, so its
-        // peer mode does not decide.
-        req.decap_any = true;
+        // peer mode does not decide. Not decap_any: the L2 protection node
+        // marks every frame a member receives as the peer's, so a member
+        // must not take the source-independent decap entry of the VNI.
+        req.l3_promisc = true;
         sai_ip_address_t src_addr = src_ip;
         sai_ip_address_t dst_addr = dst_ip;
         sai_ip_address_t_to_vpp_ip_addr_t(src_addr, req.src_address);
@@ -2215,11 +2154,11 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                     return SAI_STATUS_OBJECT_IN_USE;
                 }
                 // Next hops that only send created the tunnel without
-                // decap_any. Recreate it with decap_any as a new tunnel would
+                // l3_promisc. Recreate it with l3_promisc as a new tunnel would
                 // have, or a route next hop that decapsulates could not share
                 // it while this decap is there. A failure after it puts the
                 // tunnel back with the scope.
-                if (!shared.req.decap_any) {
+                if (!shared.req.l3_promisc) {
                     VxlanEncapEntry* active = nullptr;
                     auto nh_it = shared.owner_neighbors.empty()
                         ? m_tunnel_encap_nexthop_map.end()
@@ -2232,13 +2171,11 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                             }
                         }
                     }
-                    sai_status_t recreate_status = active
-                        ? recreate_vpp_vxlan_encap_with_decap_any(*active, true) : SAI_STATUS_FAILURE;
-                    if (recreate_status != SAI_STATUS_SUCCESS) {
-                        SWSS_LOG_ERROR("Failed to enable decap_any on VXLAN tunnel VNI %u for "
+                    if (!active ||
+                        recreate_vpp_vxlan_encap_with_l3_promisc(*active, true) != SAI_STATUS_SUCCESS) {
+                        SWSS_LOG_ERROR("Failed to enable l3_promisc on VXLAN tunnel VNI %u for "
                                        "protection next hop %s", vni, nh_id.c_str());
-                        return recreate_status == SAI_STATUS_ITEM_ALREADY_EXISTS
-                            ? recreate_status : SAI_STATUS_FAILURE;
+                        return SAI_STATUS_FAILURE;
                     }
                 }
                 TunnelVPPData decap_data = shared.tunnel_data;
@@ -2340,7 +2277,6 @@ TunnelManager::release_protection_vxlan_tunnel(
         return SAI_STATUS_SUCCESS;
     }
 
-    const auto decap_vrf = shared.tunnel_data.ip_vrf;
     if (last_decap) {
         shared.tunnel_data.bd_id = 0;
         shared.tunnel_data.ip_vrf = nullptr;
@@ -2353,36 +2289,7 @@ TunnelManager::release_protection_vxlan_tunnel(
     if (last_decap) {
         // as in release_shared_vxlan_encap
         install_nexthop_vxlan_decap_for_key(key);
-        clear_shared_vxlan_decap_any(key);
-
-        // A tunnel VPP did not make again without decap_any, such as one it
-        // refused to delete, may have the source-independent decap entry,
-        // taken from a decap term of its VTEP, with nothing to decapsulate
-        // into. The decap comes back, the path keeps the tunnel, and the
-        // release is tried again, as when the tunnel itself fails to go.
-        auto kept_it = m_shared_encap_tunnels.find(key);
-        if (decap_vrf && kept_it != m_shared_encap_tunnels.end() &&
-            kept_it->second.req.decap_any && kept_it->second.decap_owners.empty() &&
-            kept_it->second.tunnel_data.sw_if_index != UINT32_MAX) {
-            SharedVxlanEncapTunnel& kept = kept_it->second;
-            TunnelVPPData decap_data = kept.tunnel_data;
-            decap_data.ip_vrf = decap_vrf;
-            // a failed create leaves no bridge domain ID, so the retry
-            // removes nothing before it tries again
-            const bool restored = create_vpp_vxlan_decap(decap_data) == SAI_STATUS_SUCCESS;
-            kept.tunnel_data = decap_data;
-            kept.decap_owners.insert(nexthop_oid);
-            kept.protection_owners.emplace(nexthop_oid, 1);
-            if (restored) {
-                refresh_l3_vni_router_mac(decap_vrf->m_obj_id);
-            } else {
-                SWSS_LOG_ERROR("Failed to restore decap of VXLAN tunnel sw_if %u VNI %u "
-                               "that kept decap_any", kept.tunnel_data.sw_if_index, kept.req.vni);
-            }
-            // what is here now is what VPP has: the retry starts from it
-            scope.commit();
-            return SAI_STATUS_FAILURE;
-        }
+        clear_shared_vxlan_l3_promisc(key);
     }
     scope.commit();
     if (decap_freed) {
@@ -3840,7 +3747,7 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
     if (shares_l3) {
         const SharedVxlanEncapTunnel& shared = shared_it->second;
         if (tunnel_term_oid != SAI_NULL_OBJECT_ID ||
-            !shared.decap_owners.empty() || shared.req.decap_any) {
+            !shared.decap_owners.empty() || shared.req.l3_promisc) {
             SWSS_LOG_ERROR("VXLAN tunnel src=%s dst=%s VNI=%u (sw_if %u) is an L3 "
                            "tunnel that %s; it cannot also be an L2 tunnel in VLAN %u",
                            src_str, dst_str, vni, shared.tunnel_data.sw_if_index,
@@ -5068,11 +4975,10 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  * IPv4 cannot use 0.0.0.0 either. VPP keys an IPv4 tunnel on
  * (remote | local << 32, port/fib/vni), and patch 0017 keys the
  * source-independent entry of a decap_any tunnel on the same key with
- * remote 0. A 0.0.0.0 dst makes the term's own key equal to that wildcard key:
- *  - a decap_any EVPN next-hop tunnel from the same VTEP and VNI, created
- *    first, owns the wildcard key and VPP rejects the term as a duplicate;
- *  - created after the term, it overwrites that key, and deleting the term
- *    then looks the key up and deletes the next-hop tunnel instead.
+ * remote 0. A 0.0.0.0 dst makes the term's own key equal to that wildcard
+ * key: VPP would refuse the term as a duplicate of another term from the same
+ * VTEP that holds the key, and deleting the term would look the key up and
+ * could delete that term instead.
  * The IPv4 dst is the term's bridge domain ID in 240.0.0.0/8, which is
  * reserved (class E), so no real VTEP should use it, and not multicast.
  * Should a next hop or an L2VNI have a tunnel to a placeholder all the same,
@@ -5128,17 +5034,6 @@ TunnelManager::vxlan_tunnel_key_held(
         return other_port == port && (!with_src || other.src == src);
     };
 
-    // VPP keys the source-independent decap entry of an IPv6 decap_any
-    // tunnel like a tunnel to its local address
-    if (!with_src && !exact_only) {
-        for (const auto& kv : m_shared_encap_tunnels) {
-            if (kv.first.endpoint.vni == vni && kv.first.endpoint.src == key.dst &&
-                kv.second.req.decap_any && kv.second.req.dst_port == port) {
-                return true;
-            }
-        }
-    }
-
     // The maps sort by (VNI, remote, local) first, so the keys at or after an
     // empty local address and port 0 are those of the tunnels to dst_ip
     key.src.clear();
@@ -5176,7 +5071,8 @@ TunnelManager::vxlan_tunnel_key_held(
             if (term_key.dst == key.dst && same_key(term_key, td.vxlan_port)) {
                 return true;
             }
-            // a term is decap_any
+            // VPP keys the source-independent decap entry of an IPv6 term
+            // like a tunnel to its local address
             if (!with_src && !exact_only && term_key.src == key.dst) {
                 return true;
             }
@@ -5228,8 +5124,8 @@ TunnelManager::note_vxlan_keys_added(
 {
     SWSS_LOG_ENTER();
 
-    // A source-independent decap entry that another decap_any tunnel has is
-    // not taken from free: VPP hands it from one to the other
+    // A source-independent decap entry that another decap term has is not
+    // taken from free: VPP hands it from one to the other
     note_vxlan_key_added(vxlan_vpp_key(req.src_address, req.dst_address, req.vni, req.dst_port));
     if (req.decap_any && !decap_any_entry_shared(req, sw_if_index)) {
         note_vxlan_key_added(vxlan_decap_any_key(req.src_address, req.vni, req.dst_port));
@@ -5245,8 +5141,8 @@ TunnelManager::note_vxlan_keys_freed(
 
     // An add that failed on the tunnel's key, or on that of its
     // source-independent decap entry, may get it now. VPP points that entry
-    // at another decap_any tunnel from the same local address with the same
-    // VNI and port, if there is one, and the entry stays.
+    // at another decap term from the same local address with the same VNI
+    // and port, if there is one, and the entry stays.
     note_vxlan_key_freed(vxlan_vpp_key(req.src_address, req.dst_address, req.vni, req.dst_port));
     if (req.decap_any && !decap_any_entry_shared(req, sw_if_index)) {
         note_vxlan_key_freed(vxlan_decap_any_key(req.src_address, req.vni, req.dst_port));
@@ -5262,13 +5158,6 @@ TunnelManager::decap_any_entry_shared(
 
     const VxlanVppKey key = vxlan_decap_any_key(req.src_address, req.vni, req.dst_port);
 
-    for (const auto& kv : m_shared_encap_tunnels) {
-        const auto& other = kv.second;
-        if (other.req.decap_any && other.tunnel_data.sw_if_index != sw_if_index &&
-            vxlan_decap_any_key(other.req.src_address, other.req.vni, other.req.dst_port) == key) {
-            return true;
-        }
-    }
     for (const auto& term : m_vxlan_decap_term_map) {
         for (const auto& td : term.second) {
             if (td.sw_if_index == sw_if_index) {
@@ -5448,9 +5337,7 @@ TunnelManager::remove_vxlan_tunnel_after_failed_add(
         want_vxlan_key(req);
         return;
     }
-    // A decap_any tunnel would also hold the source-independent decap entry
-    // of the VNI that a decap term has, and drop what it decapsulates, as it
-    // is in no bridge domain. A retry would hit its key. What VPP may have
+    // A retry would hit the key of a tunnel VPP made. What VPP may have
     // made is taken and given back in this request, so the delete notes
     // nothing, whether or not VPP had the tunnel.
     const bool notes_were_paused = m_vxlan_key_notes_paused;
