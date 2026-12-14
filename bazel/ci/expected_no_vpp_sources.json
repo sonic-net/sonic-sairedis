@@ -858,7 +858,7 @@
   "make_input_drift_guard": {
     "configure_ac": {
       "path": "configure.ac",
-      "sha256": "477d383058f9bdce63f3550c0b5b5c3a6a5efc84bac984c583c4605b39aab8b9"
+      "sha256": "ebd21a45f921bf4cf34bc6ad755042e71cb10bb9ced1843233dd95ca76846720"
     },
     "hash_algorithm": "sha256",
     "hash_basis": "Raw index-blob and working-tree file bytes for paths tracked by the main repository index.",
@@ -891,7 +891,7 @@
       "unittest/saidump/Makefile.am": "4ac16bfd156c8129bafbcdc7f08f88b66bcb3aac190269efe5c1e98ba65a29fb",
       "unittest/saisdkdump/Makefile.am": "cd389c61c35b266ee8b2fc9d5e026c895585ce738103ef904b8d2fa85d04ce3a",
       "unittest/syncd/Makefile.am": "a0eff6ccef5df9b8a855ce1a128b85479a308b6f74b60366332e26326b867dd6",
-      "unittest/vslib/Makefile.am": "1bf42b41a293f9cbc158dbf3c845c68b1b61a738f32c7ad5ab12a7c32ab4444d",
+      "unittest/vslib/Makefile.am": "32e9a320a17c4f66fec79ea7601443b9697a023913ffb8f5a00601169ba30a90",
       "vslib/Makefile.am": "45802dc1ca6c8283c8358b4056ac250c81096ad6bb95fbadaeb4193becf3d3a8"
     }
   },

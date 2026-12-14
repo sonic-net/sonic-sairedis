@@ -71,6 +71,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
+				vpp_sonic_ext_subnet_decap_supported vpp_sonic_ext_subnet_decap_add_del \
 				vpp_ipip_tunnel_add vpp_ipip_tunnel_del vpp_get_swif_name vpp_sw_interface_find_by_ip \
 				vpp_my_sid_entry_add_del vpp_sidlist_add vpp_sidlist_del \
 				vpp_sr_steer_add_del vpp_sr_set_encap_source \
