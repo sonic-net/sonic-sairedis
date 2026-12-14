@@ -101,6 +101,8 @@ cc_library(
         "PortMapParser.cpp",
         "PortStateChangeHandler.cpp",
         "RedisClient.cpp",
+        "RedisCommandArgs.cpp",
+        "RedisConnectionPipeline.cpp",
         "RedisNotificationProducer.cpp",
         "RequestShutdownCommandLineOptions.cpp",
         "SaiAttr.cpp",

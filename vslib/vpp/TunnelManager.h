@@ -71,6 +71,8 @@ namespace saivs
             SWSS_LOG_ENTER();
             memset(&src_ip, 0, sizeof(src_ip));
             memset(&dst_ip, 0, sizeof(dst_ip));
+            memset(&subnet_dst, 0, sizeof(subnet_dst));
+            memset(&subnet_src, 0, sizeof(subnet_src));
         }
 
         u_int32_t sw_if_index = 0;
@@ -80,6 +82,12 @@ namespace saivs
         u_int8_t flags = 0;                                 // tunnel_encap_decap_flags
         sai_object_id_t tunnel_oid = SAI_NULL_OBJECT_ID;    // referenced SAI tunnel object
         uint32_t vrf_id = 0;                                // vrf
+        // MP2MP term: a sonic_ext subnet decap entry, on the shared decap tunnel
+        bool is_subnet_decap = false;
+        vpp_ip_addr_t subnet_dst;                           // outer dst prefix
+        uint8_t subnet_dst_len = 0;
+        vpp_ip_addr_t subnet_src;                           // outer src prefix
+        uint8_t subnet_src_len = 0;
     };
 
     class TunnelManager {
@@ -701,7 +709,9 @@ namespace saivs
          * @brief Create an IPIP decap tunnel triggered by a tunnel decap term entry.
          *
          * Reads DST_IP, SRC_IP, TYPE from the term entry and TTL/DSCP/ECN modes
-         * from the referenced tunnel object.
+         * from the referenced tunnel object. An MP2MP term, which also has
+         * DST_IP_MASK and SRC_IP_MASK, is a sonic_ext subnet decap entry (see
+         * create_ipip_subnet_decap_term()).
          *
          * @param serializedObjectId The serialized tunnel decap term entry ID.
          * @param switch_id The switch ID.
@@ -773,6 +783,70 @@ namespace saivs
          * @brief Map SAI tunnel TTL/DSCP/ECN modes to VPP tunnel_encap_decap_flags.
          */
         uint8_t map_sai_to_vpp_flags(const SaiObject *tunnel_obj);
+
+        /**
+         * @brief Program an MP2MP tunnel term: decapsulate the IP-in-IP
+         * packets whose outer destination and source fall in its prefixes.
+         *
+         * VPP's ipip decapsulates only packets to a local address, so the
+         * term is a sonic_ext subnet decap entry instead, which decapsulates
+         * on an ingress feature node. Its inner packet is received on a
+         * decap-only MP2P tunnel with no address, one per address family
+         * that all the MP2MP terms share; the entry carries the decap flags
+         * of the term's tunnel. The steps are undone if the request fails.
+         */
+        sai_status_t create_ipip_subnet_decap_term(
+            _In_ sai_object_id_t term_oid,
+            _In_ const std::string &serializedObjectId,
+            _In_ sai_object_id_t tunnel_oid,
+            _In_ const SaiObject *tunnel_obj,
+            _In_ sai_object_id_t vr_oid,
+            _In_ const sai_ip_prefix_t &dst,
+            _In_ const sai_ip_prefix_t &src);
+
+        /**
+         * @brief Remove the subnet decap entry of an MP2MP term, then release
+         * the shared decap tunnel.
+         */
+        sai_status_t remove_ipip_subnet_decap_term(
+            _In_ const std::string &serializedObjectId,
+            _In_ const IpIpTunnelVPPData &data);
+
+        /**
+         * @brief Let a P2P or P2MP term win over an MP2MP term whose prefixes
+         * it overlaps.
+         *
+         * The subnet decap node runs before the IP lookup that takes a
+         * packet to a P2P or P2MP term's tunnel, so the overlap is a subnet
+         * decap entry too: the term's own address, then its peer for P2P or
+         * the MP2MP term's source prefix for P2MP, on the term's tunnel. The
+         * node prefers it, of the longer destination prefix. Entries the same
+         * overlap of several MP2MP terms yields are shared. The steps are
+         * undone if the request fails.
+         */
+        sai_status_t add_subnet_decap_overlap(
+            _In_ sai_object_id_t exact_oid,
+            _In_ const IpIpTunnelVPPData &exact,
+            _In_ sai_object_id_t mp2mp_oid,
+            _In_ const IpIpTunnelVPPData &mp2mp);
+
+        /**
+         * @brief Remove the overlap entries of a P2P, P2MP or MP2MP term (see
+         * add_subnet_decap_overlap()).
+         */
+        sai_status_t remove_subnet_decap_overlaps(_In_ sai_object_id_t term_oid);
+
+        bool has_subnet_decap_terms() const
+        {
+            SWSS_LOG_ENTER();
+
+            for (const auto &term : m_ipip_term_map) {
+                if (term.second.is_subnet_decap) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         /**
          * @brief The VPP IPIP tunnels the encap nexthops of a tunnel use.
@@ -877,12 +951,15 @@ namespace saivs
          *            req.src_address is also used for the unnumbered IP search.
          * @param vrf_id VRF to assign the tunnel interface to and scope the unnumbered IP search.
          * @param sw_if_index Output: VPP sw_if_index of the created tunnel.
+         * @param unnumbered Whether to borrow the IP of the interface owning
+         *            req.src_address; a tunnel with no source has none.
          * @return SAI_STATUS_SUCCESS on success, error on failure (tunnel cleaned up).
          */
         sai_status_t create_ipip_vpp_tunnel(
             _Inout_ vpp_ipip_tunnel_t &req,
             _In_ uint32_t vrf_id,
-            _Out_ uint32_t &sw_if_index);
+            _Out_ uint32_t &sw_if_index,
+            _In_ bool unnumbered = true);
 
         /**
          * @brief Tear down and delete a VPP IPIP tunnel.
@@ -932,6 +1009,8 @@ namespace saivs
             // tunnel_encap_decap_flags VPP created the tunnel with, which it
             // keeps for the tunnel's lifetime, whoever uses it
             uint8_t flags;
+            // VRF of the tunnel interface
+            uint32_t vrf_id;
         };
 
 
@@ -947,6 +1026,22 @@ namespace saivs
 
         // IPIP tunnel ref count map
         std::unordered_map<IpIpTunnelKey, IpIpTunnelRef, IpIpTunnelKeyHash> m_ipip_tunnel_refcount;
+
+        // Subnet decap entry of a P2P or P2MP term overlapping MP2MP terms
+        struct SubnetDecapOverlap {
+            uint32_t vrf_id;
+            vpp_ip_addr_t dst;
+            uint8_t dst_len;
+            vpp_ip_addr_t src;
+            uint8_t src_len;
+            uint32_t sw_if_index;
+            uint8_t flags;
+            uint32_t refcount;
+        };
+        // "vrf dst/len src/len" -> entry
+        std::map<std::string, SubnetDecapOverlap> m_subnet_decap_overlaps;
+        // (P2P or P2MP term, MP2MP term) -> the key of their entry
+        std::map<std::pair<sai_object_id_t, sai_object_id_t>, std::string> m_subnet_decap_overlap_owners;
 
         // VPP IPIP tunnels with loopback packet action DROP. VPP resets the
         // action of a tunnel it deletes.
