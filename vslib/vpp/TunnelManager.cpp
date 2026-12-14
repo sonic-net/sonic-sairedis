@@ -3245,7 +3245,8 @@ std::size_t TunnelManagerIpIp::IpIpTunnelKeyHash::operator()(const IpIpTunnelKey
 sai_status_t TunnelManagerIpIp::create_ipip_vpp_tunnel(
     _Inout_ vpp_ipip_tunnel_t &req,
     _In_ uint32_t vrf_id,
-    _Out_ uint32_t &sw_if_index)
+    _Out_ uint32_t &sw_if_index,
+    _In_ bool unnumbered)
 {
     SWSS_LOG_ENTER();
 
@@ -3301,7 +3302,7 @@ sai_status_t TunnelManagerIpIp::create_ipip_vpp_tunnel(
 
     // Set unnumbered — borrow IP from the interface that owns req.src_address
     uint32_t owner_sw_if_index = 0;
-    if (vpp_sw_interface_find_by_ip(&req.src_address, vrf_id, &owner_sw_if_index) == 0) {
+    if (unnumbered && vpp_sw_interface_find_by_ip(&req.src_address, vrf_id, &owner_sw_if_index) == 0) {
         ret = sw_interface_set_unnumbered(sw_if_index, owner_sw_if_index, true);
         if (ret < 0) {
             SWSS_LOG_ERROR("IpIp: failed to set interface unnumbered sw_if=%u use sw_if=%u ret=%d",
@@ -3313,7 +3314,7 @@ sai_status_t TunnelManagerIpIp::create_ipip_vpp_tunnel(
                             sw_if_index, owner_ifname ? owner_ifname : "?", owner_sw_if_index);
         }
     }
-    else {
+    else if (unnumbered) {
         char ip_str[INET6_ADDRSTRLEN];
         vpp_ip_addr_t_to_string(&req.src_address, ip_str, sizeof(ip_str));
         SWSS_LOG_WARN("IpIp: no interface found for IP %s in vrf %u yet, deferring unnumbered for sw_if=%u",
@@ -3329,6 +3330,7 @@ sai_status_t TunnelManagerIpIp::create_ipip_vpp_tunnel(
     ref_data.sw_if_index = sw_if_index;
     ref_data.refcount = 1;
     ref_data.flags = req.flags;
+    ref_data.vrf_id = vrf_id;
     m_ipip_tunnel_refcount[key] = ref_data;
 
     return SAI_STATUS_SUCCESS;
@@ -3446,18 +3448,34 @@ sai_status_t TunnelManagerIpIp::create_ipip_tunnel_term(
     sai_object_id_t vr_oid = SAI_NULL_OBJECT_ID;
     int32_t term_type = SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP;
     bool has_src_ip = false;
+    bool has_dst_ip = false;
+    sai_ip_address_t dst_mask; // MP2MP only
+    sai_ip_address_t src_mask;
+    bool has_dst_mask = false;
+    bool has_src_mask = false;
 
     memset(&dst_ip, 0, sizeof(dst_ip));
     memset(&src_ip, 0, sizeof(src_ip));
+    memset(&dst_mask, 0, sizeof(dst_mask));
+    memset(&src_mask, 0, sizeof(src_mask));
 
     for (uint32_t i = 0; i < attr_count; i++) {
         switch (attr_list[i].id) {
             case SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP:
                 dst_ip = attr_list[i].value.ipaddr;
+                has_dst_ip = true;
                 break;
             case SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP:
                 src_ip = attr_list[i].value.ipaddr;
                 has_src_ip = true;
+                break;
+            case SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP_MASK:
+                dst_mask = attr_list[i].value.ipaddr;
+                has_dst_mask = true;
+                break;
+            case SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP_MASK:
+                src_mask = attr_list[i].value.ipaddr;
+                has_src_mask = true;
                 break;
             case SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_ACTION_TUNNEL_ID:
                 tunnel_oid = attr_list[i].value.oid;
@@ -3499,8 +3517,26 @@ sai_status_t TunnelManagerIpIp::create_ipip_tunnel_term(
         case SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP:
             vpp_mode = IpIpTunnelVPPData::TUNNEL_API_MODE_MP2P;
             break;
-        case SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_MP2P:
         case SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_MP2MP:
+        {
+            if (!has_dst_ip || !has_dst_mask || !has_src_ip || !has_src_mask) {
+                SWSS_LOG_ERROR("IpIp: MP2MP tunnel term %s needs DST_IP, DST_IP_MASK, SRC_IP and SRC_IP_MASK",
+                               serializedObjectId.c_str());
+                return SAI_STATUS_MANDATORY_ATTRIBUTE_MISSING;
+            }
+            sai_ip_prefix_t dst;
+            sai_ip_prefix_t src;
+            if (!sai_ip_prefix_from_mask(dst_ip, dst_mask, dst) ||
+                !sai_ip_prefix_from_mask(src_ip, src_mask, src) ||
+                dst.addr_family != src.addr_family) {
+                SWSS_LOG_ERROR("IpIp: MP2MP tunnel term %s: its addresses and masks are not of one family",
+                               serializedObjectId.c_str());
+                return SAI_STATUS_INVALID_PARAMETER;
+            }
+            return create_ipip_subnet_decap_term(term_oid, serializedObjectId, tunnel_oid,
+                                                 tunnel_db_obj.get(), vr_oid, dst, src);
+        }
+        case SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_MP2P:
         default:
             SWSS_LOG_ERROR("IpIp Tunnel: Unsupported tunnel term type %d", term_type);
             return SAI_STATUS_NOT_SUPPORTED;
@@ -3553,6 +3589,19 @@ sai_status_t TunnelManagerIpIp::create_ipip_tunnel_term(
     data.vrf_id = overlay_vrf_id;
     m_ipip_term_map[term_oid] = data;
 
+    if (has_subnet_decap_terms()) {
+        auto &txn = VppTransaction::current();
+        txn.onRollback("tunnel of " + serializedObjectId,
+                       [this, sw_if_index]() { return static_cast<int>(remove_ipip_vpp_tunnel(sw_if_index)); });
+        txn.onRollback("bookkeeping of " + serializedObjectId,
+                       [this, term_oid]() { m_ipip_term_map.erase(term_oid); return 0; });
+        for (const auto &term : m_ipip_term_map) {
+            if (term.second.is_subnet_decap) {
+                CHECK_STATUS_QUIET(add_subnet_decap_overlap(term_oid, data, term.first, term.second));
+            }
+        }
+    }
+
     SWSS_LOG_NOTICE("IpIp: created tunnel term %s: sw_if=%u mode=%s",
                     serializedObjectId.c_str(), sw_if_index,
                     vpp_mode == IpIpTunnelVPPData::TUNNEL_API_MODE_P2P ? "P2P" : "MP2P");
@@ -3575,6 +3624,15 @@ sai_status_t TunnelManagerIpIp::remove_ipip_tunnel_term(
         return SAI_STATUS_SUCCESS;
     }
 
+    // An overlap entry goes before the terms and tunnel it is made of
+    CHECK_STATUS_QUIET(remove_subnet_decap_overlaps(term_oid));
+
+    if (it->second.is_subnet_decap) {
+        CHECK_STATUS_QUIET(remove_ipip_subnet_decap_term(serializedObjectId, it->second));
+        m_ipip_term_map.erase(it);
+        return SAI_STATUS_SUCCESS;
+    }
+
     uint32_t sw_if_index = it->second.sw_if_index;
     sai_status_t status = remove_ipip_vpp_tunnel(sw_if_index);
     if (status != SAI_STATUS_SUCCESS) {
@@ -3588,6 +3646,309 @@ sai_status_t TunnelManagerIpIp::remove_ipip_tunnel_term(
 
     m_ipip_term_map.erase(it);
 
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t TunnelManagerIpIp::create_ipip_subnet_decap_term(
+    _In_ sai_object_id_t term_oid,
+    _In_ const std::string &serializedObjectId,
+    _In_ sai_object_id_t tunnel_oid,
+    _In_ const SaiObject *tunnel_obj,
+    _In_ sai_object_id_t vr_oid,
+    _In_ const sai_ip_prefix_t &dst,
+    _In_ const sai_ip_prefix_t &src)
+{
+    SWSS_LOG_ENTER();
+
+    if (!vpp_sonic_ext_subnet_decap_supported()) {
+        SWSS_LOG_ERROR("IpIp: MP2MP tunnel term %s not supported: VPP has no sonic_ext subnet decap API",
+                       serializedObjectId.c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+    // VPP ignores the entries while the feature is off
+    bool enabled = false;
+    CHECK_STATUS_QUIET(sonicExtFeatureEnabled("subnet-decap", enabled));
+    if (!enabled) {
+        SWSS_LOG_ERROR("IpIp: MP2MP tunnel term %s not supported: sonic-ext subnet-decap is disabled",
+                       serializedObjectId.c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+
+    uint32_t vrf_id = resolve_vrf_id(vr_oid);
+    bool is_ipv6 = dst.addr_family == SAI_IP_ADDR_FAMILY_IPV6;
+    // Of the tunnel's flags, a decap takes only the ECN copy
+    uint8_t flags = map_sai_to_vpp_flags(tunnel_obj) & 0x10; // TUNNEL_API_ENCAP_DECAP_FLAG_DECAP_COPY_ECN
+
+    // The shared decap tunnel of the family sends nothing: its destination
+    // is the MP2P wildcard. VPP rejects a source equal to the destination,
+    // so the source is 0.0.0.1 or ::1, never a local destination of a packet
+    // nor a P2MP term's address: ipip-input never matches the tunnel.
+    vpp_ipip_tunnel_t req;
+    memset(&req, 0, sizeof(req));
+    req.instance = ~0;
+    req.mode = IpIpTunnelVPPData::TUNNEL_API_MODE_MP2P;
+    req.src_address.sa_family = is_ipv6 ? AF_INET6 : AF_INET;
+    req.dst_address.sa_family = req.src_address.sa_family;
+    if (is_ipv6) {
+        req.src_address.addr.ip6.sin6_addr.s6_addr[15] = 1;
+    } else {
+        req.src_address.addr.ip4.sin_addr.s_addr = htonl(1);
+    }
+
+    IpIpTunnelKey key;
+    memset(&key, 0, sizeof(key));
+    vpp_ip_addr_t_to_sai_ip_address_t(req.src_address, key.src);
+    vpp_ip_addr_t_to_sai_ip_address_t(req.dst_address, key.dst);
+    key.mode = req.mode;
+    auto ref_it = m_ipip_tunnel_refcount.find(key);
+    if (ref_it != m_ipip_tunnel_refcount.end() && ref_it->second.vrf_id != vrf_id) {
+        SWSS_LOG_ERROR("IpIp: MP2MP tunnel term %s in vrf %u not supported: the decap tunnel sw_if=%u is in vrf %u",
+                       serializedObjectId.c_str(), vrf_id, ref_it->second.sw_if_index, ref_it->second.vrf_id);
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+    bool is_new = ref_it == m_ipip_tunnel_refcount.end();
+
+    auto &txn = VppTransaction::current();
+
+    uint32_t sw_if_index = 0;
+    CHECK_STATUS_QUIET(create_ipip_vpp_tunnel(req, vrf_id, sw_if_index, false));
+    txn.onRollback("decap tunnel of " + serializedObjectId,
+                   [this, sw_if_index]() { return static_cast<int>(remove_ipip_vpp_tunnel(sw_if_index)); });
+
+    // The inner packet may be of the other family, routed in the same VRF
+    if (is_new && vrf_id != 0) {
+        const char *ifname = vpp_get_swif_name(sw_if_index);
+        if (!ifname || set_interface_vrf(ifname, 0, vrf_id, !is_ipv6) < 0) {
+            SWSS_LOG_ERROR("IpIp: failed to set the %s vrf %u of decap tunnel sw_if=%u",
+                           is_ipv6 ? "IPv4" : "IPv6", vrf_id, sw_if_index);
+            return SAI_STATUS_FAILURE;
+        }
+    }
+
+    vpp_ip_addr_t dst_addr;
+    vpp_ip_addr_t src_addr;
+    sai_ip_prefix_to_vpp_ip_addr(dst, dst_addr);
+    sai_ip_prefix_to_vpp_ip_addr(src, src_addr);
+    uint8_t dst_len = sai_ip_prefix_len(dst);
+    uint8_t src_len = sai_ip_prefix_len(src);
+
+    int ret = txn.run("subnet decap entry of " + serializedObjectId,
+        [&]() {
+            return vpp_sonic_ext_subnet_decap_add_del(true, vrf_id, &dst_addr, dst_len,
+                                                      &src_addr, src_len, sw_if_index, flags);
+        },
+        [vrf_id, dst_addr, dst_len, src_addr, src_len, sw_if_index, flags]() mutable {
+            return vpp_sonic_ext_subnet_decap_add_del(false, vrf_id, &dst_addr, dst_len,
+                                                      &src_addr, src_len, sw_if_index, flags);
+        });
+    if (ret != 0) {
+        SWSS_LOG_ERROR("IpIp: subnet decap entry of MP2MP tunnel term %s failed: ret=%d",
+                       serializedObjectId.c_str(), ret);
+        return SAI_STATUS_FAILURE;
+    }
+
+    IpIpTunnelVPPData data;
+    data.sw_if_index = sw_if_index;
+    data.mode = IpIpTunnelVPPData::TUNNEL_API_MODE_MP2P;
+    data.flags = flags;
+    data.tunnel_oid = tunnel_oid;
+    data.vrf_id = vrf_id;
+    data.is_subnet_decap = true;
+    data.subnet_dst = dst_addr;
+    data.subnet_dst_len = dst_len;
+    data.subnet_src = src_addr;
+    data.subnet_src_len = src_len;
+    m_ipip_term_map[term_oid] = data;
+    txn.onRollback("bookkeeping of " + serializedObjectId,
+                   [this, term_oid]() { m_ipip_term_map.erase(term_oid); return 0; });
+
+    for (const auto &term : m_ipip_term_map) {
+        if (!term.second.is_subnet_decap) {
+            CHECK_STATUS_QUIET(add_subnet_decap_overlap(term.first, term.second, term_oid, data));
+        }
+    }
+
+    char dst_str[INET6_ADDRSTRLEN], src_str[INET6_ADDRSTRLEN];
+    vpp_ip_addr_t_to_string(&dst_addr, dst_str, sizeof(dst_str));
+    vpp_ip_addr_t_to_string(&src_addr, src_str, sizeof(src_str));
+    SWSS_LOG_NOTICE("IpIp: created MP2MP tunnel term %s: dst %s/%u src %s/%u vrf %u decap sw_if=%u flags 0x%x",
+                    serializedObjectId.c_str(), dst_str, dst_len, src_str, src_len, vrf_id,
+                    sw_if_index, flags);
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t TunnelManagerIpIp::remove_ipip_subnet_decap_term(
+    _In_ const std::string &serializedObjectId,
+    _In_ const IpIpTunnelVPPData &data)
+{
+    SWSS_LOG_ENTER();
+
+    vpp_ip_addr_t dst_addr = data.subnet_dst;
+    vpp_ip_addr_t src_addr = data.subnet_src;
+    uint32_t vrf_id = data.vrf_id;
+    uint8_t dst_len = data.subnet_dst_len;
+    uint8_t src_len = data.subnet_src_len;
+    uint32_t sw_if_index = data.sw_if_index;
+    uint8_t flags = data.flags;
+
+    int ret = VppTransaction::current().run("subnet decap entry of " + serializedObjectId,
+        [&]() {
+            return vpp_sonic_ext_subnet_decap_add_del(false, vrf_id, &dst_addr, dst_len,
+                                                      &src_addr, src_len, sw_if_index, flags);
+        },
+        [vrf_id, dst_addr, dst_len, src_addr, src_len, sw_if_index, flags]() mutable {
+            return vpp_sonic_ext_subnet_decap_add_del(true, vrf_id, &dst_addr, dst_len,
+                                                      &src_addr, src_len, sw_if_index, flags);
+        });
+    if (ret != 0) {
+        SWSS_LOG_ERROR("IpIp: removing the subnet decap entry of MP2MP tunnel term %s failed: ret=%d",
+                       serializedObjectId.c_str(), ret);
+        return SAI_STATUS_FAILURE;
+    }
+
+    sai_status_t status = remove_ipip_vpp_tunnel(sw_if_index);
+    if (status != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_ERROR("IpIp: remove_ipip_vpp_tunnel failed for MP2MP term %s sw_if=%u",
+                       serializedObjectId.c_str(), sw_if_index);
+        return status;
+    }
+
+    SWSS_LOG_NOTICE("IpIp: removed MP2MP tunnel term %s (decap sw_if=%u)",
+                    serializedObjectId.c_str(), sw_if_index);
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t TunnelManagerIpIp::add_subnet_decap_overlap(
+    _In_ sai_object_id_t exact_oid,
+    _In_ const IpIpTunnelVPPData &exact,
+    _In_ sai_object_id_t mp2mp_oid,
+    _In_ const IpIpTunnelVPPData &mp2mp)
+{
+    SWSS_LOG_ENTER();
+
+    if (exact.vrf_id != mp2mp.vrf_id) {
+        return SAI_STATUS_SUCCESS;
+    }
+    sai_ip_address_t local_ip = exact.src_ip;
+    SubnetDecapOverlap overlap;
+    memset(&overlap, 0, sizeof(overlap));
+    sai_ip_address_t_to_vpp_ip_addr_t(local_ip, overlap.dst);
+    if (!vpp_ip_addr_in_prefix(overlap.dst, mp2mp.subnet_dst, mp2mp.subnet_dst_len)) {
+        return SAI_STATUS_SUCCESS;
+    }
+    uint8_t host_len = overlap.dst.sa_family == AF_INET6 ? 128 : 32;
+    overlap.vrf_id = exact.vrf_id;
+    overlap.dst_len = host_len;
+    if (exact.mode == IpIpTunnelVPPData::TUNNEL_API_MODE_P2P) {
+        sai_ip_address_t peer_ip = exact.dst_ip;
+        sai_ip_address_t_to_vpp_ip_addr_t(peer_ip, overlap.src);
+        if (!vpp_ip_addr_in_prefix(overlap.src, mp2mp.subnet_src, mp2mp.subnet_src_len)) {
+            return SAI_STATUS_SUCCESS;
+        }
+        overlap.src_len = host_len;
+    } else {
+        overlap.src = mp2mp.subnet_src;
+        overlap.src_len = mp2mp.subnet_src_len;
+    }
+    overlap.sw_if_index = exact.sw_if_index;
+    overlap.flags = exact.flags & 0x10; // TUNNEL_API_ENCAP_DECAP_FLAG_DECAP_COPY_ECN
+
+    char dst_str[INET6_ADDRSTRLEN], src_str[INET6_ADDRSTRLEN];
+    vpp_ip_addr_t_to_string(&overlap.dst, dst_str, sizeof(dst_str));
+    vpp_ip_addr_t_to_string(&overlap.src, src_str, sizeof(src_str));
+    std::string key = std::to_string(overlap.vrf_id) + " " + dst_str + "/" + std::to_string(overlap.dst_len) +
+                      " " + src_str + "/" + std::to_string(overlap.src_len);
+
+    auto &txn = VppTransaction::current();
+    if (m_subnet_decap_overlaps.find(key) == m_subnet_decap_overlaps.end()) {
+        int ret = txn.run("subnet decap overlap entry " + key,
+            [&]() {
+                return vpp_sonic_ext_subnet_decap_add_del(true, overlap.vrf_id, &overlap.dst, overlap.dst_len,
+                                                          &overlap.src, overlap.src_len,
+                                                          overlap.sw_if_index, overlap.flags);
+            },
+            [overlap]() mutable {
+                return vpp_sonic_ext_subnet_decap_add_del(false, overlap.vrf_id, &overlap.dst, overlap.dst_len,
+                                                          &overlap.src, overlap.src_len,
+                                                          overlap.sw_if_index, overlap.flags);
+            });
+        if (ret != 0) {
+            SWSS_LOG_ERROR("IpIp: subnet decap overlap entry %s on sw_if=%u failed: ret=%d",
+                           key.c_str(), overlap.sw_if_index, ret);
+            return SAI_STATUS_FAILURE;
+        }
+        m_subnet_decap_overlaps[key] = overlap;
+        SWSS_LOG_NOTICE("IpIp: added subnet decap overlap entry %s on sw_if=%u",
+                        key.c_str(), overlap.sw_if_index);
+    }
+    m_subnet_decap_overlaps[key].refcount++;
+    auto owner = std::make_pair(exact_oid, mp2mp_oid);
+    m_subnet_decap_overlap_owners[owner] = key;
+    txn.onRollback("bookkeeping of subnet decap overlap entry " + key,
+                   [this, owner, key]() {
+                       m_subnet_decap_overlap_owners.erase(owner);
+                       auto it = m_subnet_decap_overlaps.find(key);
+                       if (it != m_subnet_decap_overlaps.end() && --it->second.refcount == 0) {
+                           m_subnet_decap_overlaps.erase(it);
+                       }
+                       return 0;
+                   });
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t TunnelManagerIpIp::remove_subnet_decap_overlaps(_In_ sai_object_id_t term_oid)
+{
+    SWSS_LOG_ENTER();
+
+    auto &txn = VppTransaction::current();
+    auto owner_it = m_subnet_decap_overlap_owners.begin();
+    while (owner_it != m_subnet_decap_overlap_owners.end()) {
+        if (owner_it->first.first != term_oid && owner_it->first.second != term_oid) {
+            owner_it++;
+            continue;
+        }
+        auto owner = owner_it->first;
+        std::string key = owner_it->second;
+        auto it = m_subnet_decap_overlaps.find(key);
+        SubnetDecapOverlap overlap = it->second;
+        if (overlap.refcount == 1) {
+            int ret = txn.run("subnet decap overlap entry " + key,
+                [&]() {
+                    return vpp_sonic_ext_subnet_decap_add_del(false, overlap.vrf_id, &overlap.dst, overlap.dst_len,
+                                                              &overlap.src, overlap.src_len,
+                                                              overlap.sw_if_index, overlap.flags);
+                },
+                [overlap]() mutable {
+                    return vpp_sonic_ext_subnet_decap_add_del(true, overlap.vrf_id, &overlap.dst, overlap.dst_len,
+                                                              &overlap.src, overlap.src_len,
+                                                              overlap.sw_if_index, overlap.flags);
+                });
+            if (ret != 0) {
+                SWSS_LOG_ERROR("IpIp: removing subnet decap overlap entry %s failed: ret=%d",
+                               key.c_str(), ret);
+                return SAI_STATUS_FAILURE;
+            }
+            m_subnet_decap_overlaps.erase(it);
+            SWSS_LOG_NOTICE("IpIp: removed subnet decap overlap entry %s", key.c_str());
+        } else {
+            it->second.refcount--;
+        }
+        owner_it = m_subnet_decap_overlap_owners.erase(owner_it);
+        txn.onRollback("bookkeeping of subnet decap overlap entry " + key,
+                       [this, owner, key, overlap]() {
+                           m_subnet_decap_overlap_owners[owner] = key;
+                           auto overlap_it = m_subnet_decap_overlaps.find(key);
+                           if (overlap_it == m_subnet_decap_overlaps.end()) {
+                               SubnetDecapOverlap restored = overlap;
+                               restored.refcount = 1;
+                               m_subnet_decap_overlaps[key] = restored;
+                           } else {
+                               overlap_it->second.refcount++;
+                           }
+                           return 0;
+                       });
+    }
     return SAI_STATUS_SUCCESS;
 }
 
