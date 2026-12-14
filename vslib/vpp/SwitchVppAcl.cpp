@@ -1369,7 +1369,9 @@ sai_status_t SwitchVpp::acl_add_replace(
     status = vpp_acl_add_replace(acl, &acl_swindex, acl_replace);
     if (status == -ENOTSUP) {
         // An entry needs the sonic_ext ACL API (in-port, outer VLAN, mirror).
-        status = SAI_STATUS_NOT_SUPPORTED;
+        SWSS_LOG_ERROR("ACL table %s needs the sonic_ext ACL API, which VPP does not provide",
+                       tbl_sid.c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
     }
     if (status == SAI_STATUS_SUCCESS) {
         m_acl_swindex_map[tbl_oid] = acl_swindex;
