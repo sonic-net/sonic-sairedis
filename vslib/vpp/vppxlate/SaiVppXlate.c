@@ -1940,15 +1940,19 @@ vl_api_sonic_ext_macsec_sa_add_del_reply_t_handler(
     vl_api_sonic_ext_macsec_sa_add_del_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
 
-    if (msg->context) {
-        uint32_t *sa_index = (uint32_t *) get_index_ptr(msg->context);
-        if (sa_index) {
-            *sa_index = ntohl(msg->sa_index);
-            release_index(msg->context);
-        }
+    if (!msg->context) {
+        set_reply_status(retval);
+        return;
     }
+
+    uint32_t *sa_index = (uint32_t *) get_index_ptr(msg->context);
+
+    if (!sa_index)
+        return;
+
+    *sa_index = ntohl(msg->sa_index);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -9623,9 +9627,19 @@ int vpp_macsec_sa_add_del(uint32_t sw_if_index, uint8_t direction, uint64_t sci,
 {
     vat_main_t *vam = &vat_main;
     vl_api_sonic_ext_macsec_sa_add_del_t *mp;
+    uint32_t context = 0;
     int ret;
 
     VPP_LOCK();
+
+    if (is_add && sa_index) {
+        *sa_index = ~0u;
+        context = store_ptr(sa_index);
+        if (context == VPP_INVALID_CTX_INDEX) {
+            VPP_UNLOCK();
+            return -ENOMEM;
+        }
+    }
 
     __plugin_msg_base = sonic_ext_macsec_msg_id_base;
     M(SONIC_EXT_MACSEC_SA_ADD_DEL, mp);
@@ -9645,13 +9659,14 @@ int vpp_macsec_sa_add_del(uint32_t sw_if_index, uint8_t direction, uint64_t sci,
     mp->xpn_en = xpn_en;
     mp->init_xpn = clib_host_to_net_u64(init_xpn);
     mp->is_add = is_add;
-    if (is_add && sa_index) {
-        *sa_index = ~0u;
-        mp->context = store_ptr(sa_index);
-    }
+    if (context)
+        mp->context = context;
 
     S(mp);
     WR(ret);
+
+    if (context)
+        ret = finish_tagged_request(context, ret);
 
     /* Delete of a missing SA is idempotent. VALUE_EXIST on add must fail:
      * SAI SAK is create-only, so an existing AN still holds the old key. */

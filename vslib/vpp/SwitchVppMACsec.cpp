@@ -558,22 +558,19 @@ void SwitchVpp::dropRetiredVppMacsecEgressSa(
 {
     SWSS_LOG_ENTER();
 
-    if (sci != 0)
+    for (auto it = m_vppMacsecRetiredEgressSas.begin();
+            it != m_vppMacsecRetiredEgressSas.end(); )
     {
-        m_vppMacsecRetiredEgressSas.erase(std::make_tuple(sw_if_index, direction, sci));
-        return;
-    }
-
-    for (auto it = m_vppMacsecRetiredEgressSas.begin(); it != m_vppMacsecRetiredEgressSas.end(); )
-    {
-        if (std::get<0>(it->first) == sw_if_index && std::get<1>(it->first) == direction)
-        {
-            it = m_vppMacsecRetiredEgressSas.erase(it);
-        }
-        else
+        if (std::get<0>(it->first) != sw_if_index
+                || std::get<1>(it->first) != direction
+                || (sci != 0 && std::get<2>(it->first) != sci))
         {
             ++it;
+            continue;
         }
+
+        destroyVppMacsecSa(it->second);
+        it = m_vppMacsecRetiredEgressSas.erase(it);
     }
 }
 
@@ -1107,8 +1104,8 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
 
     /*
      * MACsec ACL tables are not programmed into the VPP ACL plugin.
-     * ACTION_MACSEC_FLOW is stored only. SecY is programmed at PORT/SC/SA
-     * create; enable=false does not drop or unprotect.
+     * ACTION_MACSEC_FLOW is stored only, except enable=false destroys a
+     * retired encoding SA when this flow has no live SA.
      */
 
     if (attr == nullptr || entry_id == SAI_NULL_OBJECT_ID)
@@ -1123,5 +1120,51 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
     }
 
     auto sid = sai_serialize_object_id(entry_id);
-    return set_internal(SAI_OBJECT_TYPE_ACL_ENTRY, sid, attr);
+    sai_status_t status = set_internal(SAI_OBJECT_TYPE_ACL_ENTRY, sid, attr);
+
+    if (status != SAI_STATUS_SUCCESS || attr->value.aclaction.enable)
+    {
+        return status;
+    }
+
+    sai_object_id_t flow_id = attr->value.aclaction.parameter.oid;
+    uint32_t sw_if_index = ~0u;
+    uint8_t direction = 0;
+    auto flow_it = m_vppMacsecFlows.find(flow_id);
+
+    if (flow_it != m_vppMacsecFlows.end())
+    {
+        sw_if_index = flow_it->second.sw_if_index;
+        direction = flow_it->second.direction;
+    }
+
+    if (sw_if_index == ~0u)
+    {
+        for (const auto &kv : m_vppMacsecPorts)
+        {
+            if (kv.second.flow_id == flow_id)
+            {
+                sw_if_index = kv.second.sw_if_index;
+                direction = kv.second.direction;
+                break;
+            }
+        }
+    }
+
+    if (sw_if_index == ~0u)
+    {
+        return status;
+    }
+
+    for (const auto &kv : m_vppMacsecSas)
+    {
+        if (kv.second.sw_if_index == sw_if_index
+                && kv.second.direction == direction)
+        {
+            return status;
+        }
+    }
+
+    dropRetiredVppMacsecEgressSa(sw_if_index, direction, 0);
+    return status;
 }

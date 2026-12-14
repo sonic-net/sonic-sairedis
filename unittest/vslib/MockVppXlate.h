@@ -326,9 +326,6 @@ struct VppMock
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
 
-    // get_sw_if_idx(): stable sw_if_index per hwif name
-    std::map<std::string, uint32_t> swIfIndexByName;
-
     int macsecPortResult = 0;
     int macsecScResult = 0;
     int macsecSaResult = 0;
