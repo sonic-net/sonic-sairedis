@@ -687,7 +687,7 @@ namespace
     {
         SWSS_LOG_ENTER();
 
-        sai_attribute_t other;
+        sai_attribute_t other{};
 
         if (attr.id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
         {
@@ -1295,7 +1295,11 @@ sai_status_t SwitchStateBase::bulkSet(
 
     for (it = 0; it < object_count; it++)
     {
-        object_statuses[it] = set_internal(object_type, serialized_object_ids[it], &attr_list[it]);
+        // A bridge port set goes through set(), which checks the protection
+        // attributes and keeps the two switchover controls equal.
+        object_statuses[it] = object_type == SAI_OBJECT_TYPE_BRIDGE_PORT
+            ? set(object_type, serialized_object_ids[it], &attr_list[it])
+            : set_internal(object_type, serialized_object_ids[it], &attr_list[it]);
 
         if (object_statuses[it] != SAI_STATUS_SUCCESS)
         {

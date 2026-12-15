@@ -957,6 +957,54 @@ TEST_F(BridgePortProtectionTest, switchoverAndAdminModeAreOneControl)
     EXPECT_EQ(getState(both), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
 }
 
+TEST_F(BridgePortProtectionTest, bulkSetIsCheckedAndSyncedLikeASet)
+{
+    auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
+    auto ecmp = createGroup(SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP);
+
+    sai_object_id_t bp;
+    ASSERT_EQ(createBridgePort(SAI_BRIDGE_PORT_TYPE_PORT, {}, bp), SAI_STATUS_SUCCESS);
+    ASSERT_EQ(setGroup(bp, group), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+
+    auto bulkSet = [&](sai_attr_id_t id, sai_attribute_value_t value, sai_status_t &objectStatus)
+    {
+        sai_attribute_t attr;
+        attr.id = id;
+        attr.value = value;
+
+        objectStatus = SAI_STATUS_NOT_EXECUTED;
+
+        return m_ss->bulkSet(SAI_OBJECT_TYPE_BRIDGE_PORT, {sai_serialize_object_id(bp)}, &attr,
+                             SAI_BULK_OP_ERROR_MODE_STOP_ON_ERROR, &objectStatus);
+    };
+
+    sai_attribute_value_t value{};
+    sai_status_t objectStatus;
+
+    value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+    EXPECT_EQ(bulkSet(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, value, objectStatus), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(objectStatus, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    sai_attribute_t switchover;
+    switchover.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+    switchover.value.booldata = false;
+    ASSERT_EQ(m_ss->get(SAI_OBJECT_TYPE_BRIDGE_PORT, bp, 1, &switchover), SAI_STATUS_SUCCESS);
+    EXPECT_TRUE(switchover.value.booldata);
+
+    value = {};
+    value.oid = ecmp;
+    EXPECT_EQ(bulkSet(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID, value, objectStatus), SAI_STATUS_FAILURE);
+    EXPECT_EQ(objectStatus, SAI_STATUS_INVALID_PARAMETER);
+
+    value = {};
+    value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+    EXPECT_EQ(bulkSet(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE, value, objectStatus), SAI_STATUS_FAILURE);
+    EXPECT_EQ(objectStatus, SAI_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(getState(bp), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+}
+
 TEST_F(BridgePortProtectionTest, notApplicableOnNonPortBridgePort)
 {
     auto group = createGroup(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
