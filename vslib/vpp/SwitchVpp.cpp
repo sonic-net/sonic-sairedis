@@ -2480,30 +2480,7 @@ sai_status_t SwitchVpp::remove_dispatch(
 
     if (object_type == SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER)
     {
-        auto group = stored_attr(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, serializedObjectId,
-                SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID);
-        sai_object_id_t group_oid = group ? group->value.oid : SAI_NULL_OBJECT_ID;
-
-        sai_status_t status = removeNexthopGroupMember(serializedObjectId);
-        if (status == SAI_STATUS_SUCCESS)
-        {
-            m_crmTracker.onNhgMemberRemoved();
-
-            // the member is gone from SAI either way; a bridge port VPP
-            // didn't take this for is queued to sync again
-            if (group_oid != SAI_NULL_OBJECT_ID)
-            {
-                sai_status_t resync = resyncBridgePortProtections(group_oid);
-
-                if (resync != SAI_STATUS_SUCCESS)
-                {
-                    SWSS_LOG_ERROR("next hop group %s: protection resync after removing member %s failed: %s",
-                            sai_serialize_object_id(group_oid).c_str(), serializedObjectId.c_str(),
-                            sai_serialize_status(resync).c_str());
-                }
-            }
-        }
-        return status;
+        return removeNextHopGroupMemberWithProtection(serializedObjectId);
     }
 
     if (object_type == SAI_OBJECT_TYPE_NEIGHBOR_ENTRY)

@@ -13442,8 +13442,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedGroupSetLeftGoesAfterTheNex
 
 /*
  * Of two bridge ports on one port, the one that pushed last has pushes VPP
- * fails but applies, the one after the request too. VPP's entry is still
- * that one's: removing the other leaves it.
+ * fails but applies: a member removal, undone, its put-back, and the one
+ * after the request. VPP's entry is still that one's: removing the other
+ * leaves it.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, RemovingABridgePortKeepsTheEntryAnotherFailedPushLeft)
 {
@@ -13471,17 +13472,17 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovingABridgePortKeepsTheEntryAnother
 
     const auto sets = vppMock().l2ProtSetCalls;
 
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
-    ASSERT_EQ(sets + 2, vppMock().l2ProtSetCalls);
+    ASSERT_NE(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
+    ASSERT_EQ(sets + 3, vppMock().l2ProtSetCalls);
     ASSERT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
-    ASSERT_EQ(1u, vppEntry()->members.size());
+    ASSERT_EQ(2u, vppEntry()->members.size());
 
     const auto dels = vppMock().l2ProtDelCalls;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(first)));
     EXPECT_EQ(dels, vppMock().l2ProtDelCalls);
     ASSERT_NE(nullptr, vppEntry());
-    EXPECT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(2u, vppEntry()->members.size());
 
     vppMock().l2ProtSetResult = 0;
     vppMock().l2ProtApplyOnFailure = false;
@@ -13978,6 +13979,63 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RollbackWithNoRoomPushesTheEntryKept)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp), 1, &attr));
     EXPECT_EQ(group, attr.value.oid);
+
+    // the retry before the next request pushes the entry kept
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(900));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).force_pending);
+    EXPECT_TRUE(m_sw->m_bp_protection_resync_pending.empty());
+
+    const auto sets = vppMock().l2ProtSetCalls;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(901));
+    EXPECT_EQ(sets, vppMock().l2ProtSetCalls);
+}
+
+/*
+ * A member set whose reply is lost leaves VPP maybe holding it, here as the
+ * member's new next hop, with no L3VNI in any VRF, made room for a group a
+ * VLAN of another VRF left without. The next hop put back leaves no room
+ * again: the entry kept is pushed instead, and retried until it goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, MemberSetRollbackWithNoRoomPushesTheEntryKept)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto group = createGroup();
+    auto nh = createProtectionNexthop("10.0.0.2");
+    const int half = VPP_L2_PROTECTION_MAX_MEMBERS / 2 + 1;
+    sai_object_id_t member = SAI_NULL_OBJECT_ID;
+
+    for (int i = 0; i < half; i++)
+    {
+        member = addGroupMember(group, nh);
+    }
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+
+    const auto before = vppEntry()->members;
+
+    addVlanMember(createRoutedVlan(m_vrB, 300), m_bp);
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(before, vppEntry()->members);
+
+    auto unmapped = createProtectionNexthop("10.0.0.3", createPeerTunnel("10.0.0.3", "10.0.0.1",
+                createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID)));
+
+    // VPP takes the set, losing the reply, then refuses the push of the entry
+    // kept and its retry after the request
+    vppMock().l2ProtSetScript = { { -99, true }, { -EIO, false }, { -EIO, false } };
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setMemberNexthop(member, unmapped));
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    EXPECT_EQ(nh, memberNexthop(member));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_NE(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).force_pending);
+    EXPECT_EQ(1u, m_sw->m_bp_protection_resync_pending.count(group));
 
     // the retry before the next request pushes the entry kept
     ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(900));
@@ -16439,10 +16497,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MemberVppRejectsIsNotCreated)
 }
 
 /*
- * A member is removed even when VPP fails the push without it. VPP may have
- * applied that push, so the member coming back is pushed again.
+ * A member removal VPP fails is undone and its error returned, so the caller
+ * can retry it. VPP may have applied the push without the member, so the
+ * member put back is pushed again.
  */
-TEST_F(SwitchVppBridgePortProtectionVpp, MemberRemoveSurvivesAFailedPush)
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedMemberRemovalIsUndone)
 {
     auto group = createGroup();
 
@@ -16454,49 +16513,68 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MemberRemoveSurvivesAFailedPush)
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
     ASSERT_EQ(2u, vppEntry()->members.size());
 
-    vppMock().l2ProtSetResult = -99;
-    vppMock().l2ProtApplyOnFailure = true;
+    const auto before = vppEntry()->members;
 
-    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
+    // VPP takes the push without the member, losing the reply, then the push back
+    vppMock().l2ProtSetScript = { { -99, true }, { 0, true } };
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    EXPECT_EQ(1u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER).count(sid(member)));
+    EXPECT_EQ(nh3, memberNexthop(member));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+    // the caller's retry goes
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
     EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER).count(sid(member)));
-    EXPECT_EQ(1u, vppEntry()->members.size());
-
-    vppMock().l2ProtSetResult = 0;
-    vppMock().l2ProtApplyOnFailure = false;
-
-    addGroupMember(group, nh3);
-    ASSERT_EQ(2u, vppEntry()->members.size());
-    EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
-    EXPECT_EQ(memberTo("10.0.0.3"), vppEntry()->members[1]);
-}
-
-/*
- * A member removal VPP refuses to push is pushed again with the next
- * request, whatever it is, not only when the group changes again.
- */
-TEST_F(SwitchVppBridgePortProtectionVpp, RefusedMemberRemovalIsPushedWithTheNextRequest)
-{
-    auto group = createGroup();
-
-    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
-
-    auto member = addGroupMember(group, createProtectionNexthop("10.0.0.3"));
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
-    ASSERT_EQ(2u, vppEntry()->members.size());
-
-    vppMock().l2ProtSetResult = -EIO;
-
-    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
-    EXPECT_EQ(2u, vppEntry()->members.size());
-
-    vppMock().l2ProtSetResult = 0;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(300));
     ASSERT_EQ(1u, vppEntry()->members.size());
     EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
     EXPECT_FALSE(tunnelUp("10.0.0.3"));
+}
+
+/*
+ * A group without room for its members fails its syncs before any push, as
+ * it did before a member removal, which only takes members away. The
+ * removal goes, so the one that makes room can come.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, MemberRemovalFromAGroupWithoutRoomGoes)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto group = createGroup();
+    auto nh = createProtectionNexthop("10.0.0.2");
+    const int half = VPP_L2_PROTECTION_MAX_MEMBERS / 2;
+    std::vector<sai_object_id_t> members;
+
+    for (int i = 0; i < half + 2; i++)
+    {
+        members.push_back(addGroupMember(group, nh));
+    }
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+
+    const auto before = vppEntry()->members;
+
+    addVlanMember(createRoutedVlan(m_vrB, 300), m_bp);
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(before, vppEntry()->members);
+
+    const auto sets = vppMock().l2ProtSetCalls;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(members[0])));
+    EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER).count(sid(members[0])));
+    EXPECT_EQ(sets, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(before, vppEntry()->members);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(members[1])));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(static_cast<size_t>(VPP_L2_PROTECTION_MAX_MEMBERS), vppEntry()->members.size());
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
 }
 
 /*

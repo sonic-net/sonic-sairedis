@@ -2417,7 +2417,8 @@ namespace saivs
             /*
              * Resync the bridge ports that have a protection entry, or only
              * those using group nhgId. Every one is synced; a failure is logged
-             * and queued, and the first is returned. Most callers ignore it:
+             * and queued, and the first is returned, one a retry may clear
+             * before one that waits for a SAI change. Most callers ignore it:
              * the change that triggered the resync has been made already.
              * Inside a request, a resync of every group waits for its end.
              * strict is as for syncBridgePortProtection.
@@ -2425,6 +2426,20 @@ namespace saivs
             sai_status_t resyncBridgePortProtections(
                     _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID,
                     _In_ const std::set<sai_object_id_t>& strict = {});
+
+            /*
+             * Sync a bridge port again after a failed request put back what
+             * it changed. If what was put back no longer builds, as with no
+             * room for its members now, while VPP may hold the refused entry,
+             * a forced sync pushes the entry kept instead. A failure is
+             * logged, queued and returned.
+             */
+            sai_status_t syncPutBackBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId);
+
+            // the same for each bridge port that has an entry of group nhgId
+            void resyncPutBackBridgePortProtections(
+                    _In_ sai_object_id_t nhgId);
 
             // Queue group nhgId (every group: SAI_NULL_OBJECT_ID) to sync
             // again after the request, unless its failure was status, which
@@ -2479,6 +2494,16 @@ namespace saivs
             sai_status_t setNextHopGroupMemberWithProtection(
                     _In_ const std::string& serializedObjectId,
                     _In_ const sai_attribute_t* attr);
+
+            /*
+             * Remove a next hop group member. The bridge ports using its
+             * group follow; if VPP can't, the member is created again and
+             * the error is returned, so the caller can retry. A failure that
+             * waits for a SAI change, such as no room, came before any push
+             * and doesn't hold the removal back.
+             */
+            sai_status_t removeNextHopGroupMemberWithProtection(
+                    _In_ const std::string& serializedObjectId);
 
             /*
              * Change a tunnel's VXLAN_TUNNEL_MAC, the peer router MAC that

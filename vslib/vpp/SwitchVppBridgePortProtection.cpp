@@ -82,44 +82,77 @@ sai_status_t SwitchVpp::setBridgePort(
     {
         bridgePorts[sid] = saved;
 
-        // VPP may hold the path refused, or the entry kept pushed without its
-        // members: sync the one put back, which pushes nothing if unchanged,
-        // and again after the request while that fails
-        if (m_bp_protection.find(bridgePortId) != m_bp_protection.end())
-        {
-            sai_status_t back = syncBridgePortProtection(bridgePortId);
-
-            auto entry = m_bp_protection.find(bridgePortId);
-
-            // the path put back may not build any more, as with no room for
-            // its members now: that fails before any push, and waits for a
-            // SAI change. Out of step, VPP may hold the refused path, so a
-            // forced sync pushes the entry kept instead, retried until it goes
-            if (back != SAI_STATUS_SUCCESS && entry != m_bp_protection.end() &&
-                    !entry->second.synced && failsUntilSaiChanges(back))
-            {
-                back = syncBridgePortProtection(bridgePortId, true);
-            }
-
-            if (back != SAI_STATUS_SUCCESS)
-            {
-                SWSS_LOG_ERROR("bridge port %s: failed to push the protection path put back: %s",
-                        sid.c_str(), sai_serialize_status(back).c_str());
-
-                // the failed sync left the entry out of step if VPP may hold
-                // another, so its retry pushes what it must
-                auto kept = m_bp_protection.find(bridgePortId);
-
-                if (kept != m_bp_protection.end())
-                {
-                    queueBridgePortProtectionResync(kept->second.nhg_oid, back,
-                            kept->second.force_pending);
-                }
-            }
-        }
+        syncPutBackBridgePortProtection(bridgePortId);
     }
 
     return status;
+}
+
+sai_status_t SwitchVpp::syncPutBackBridgePortProtection(
+        _In_ sai_object_id_t bridgePortId)
+{
+    SWSS_LOG_ENTER();
+
+    // VPP may hold the path refused, or the entry kept pushed without its
+    // members: sync the one put back, which pushes nothing if unchanged, and
+    // again after the request while that fails
+    if (m_bp_protection.find(bridgePortId) == m_bp_protection.end())
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    sai_status_t back = syncBridgePortProtection(bridgePortId);
+
+    auto entry = m_bp_protection.find(bridgePortId);
+
+    // the path put back may not build any more, as with no room for its
+    // members now: that fails before any push, and waits for a SAI change.
+    // Out of step, VPP may hold the refused path, so a forced sync pushes the
+    // entry kept instead, retried until it goes
+    if (back != SAI_STATUS_SUCCESS && entry != m_bp_protection.end() &&
+            !entry->second.synced && failsUntilSaiChanges(back))
+    {
+        back = syncBridgePortProtection(bridgePortId, true);
+    }
+
+    if (back != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("bridge port %s: failed to push the protection path put back: %s",
+                sai_serialize_object_id(bridgePortId).c_str(), sai_serialize_status(back).c_str());
+
+        // the failed sync left the entry out of step if VPP may hold another,
+        // so its retry pushes what it must
+        auto kept = m_bp_protection.find(bridgePortId);
+
+        if (kept != m_bp_protection.end())
+        {
+            queueBridgePortProtectionResync(kept->second.nhg_oid, back,
+                    kept->second.force_pending);
+        }
+    }
+
+    return back;
+}
+
+void SwitchVpp::resyncPutBackBridgePortProtections(
+        _In_ sai_object_id_t nhgId)
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<sai_object_id_t> bridgePorts;
+
+    for (const auto& kv: m_bp_protection)
+    {
+        if (kv.second.nhg_oid == nhgId)
+        {
+            bridgePorts.push_back(kv.first);
+        }
+    }
+
+    for (auto bridgePortId: bridgePorts)
+    {
+        syncPutBackBridgePortProtection(bridgePortId);
+    }
 }
 
 sai_status_t SwitchVpp::bridgePortProtectionVrfs(
@@ -1104,7 +1137,8 @@ sai_status_t SwitchVpp::resyncBridgePortProtections(
             queueBridgePortProtectionResync(bp.second, status,
                     entry != m_bp_protection.end() && entry->second.force_pending);
 
-            if (result == SAI_STATUS_SUCCESS)
+            if (result == SAI_STATUS_SUCCESS ||
+                    (failsUntilSaiChanges(result) && !failsUntilSaiChanges(status)))
             {
                 result = status;
             }
@@ -1271,7 +1305,7 @@ sai_status_t SwitchVpp::createNextHopGroupMemberWithProtection(
 
         if (removeNexthopGroupMember(serializedObjectId) == SAI_STATUS_SUCCESS)
         {
-            resyncBridgePortProtections(nhgId);
+            resyncPutBackBridgePortProtections(nhgId);
 
             return status;
         }
@@ -1332,10 +1366,85 @@ sai_status_t SwitchVpp::setNextHopGroupMemberWithProtection(
                     serializedObjectId.c_str());
         }
 
-        resyncBridgePortProtections(nhgId);
+        resyncPutBackBridgePortProtections(nhgId);
     }
 
     return status;
+}
+
+sai_status_t SwitchVpp::removeNextHopGroupMemberWithProtection(
+        _In_ const std::string& serializedObjectId)
+{
+    SWSS_LOG_ENTER();
+
+    auto group = stored_attr(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, serializedObjectId,
+            SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID);
+
+    sai_object_id_t nhgId = group ? group->value.oid : SAI_NULL_OBJECT_ID;
+
+    // the member's attributes, to create it again if VPP can't follow
+    AttrHash saved;
+
+    if (isBridgePortProtectionGroup(nhgId))
+    {
+        auto& members = m_objectHash.at(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER);
+
+        auto it = members.find(serializedObjectId);
+
+        if (it != members.end())
+        {
+            saved = it->second;
+        }
+    }
+
+    CHECK_STATUS(removeNexthopGroupMember(serializedObjectId));
+
+    sai_status_t status = (nhgId == SAI_NULL_OBJECT_ID)
+        ? SAI_STATUS_SUCCESS
+        : resyncBridgePortProtections(nhgId);
+
+    // A failure that waits for a SAI change came before any push, as it did
+    // before the removal, which only takes members away: the removal goes,
+    // as one that makes room must
+    if (status != SAI_STATUS_SUCCESS && !saved.empty() && !failsUntilSaiChanges(status))
+    {
+        SWSS_LOG_ERROR("next hop group member %s: the protection of group %s can't drop it: %s",
+                serializedObjectId.c_str(), sai_serialize_object_id(nhgId).c_str(),
+                sai_serialize_status(status).c_str());
+
+        std::vector<sai_attribute_t> attrs;
+
+        for (const auto& kv: saved)
+        {
+            attrs.push_back(*kv.second->getAttr());
+        }
+
+        if (createNexthopGroupMember(serializedObjectId, m_switch_id,
+                    static_cast<uint32_t>(attrs.size()), attrs.data()) == SAI_STATUS_SUCCESS)
+        {
+            resyncPutBackBridgePortProtections(nhgId);
+
+            return status;
+        }
+
+        // the member is gone from SAI; only its group's protection lags,
+        // synced again after every later request
+        SWSS_LOG_ERROR("next hop group member %s: failed to create it again; it is removed, "
+                "and the protection of group %s syncs again later",
+                serializedObjectId.c_str(), sai_serialize_object_id(nhgId).c_str());
+
+        m_bp_protection_resync_pending.insert(nhgId);
+    }
+    else if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("next hop group %s: protection resync after removing member %s failed: %s",
+                sai_serialize_object_id(nhgId).c_str(), serializedObjectId.c_str(),
+                sai_serialize_status(status).c_str());
+    }
+
+    m_crmTracker.onNhgMemberRemoved();
+
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t SwitchVpp::setTunnelMacWithProtection(
@@ -1414,7 +1523,7 @@ sai_status_t SwitchVpp::setTunnelMacWithProtection(
 
         for (auto nhgId: groups)
         {
-            resyncBridgePortProtections(nhgId);
+            resyncPutBackBridgePortProtections(nhgId);
         }
     }
 
