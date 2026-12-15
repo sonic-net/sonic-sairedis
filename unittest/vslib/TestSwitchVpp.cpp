@@ -11437,6 +11437,71 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PeerTunnelIsSharedWithRouteNexthops)
 }
 
 /*
+ * A route next hop through orchagent's P2P tunnel to the peer decapsulates
+ * without L3-promiscuous mode. A protection path that joins its tunnel turns
+ * the mode on, or fails if VPP refuses, and the mode stays until the route
+ * next hop's decap goes too.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionMakesAP2pRouteNexthopsDecapL3Promiscuous)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    const auto peerTunnel = createPeerTunnel("10.0.0.2");
+
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh, REMOTE_ROUTER_MAC, peerTunnel));
+
+    const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+    const auto& shared = m_sw->m_tunnel_mgr.m_shared_encap_tunnels;
+
+    ASSERT_NE(~0u, tunnel);
+    ASSERT_EQ(1u, shared.size());
+    ASSERT_EQ(1u, shared.begin()->second.decap_owners.size());
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", peerTunnel));
+
+    vppMock().vxlanL3PromiscSetFailSwIfs = {tunnel};
+    vppMock().calls.clear();
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(1u, vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous").size());
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_EQ(1u, shared.begin()->second.decap_owners.size());
+    EXPECT_TRUE(shared.begin()->second.protection_owners.empty());
+    EXPECT_TRUE(unprotected(PORT_SW_IF_INDEX));
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(0u, tunnelAdds());
+
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_EQ(tunnel, promisc[0].id);
+    EXPECT_TRUE(promisc[0].flag);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_TRUE(shared.begin()->second.l3_promisc);
+    EXPECT_EQ(2u, shared.begin()->second.decap_owners.size());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnel, vppEntry()->members[0].tunnel);
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous").empty());
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(routeNh)));
+    EXPECT_EQ(~0u, vxlanTunnelTo("10.0.0.2"));
+}
+
+/*
  * A protection path makes L3-promiscuous, in place, a tunnel it shares with a
  * next hop that only sends, as a tunnel it created would be, so a route next
  * hop that decapsulates can share the tunnel too; again after its release

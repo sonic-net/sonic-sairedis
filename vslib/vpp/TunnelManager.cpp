@@ -1974,6 +1974,13 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                 }
                 shared.tunnel_data = decap_data;
                 refresh_l3_vni_router_mac(vrf->m_obj_id);
+            } else if (set_shared_vxlan_l3_promisc(key, true) != SAI_STATUS_SUCCESS) {
+                // A route next hop through a P2P tunnel decapsulates without
+                // the mode, which a member needs; it stays until the last
+                // decap goes, as on a tunnel the member made
+                SWSS_LOG_ERROR("Failed to enable L3-promiscuous receive on VXLAN tunnel "
+                               "VNI %u for protection next hop %s", vni, nh_id.c_str());
+                return SAI_STATUS_FAILURE;
             }
             shared.decap_owners.insert(nexthop_oid);
             shared.protection_owners.emplace(nexthop_oid, 1);
