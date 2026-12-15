@@ -755,7 +755,7 @@ TEST_F(SwitchVppMACsecTest, disableFlowDestroysRetiredEgressSa)
 
     seta.id = SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW;
     seta.value.aclaction.enable = false;
-    seta.value.aclaction.parameter.oid = flow;
+    seta.value.aclaction.parameter.oid = SAI_NULL_OBJECT_ID;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS,
               m_sw->set(SAI_OBJECT_TYPE_ACL_ENTRY, sai_serialize_object_id(entry), &seta));

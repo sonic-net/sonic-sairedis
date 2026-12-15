@@ -1119,6 +1119,25 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
         return SAI_STATUS_INVALID_PARAMETER;
     }
 
+    sai_object_id_t flow_id = attr->value.aclaction.parameter.oid;
+
+    /*
+     * A redis "disabled" SET omits the FLOW oid. Read it from the entry
+     * before set_internal overwrites ACTION_MACSEC_FLOW.
+     */
+    if (!attr->value.aclaction.enable && flow_id == SAI_NULL_OBJECT_ID)
+    {
+        sai_attribute_t prev = {};
+
+        prev.id = SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW;
+
+        if (get(SAI_OBJECT_TYPE_ACL_ENTRY, entry_id, 1, &prev) == SAI_STATUS_SUCCESS
+                && prev.value.aclaction.enable)
+        {
+            flow_id = prev.value.aclaction.parameter.oid;
+        }
+    }
+
     auto sid = sai_serialize_object_id(entry_id);
     sai_status_t status = set_internal(SAI_OBJECT_TYPE_ACL_ENTRY, sid, attr);
 
@@ -1127,7 +1146,6 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
         return status;
     }
 
-    sai_object_id_t flow_id = attr->value.aclaction.parameter.oid;
     uint32_t sw_if_index = ~0u;
     uint8_t direction = 0;
     auto flow_it = m_vppMacsecFlows.find(flow_id);
@@ -1138,7 +1156,7 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
         direction = flow_it->second.direction;
     }
 
-    if (sw_if_index == ~0u)
+    if (sw_if_index == ~0u && flow_id != SAI_NULL_OBJECT_ID)
     {
         for (const auto &kv : m_vppMacsecPorts)
         {
