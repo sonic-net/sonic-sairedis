@@ -67,6 +67,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				TestSwitchVppMpls.cpp \
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
+				SwitchVppAclTest.h TestSwitchVppAcl.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
 				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp TestSwitchVppMirror.cpp \
 				TestSwitchVppBfd.cpp
