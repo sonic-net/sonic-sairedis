@@ -16079,6 +16079,53 @@ TEST_F(SwitchVppBridgePortProtectionVpp, DefaultVrfAndBridgePortRemove)
 }
 
 /*
+ * A bridge port remove whose protection delete VPP applies but whose reply is
+ * lost fails, and the bridge port stays: its entry is pushed back, and while
+ * that fails, again after the request and before the next.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LostDeleteReplyOnABridgePortRemovePushesTheEntryBack)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+
+    const auto before = vppEntry()->members;
+
+    vppMock().l2ProtDelResult = -99;
+    vppMock().l2ProtApplyOnFailure = true;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp)));
+    EXPECT_EQ(1u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sid(m_bp)));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    // the push back and its retry after the request fail
+    vppMock().l2ProtSetScript = { { -EIO, false }, { -EIO, false } };
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp)));
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_FALSE(m_sw->m_bp_protection_resync_pending.empty());
+
+    vppMock().l2ProtDelResult = 0;
+    vppMock().l2ProtApplyOnFailure = false;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createUnrelatedVlan(900));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp)));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_TRUE(m_sw->m_bp_protection.empty());
+}
+
+/*
  * VPP can apply a push whose reply then times out. The SAI change is refused
  * all the same, and the path SAI keeps is pushed back, so VPP ends on it.
  * While that push fails too, VPP may hold the path SAI says it left: the next

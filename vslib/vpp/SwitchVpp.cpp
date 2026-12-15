@@ -2707,7 +2707,17 @@ sai_status_t SwitchVpp::remove_dispatch(
         sai_object_id_t object_id;
         sai_deserialize_object_id(serializedObjectId, object_id);
 
-        CHECK_STATUS(removeBridgePortProtection(object_id));
+        sai_status_t removed = removeBridgePortProtection(object_id);
+
+        if (removed != SAI_STATUS_SUCCESS)
+        {
+            // the bridge port stays protected, but VPP may have applied the
+            // delete whose reply was lost: push the entry back, and again
+            // after later requests while that fails
+            syncPutBackBridgePortProtection(object_id);
+
+            return removed;
+        }
 
         sai_status_t status = remove_internal(object_type, serializedObjectId);
 
