@@ -557,16 +557,6 @@ namespace saivs
             // tunnel; tunnel_data.ip_vrf only says where its decap BVI routes.
             bool any_vrf = false;
         };
-        sai_status_t recreate_vpp_vxlan_encap_with_l3_promisc(
-            _Inout_ VxlanEncapEntry& entry,
-            _In_ bool l3_promisc);
-        // Moves every next hop entry on one VXLAN tunnel to another
-        void repoint_vxlan_encap_entries(
-            _In_ uint32_t from_sw_if_index,
-            _In_ uint32_t to_sw_if_index,
-            _In_ bool l3_promisc,
-            _In_ bool has_encap_router_mac,
-            _In_ const std::array<uint8_t, 6>& encap_router_mac);
         /*
          * Shared VPP VXLAN encap tunnels keyed by (local VTEP, remote VTEP,
          * src/dst UDP port, VNI). Multiple SAI TUNNEL_ENCAP nexthops (e.g.
@@ -593,6 +583,9 @@ namespace saivs
             // and own its decap, but never set its neighbor: the protection
             // node writes its own inner Ethernet header.
             std::map<sai_object_id_t, uint32_t> protection_owners;
+            // VPP L3-promiscuous receive, set while the tunnel decapsulates
+            // into a VRF for a P2MP next hop or a protection path
+            bool l3_promisc = false;
         };
         std::map<SharedEncapKey, SharedVxlanEncapTunnel> m_shared_encap_tunnels;
         // One next hop can select a different mapped VNI for each route VRF.
@@ -696,8 +689,8 @@ namespace saivs
             _In_ uint32_t sw_if_index);
 
         // The keys tunnel adds failed on, whether a tunnel with one went, and
-        // the keys tunnels took in this request or retry pass. A recreate
-        // keeps its tunnel's key, so its delete and add are not noted.
+        // the keys tunnels took in this request or retry pass. The delete of
+        // a tunnel a failed add may have made is not noted.
         std::set<VxlanVppKey> m_vxlan_keys_wanted;
         bool m_vxlan_key_retry_due = false;
 
@@ -706,33 +699,6 @@ namespace saivs
         std::set<uint32_t> m_unbridged_bvis;
         std::set<VxlanVppKey> m_vxlan_keys_added;
         bool m_vxlan_key_notes_paused = false;
-
-        // Pauses the key notes while it lives, as for a recreate that keeps
-        // its tunnel's key
-        class VxlanKeyNotesPause {
-        public:
-            explicit VxlanKeyNotesPause(TunnelManager& tm):
-                m_tm(tm), m_was_paused(tm.m_vxlan_key_notes_paused)
-            {
-                SWSS_LOG_ENTER();
-                m_tm.m_vxlan_key_notes_paused = true;
-            }
-            ~VxlanKeyNotesPause()
-            {
-                SWSS_LOG_ENTER();
-                resume();
-            }
-            void resume()
-            {
-                SWSS_LOG_ENTER();
-                m_tm.m_vxlan_key_notes_paused = m_was_paused;
-            }
-            VxlanKeyNotesPause(const VxlanKeyNotesPause&) = delete;
-            VxlanKeyNotesPause& operator=(const VxlanKeyNotesPause&) = delete;
-        private:
-            TunnelManager& m_tm;
-            bool m_was_paused;
-        };
 
         // After a failed add of a tunnel no next hop, L2VNI or term holds,
         // delete the tunnel by its key: VPP may have created it if only the
@@ -820,8 +786,9 @@ namespace saivs
 
         /*
          * Decapsulate into ip_vrf from the tunnel of one next hop's entry
-         * that names its VNI, enabling l3_promisc first on a P2MP one. A
-         * failure leaves the entry and its tunnel as they were.
+         * that names its VNI, making a P2MP one L3-promiscuous. A tunnel
+         * that decapsulates into another VRF refuses it. A failure leaves
+         * the entry and its tunnel as they were.
          */
         sai_status_t attach_nexthop_vxlan_decap(
                         _In_ sai_object_id_t nexthop_oid,
@@ -832,17 +799,24 @@ namespace saivs
         /*
          * Give the next hops that name the VNI of the tunnel at key the decap
          * their VRF map asks for, held back while an L2 tunnel had the
-         * tunnel in a VLAN's bridge domain, or while the tunnel decapsulated
-         * into another VRF. exclude_entry_oid is a map entry being removed.
+         * tunnel in a VLAN's bridge domain or VPP had another tunnel's key.
          */
         void install_nexthop_vxlan_decap_for_key(
-                        _In_ const SharedEncapKey& key,
-                        _In_ sai_object_id_t exclude_entry_oid = SAI_NULL_OBJECT_ID);
+                        _In_ const SharedEncapKey& key);
 
         /*
-         * Once nothing decapsulates from the shared tunnel at key, recreate
-         * it without l3_promisc: VPP reads l3_promisc only when it creates a
-         * tunnel, and an L2VNI can share one only without it.
+         * Set or clear VPP L3-promiscuous receive on the shared tunnel at
+         * key, with an undo in the current transaction. An L2VNI's tunnel
+         * cannot have it.
+         */
+        sai_status_t set_shared_vxlan_l3_promisc(
+                        _In_ const SharedEncapKey& key,
+                        _In_ bool enable);
+
+        /*
+         * Once nothing decapsulates from the shared tunnel at key, clear its
+         * L3-promiscuous receive: an L2VNI can share the tunnel only
+         * without it. A failure is only logged.
          */
         void clear_shared_vxlan_l3_promisc(
                         _In_ const SharedEncapKey& key);
@@ -850,12 +824,15 @@ namespace saivs
         void remove_nexthop_vxlan_decap_for_map_entry(
                         _In_ const std::string& serializedObjectId);
 
+        // l3_promisc makes the tunnel L3-promiscuous, for a P2MP next hop
+        // that decapsulates into vrf
         sai_status_t acquire_shared_vxlan_encap(
                         _In_ sai_object_id_t nexthop_oid,
                         _In_ const sai_ip_address_t& src_ip,
                         _In_ const sai_ip_address_t& dst_ip,
                         _In_ vpp_vxlan_tunnel_t& req,
                         _In_ const std::shared_ptr<IpVrfInfo>& vrf,
+                        _In_ bool l3_promisc,
                         _In_ const std::array<uint8_t, 6>& dst_mac,
                         _Out_ VxlanEncapEntry& out_entry);
 

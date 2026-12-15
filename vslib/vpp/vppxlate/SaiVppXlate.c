@@ -2144,6 +2144,14 @@ vl_api_vxlan_add_del_tunnel_v3_reply_t_handler (
 }
 
 static void
+vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t_handler (
+    vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
 vl_api_ipip_add_tunnel_reply_t_handler(vl_api_ipip_add_tunnel_reply_t *msg)
 {
     set_reply_sw_if_index(ntohl(msg->sw_if_index));
@@ -2974,6 +2982,7 @@ vl_api_sonic_ext_pbh_interface_attach_detach_reply_t_handler (vl_api_sonic_ext_p
     _(ACL_MSG_ID(ACL_INTERFACE_SET_ACL_LIST_REPLY), acl_interface_set_acl_list_reply) \
     _(ACL_MSG_ID(ACL_INTERFACE_LIST_DETAILS), acl_interface_list_details) \
     _(VXLAN_MSG_ID(VXLAN_ADD_DEL_TUNNEL_V3_REPLY), vxlan_add_del_tunnel_v3_reply) \
+    _(VXLAN_MSG_ID(VXLAN_TUNNEL_SET_L3_PROMISCUOUS_REPLY), vxlan_tunnel_set_l3_promiscuous_reply) \
     _(TUNTERM_MSG_ID(TUNTERM_ACL_INTERFACE_ADD_DEL_REPLY), tunterm_acl_interface_add_del_reply) \
     _(TUNTERM_MSG_ID(TUNTERM_ACL_DEL_REPLY), tunterm_acl_del_reply) \
     _(TUNTERM_MSG_ID(TUNTERM_ACL_ADD_REPLACE_REPLY), tunterm_acl_add_replace_reply) \
@@ -7887,21 +7896,15 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
     mp->is_l3 = tunnel->is_l3;
     {
         /* SONiC VNET decap-any: signal a source-independent decap term by
-         * setting the high bit of the wire decap_next_index, and
-         * L3-promiscuous receive alone by the next one. Force a valid
-         * default next index if the caller left it unset (~0), so the bits
-         * are distinguishable and the stripped value stays valid in VPP. */
+         * setting the high bit of the wire decap_next_index. Force a valid
+         * default next index if the caller left it unset (~0), so the bit is
+         * distinguishable and the stripped value stays valid in VPP. */
         u32 dni = tunnel->decap_next_index;
-        if (tunnel->decap_any || tunnel->l3_promisc) {
+        if (tunnel->decap_any) {
             if (dni == (u32)~0) {
                 dni = VPP_VXLAN_DECAP_NEXT_L2_INPUT;
             }
-            if (tunnel->decap_any) {
-                dni |= VPP_VXLAN_DECAP_ANY_FLAG;
-            }
-            if (tunnel->l3_promisc) {
-                dni |= VPP_VXLAN_L3_PROMISC_FLAG;
-            }
+            dni |= VPP_VXLAN_DECAP_ANY_FLAG;
         }
         mp->decap_next_index = htonl(dni);
     }
@@ -7916,6 +7919,32 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) vni %u is_add %d", __func__, ret, tunnel->vni, is_add); }
     else { SAIVPP_INFO("%s vni %u is_add %d sw_if_index %u", __func__, tunnel->vni, is_add, *sw_if_index); }
+
+    VPP_UNLOCK();
+    return ret;
+}
+
+int vpp_vxlan_tunnel_set_l3_promiscuous(uint32_t sw_if_index, bool enable)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_vxlan_tunnel_set_l3_promiscuous_t *mp;
+    int ret;
+
+    VPP_LOCK();
+
+    __plugin_msg_base = vxlan_msg_id_base;
+
+    M (VXLAN_TUNNEL_SET_L3_PROMISCUOUS, mp);
+
+    mp->sw_if_index = htonl(sw_if_index);
+    mp->enable = enable;
+
+    S (mp);
+
+    WR (ret);
+
+    if (ret) { SAIVPP_ERROR("%s failed(%d) sw_if_index %u enable %d", __func__, ret, sw_if_index, enable); }
+    else { SAIVPP_INFO("%s sw_if_index %u enable %d", __func__, sw_if_index, enable); }
 
     VPP_UNLOCK();
     return ret;

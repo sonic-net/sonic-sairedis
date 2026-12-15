@@ -466,12 +466,7 @@ typedef enum {
      * VPP image must be built and version-locked together (see VPP_VERSION in
      * sonic-platform-vpp rules/vpp.mk). */
 #define VPP_VXLAN_DECAP_ANY_FLAG (1u << 31)
-    /* The next bit asks for L3-promiscuous receive alone: the tunnel's frames
-     * reach the BVI of its bridge domain whatever their destination MAC, but
-     * the tunnel keeps only its own key. Must match VXLAN_L3_PROMISC_FLAG in
-     * patch 0017. Decap-any implies it. */
-#define VPP_VXLAN_L3_PROMISC_FLAG (1u << 30)
-    /* Default decap next index (VXLAN_INPUT_NEXT_L2_INPUT) sent alongside a
+    /* Default decap next index (VXLAN_INPUT_NEXT_L2_INPUT) sent alongside the
      * flag so the stripped low bits remain a valid next index. */
 #define VPP_VXLAN_DECAP_NEXT_L2_INPUT 1u
 
@@ -490,9 +485,6 @@ typedef enum {
          * decap term. Emitted to VPP in the high bit of the wire decap_next_index
          * (VPP_VXLAN_DECAP_ANY_FLAG); the VPP patch decodes and strips it. */
         bool          decap_any;
-        /* L3-promiscuous receive without decap_any's source-independent key,
-         * for an EVPN tunnel to a peer VTEP (VPP_VXLAN_L3_PROMISC_FLAG). */
-        bool          l3_promisc;
      } vpp_vxlan_tunnel_t;
 
     typedef struct _vpp_ipip_tunnel {
@@ -735,6 +727,11 @@ typedef enum {
     /* A delete whose key VPP does not have returns VPP_VXLAN_NO_SUCH_TUNNEL. */
 #define VPP_VXLAN_NO_SUCH_TUNNEL (-6) /* VNET_API_ERROR_NO_SUCH_ENTRY */
     extern int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add,  uint32_t *sw_if_index);
+    /* L3-promiscuous receive on a VXLAN tunnel (patch 0017): its frames reach
+     * the BVI of its bridge domain whatever their inner destination MAC,
+     * without decap_any's source-independent key. Decap-any implies it, and
+     * VPP refuses to clear it on a decap_any tunnel. */
+    extern int vpp_vxlan_tunnel_set_l3_promiscuous(uint32_t sw_if_index, bool enable);
     extern int vpp_ip_addr_t_to_string(vpp_ip_addr_t *ip_addr, char *buffer, size_t maxlen);
     extern int vpp_my_sid_entry_add_del(vpp_my_sid_entry_t *my_sid, bool is_del);
     extern int vpp_sidlist_add(vpp_sidlist_t *sidlist);

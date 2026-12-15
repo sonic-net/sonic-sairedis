@@ -40,6 +40,11 @@ static uint32_t vxlan_sent_context;
 static uint32_t vxlan_sent_decap_next_index;
 static int vxlan_reply_lost;
 
+/* L3-promiscuous set requests put on the wire, and the last one's fields */
+static unsigned int promisc_requests;
+static uint32_t promisc_sent_sw_if_index;
+static uint8_t promisc_sent_enable;
+
 /* the last MAC age or trim setting request put on the wire, and its tag */
 static unsigned int setting_requests;
 static uint32_t setting_sent_context;
@@ -245,6 +250,15 @@ int __wrap_vl_socket_client_read(int wait)
             reply.sw_if_index = htonl(tunnel->is_add && reply_status == 0 ? 77 : ~0u);
             vl_api_vxlan_add_del_tunnel_v3_reply_t_handler(&reply);
         }
+    } else if (msg_id == (u16)(VL_API_VXLAN_TUNNEL_SET_L3_PROMISCUOUS + vxlan_msg_id_base)) {
+        vl_api_vxlan_tunnel_set_l3_promiscuous_t *promisc = request_message;
+        vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t reply = {0};
+        ++promisc_requests;
+        promisc_sent_sw_if_index = ntohl(promisc->sw_if_index);
+        promisc_sent_enable = promisc->enable;
+        reply.context = promisc->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t_handler(&reply);
     } else if (msg_id == (u16)(VL_API_BRIDGE_DOMAIN_SET_MAC_AGE + l2_msg_id_base)) {
         vl_api_bridge_domain_set_mac_age_t *age = request_message;
         vl_api_bridge_domain_set_mac_age_reply_t reply = {0};
@@ -689,8 +703,7 @@ static int test_vxlan_tunnel_requests(void)
         return 56;
     idx_map.index_map = held;
 
-    /* patch 0017 reads decap_any from bit 31 and L3-promiscuous receive
-     * from bit 30, over the L2-input next index */
+    /* patch 0017 reads decap_any from bit 31, over the L2-input next index */
     if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 ||
         vxlan_sent_decap_next_index != ~0u)
         return 59;
@@ -698,11 +711,18 @@ static int test_vxlan_tunnel_requests(void)
     if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 ||
         vxlan_sent_decap_next_index != (VPP_VXLAN_DECAP_ANY_FLAG | VPP_VXLAN_DECAP_NEXT_L2_INPUT))
         return 60;
-    tunnel.decap_any = false;
-    tunnel.l3_promisc = true;
-    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 ||
-        vxlan_sent_decap_next_index != (VPP_VXLAN_L3_PROMISC_FLAG | VPP_VXLAN_DECAP_NEXT_L2_INPUT))
-        return 61;
+
+    /* L3-promiscuous receive is set on a live tunnel, and VPP's refusal
+     * comes back */
+    reply_status = 0;
+    if (vpp_vxlan_tunnel_set_l3_promiscuous(77, true) != 0 || promisc_requests != 1 ||
+        promisc_sent_sw_if_index != 77 || !promisc_sent_enable)
+        return 80;
+    reply_status = VNET_API_ERROR_INVALID_VALUE;
+    if (vpp_vxlan_tunnel_set_l3_promiscuous(77, false) == 0 || promisc_requests != 2 ||
+        promisc_sent_enable)
+        return 81;
+    reply_status = 0;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;

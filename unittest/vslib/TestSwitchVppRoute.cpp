@@ -645,12 +645,11 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedMacRestoreKeepsSharedVrfDecapForRetr
 /*
  * Two explicit-VNI next hops share a P2MP tunnel with different inner
  * destination MAC addresses, and only one of their tunnels uses the encap
- * mapper. When the VNI is mapped, the shared tunnel is recreated
- * L3-promiscuous, which first removes the extra inner MAC neighbor. A failure there
- * fails the map entry and leaves the tunnel and both neighbors as they were; a
- * retry installs the decap.
+ * mapper. When the VNI is mapped, the shared tunnel is made L3-promiscuous
+ * where it stands, with both neighbors. A refused set fails the map entry and
+ * leaves the tunnel as it was; a retry installs the decap.
  */
-TEST_F(SwitchVppSharedVxlanEncapTest, FailedExtraNeighborDeleteFailsLateMapEntryAndRetryInstallsDecap)
+TEST_F(SwitchVppSharedVxlanEncapTest, FailedL3PromiscSetFailsLateMapEntryAndRetryInstallsDecap)
 {
     sai_object_id_t vrf = SAI_NULL_OBJECT_ID;
     auto mapper = addVrfEncapMapper(&vrf, 0);
@@ -672,14 +671,11 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedExtraNeighborDeleteFailsLateMapEntry
     ASSERT_EQ(plainSwIf, mappedSwIf);
     ASSERT_NE(plainNbr.addr.ip4, mappedNbr.addr.ip4);
 
-    // the recreate removes every neighbor but the first before the tunnel
     const auto& shared = m_sw->m_tunnel_mgr.m_shared_encap_tunnels;
     ASSERT_EQ(1u, shared.size());
-    const auto& owners = shared.begin()->second.owner_neighbors;
-    ASSERT_EQ(2u, owners.size());
-    const uint32_t extraNbr = std::next(owners.begin())->second.nbr_ip.addr.ip4;
+    ASSERT_FALSE(shared.begin()->second.l3_promisc);
 
-    vppMock().ip4NbrFailures.insert(std::make_tuple(extraNbr, plainSwIf, false));
+    vppMock().vxlanL3PromiscSetFailSwIfs.insert(plainSwIf);
     vppMock().calls.clear();
 
     auto failedEntry = addVrfEncapMapEntry(mapper, vrf, 4000, SAI_STATUS_FAILURE);
@@ -687,22 +683,35 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedExtraNeighborDeleteFailsLateMapEntry
     EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(failedEntry)));
     EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
     EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
-
-    auto nbrCalls = vppCallsTo("ip4_nbr_add_del");
-    ASSERT_EQ(1u, nbrCalls.size());
-    EXPECT_EQ(extraNbr, nbrCalls[0].id);
-    EXPECT_EQ(plainSwIf, nbrCalls[0].sub_id);
-    EXPECT_FALSE(nbrCalls[0].flag);
-
-    ASSERT_EQ(2u, owners.size());
+    EXPECT_TRUE(vppCallsTo("ip4_nbr_add_del").empty());
+    EXPECT_FALSE(shared.begin()->second.l3_promisc);
     for (auto nh : {plainNh, mappedNh})
     {
         const auto& entry = encapEntry(nh, 4000);
         EXPECT_FALSE(entry.has_decap);
-        EXPECT_FALSE(entry.req.l3_promisc);
         EXPECT_EQ(nullptr, entry.tunnel_data.ip_vrf);
         EXPECT_EQ(plainSwIf, entry.tunnel_data.sw_if_index);
     }
+
+    vppMock().calls.clear();
+
+    auto retriedEntry = addVrfEncapMapEntry(mapper, vrf, 4000);
+
+    // the tunnel and both neighbors stay; only the receive mode changes
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+    EXPECT_TRUE(vppCallsTo("ip4_nbr_add_del").empty());
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_EQ(plainSwIf, promisc[0].id);
+    EXPECT_TRUE(promisc[0].flag);
+    EXPECT_TRUE(shared.begin()->second.l3_promisc);
+    EXPECT_EQ(1u, vppCallsTo("create_bvi_interface").size());
+
+    const auto& mappedEntry = encapEntry(mappedNh, 4000);
+    EXPECT_TRUE(mappedEntry.has_decap);
+    ASSERT_NE(nullptr, mappedEntry.tunnel_data.ip_vrf);
+    EXPECT_NE(0u, mappedEntry.tunnel_data.bd_id);
+    EXPECT_FALSE(encapEntry(plainNh, 4000).has_decap);
 
     uint32_t swIf = ~0u;
     sai_ip_address_t nbr{};
@@ -713,34 +722,16 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedExtraNeighborDeleteFailsLateMapEntry
     EXPECT_EQ(plainSwIf, swIf);
     EXPECT_EQ(mappedNbr.addr.ip4, nbr.addr.ip4);
 
-    vppMock().ip4NbrFailures.clear();
+    // with the VNI no longer mapped, the tunnel stops being L3-promiscuous
     vppMock().calls.clear();
-
-    auto retriedEntry = addVrfEncapMapEntry(mapper, vrf, 4000);
-
-    auto tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
-    ASSERT_EQ(2u, tunnels.size());
-    EXPECT_FALSE(tunnels[0].flag);
-    EXPECT_TRUE(tunnels[1].flag);
-    const uint32_t recreatedSwIf = tunnels[1].sub_id;
-    EXPECT_NE(plainSwIf, recreatedSwIf);
-    EXPECT_EQ(1u, vppCallsTo("create_bvi_interface").size());
-
-    const auto& mappedEntry = encapEntry(mappedNh, 4000);
-    EXPECT_TRUE(mappedEntry.has_decap);
-    EXPECT_TRUE(mappedEntry.req.l3_promisc);
-    ASSERT_NE(nullptr, mappedEntry.tunnel_data.ip_vrf);
-    EXPECT_NE(0u, mappedEntry.tunnel_data.bd_id);
-    EXPECT_FALSE(encapEntry(plainNh, 4000).has_decap);
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(plainNh, m_defaultVr, swIf, false, &nbr));
-    EXPECT_EQ(recreatedSwIf, swIf);
-    EXPECT_EQ(plainNbr.addr.ip4, nbr.addr.ip4);
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(mappedNh, m_defaultVr, swIf, false, &nbr));
-    EXPECT_EQ(recreatedSwIf, swIf);
-    EXPECT_EQ(mappedNbr.addr.ip4, nbr.addr.ip4);
-
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(retriedEntry)));
+    promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_EQ(plainSwIf, promisc[0].id);
+    EXPECT_FALSE(promisc[0].flag);
+    EXPECT_FALSE(shared.begin()->second.l3_promisc);
+    EXPECT_FALSE(encapEntry(mappedNh, 4000).has_decap);
+
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(mappedNh)));
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(plainNh)));
     EXPECT_TRUE(vppMock().interfaces.empty());
@@ -770,7 +761,7 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedSecondLateDecapUndoesTheFirst)
     }
     ASSERT_EQ(2u, vppCallsTo("vpp_vxlan_tunnel_add_del").size());
 
-    // fail the tunnel recreate of whichever mapper next hop the map entry reaches last
+    // fail the L3-promiscuous set of whichever mapper next hop the map entry reaches last
     std::vector<sai_object_id_t> order;
     for (const auto& kv : m_sw->m_tunnel_mgr.m_tunnel_encap_nexthop_map)
     {
@@ -791,14 +782,10 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedSecondLateDecapUndoesTheFirst)
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(first, m_defaultVr, firstSwIf));
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(second, m_defaultVr, secondSwIf));
 
-    const auto& secondKey = encapEntry(second, 4000).key;
-    const auto& owners = m_sw->m_tunnel_mgr.m_shared_encap_tunnels.at(secondKey).owner_neighbors;
-    ASSERT_EQ(2u, owners.size());
-    vppMock().ip4NbrFailures.insert(std::make_tuple(std::next(owners.begin())->second.nbr_ip.addr.ip4, secondSwIf, false));
+    vppMock().vxlanL3PromiscSetFailSwIfs.insert(secondSwIf);
     vppMock().calls.clear();
 
     auto failedEntry = addVrfEncapMapEntry(mapper, vrf, 4000, SAI_STATUS_FAILURE);
-    vppMock().ip4NbrFailures.clear();
 
     EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(failedEntry)));
 
@@ -808,17 +795,27 @@ TEST_F(SwitchVppSharedVxlanEncapTest, FailedSecondLateDecapUndoesTheFirst)
     EXPECT_EQ(1u, vppMock().callsTo("delete_bvi_interface", "bvi" + std::to_string(bvis[0].id)).size());
     EXPECT_TRUE(vppMock().interfaces.empty());
 
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+    ASSERT_EQ(3u, promisc.size());
+    EXPECT_EQ(firstSwIf, promisc[0].id);
+    EXPECT_TRUE(promisc[0].flag);
+    EXPECT_EQ(secondSwIf, promisc[1].id);
+    EXPECT_TRUE(promisc[1].flag);
+    EXPECT_EQ(firstSwIf, promisc[2].id);
+    EXPECT_FALSE(promisc[2].flag);
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+
     uint32_t swIf = ~0u;
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(second, m_defaultVr, swIf));
     EXPECT_EQ(secondSwIf, swIf);
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(first, m_defaultVr, swIf));
-    EXPECT_NE(firstSwIf, swIf);
+    EXPECT_EQ(firstSwIf, swIf);
 
     for (auto nh : {first, second})
     {
         const auto& entry = encapEntry(nh, 4000);
         EXPECT_FALSE(entry.has_decap);
-        EXPECT_FALSE(entry.req.l3_promisc);
+        EXPECT_FALSE(m_sw->m_tunnel_mgr.m_shared_encap_tunnels.at(entry.key).l3_promisc);
         EXPECT_EQ(nullptr, entry.tunnel_data.ip_vrf);
     }
 
@@ -856,7 +853,9 @@ TEST_F(SwitchVppSharedVxlanEncapTest, PortChangeCreatesDistinctSharedEncapTunnel
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh2)));
 }
 
-TEST_F(SwitchVppSharedVxlanEncapTest, RebuildPreservesAllSharedNextHopMacsAndDropsRemovedMac)
+// A late map entry, and its removal, change only the shared tunnel's receive
+// mode: the tunnel and the inner MAC neighbors of its next hops stay.
+TEST_F(SwitchVppSharedVxlanEncapTest, LateMapEntryKeepsTheSharedTunnelAndItsNextHopMacs)
 {
     auto vrf = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, m_switchId);
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(
@@ -877,69 +876,43 @@ TEST_F(SwitchVppSharedVxlanEncapTest, RebuildPreservesAllSharedNextHopMacsAndDro
     auto nh1 = addEncapNextHop(tunnel, "192.168.102.13", mac1, 4000);
     auto nh2 = addEncapNextHop(tunnel, "192.168.102.13", mac2, 4000);
 
-    uint32_t oldSwif = ~0u;
-    sai_ip_address_t nbr1{};
-    sai_ip_address_t nbr2{};
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh1, m_defaultVr, oldSwif, false, &nbr1));
-    uint32_t oldSwif2 = ~0u;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh2, m_defaultVr, oldSwif2, false, &nbr2));
-    ASSERT_EQ(oldSwif, oldSwif2);
+    uint32_t swIf = ~0u;
+    uint32_t swIf2 = ~0u;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh1, m_defaultVr, swIf));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh2, m_defaultVr, swIf2));
+    ASSERT_EQ(swIf, swIf2);
+    const auto& shared = m_sw->m_tunnel_mgr.m_shared_encap_tunnels.at(encapEntry(nh1, 4000).key);
+    ASSERT_FALSE(shared.l3_promisc);
 
-    // Late VR-to-VNI map entry rebuilds the shared tunnel with l3_promisc=true.
-    // Both active next-hop MAC rewrites must be restored on the rebuilt tunnel.
     vppMock().calls.clear();
-    auto mapEntry = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, m_switchId);
-    sai_attribute_t eattrs[4] = {};
-    eattrs[0].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
-    eattrs[0].value.s32 = SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI;
-    eattrs[1].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
-    eattrs[1].value.oid = mapper;
-    eattrs[2].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VIRTUAL_ROUTER_ID_KEY;
-    eattrs[2].value.oid = vrf;
-    eattrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE;
-    eattrs[3].value.u32 = 4000;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
-            SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(mapEntry), m_switchId, 4, eattrs));
+    auto mapEntry = addVrfEncapMapEntry(mapper, vrf, 4000);
 
-    uint32_t newSwif = ~0u;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh2, m_defaultVr, newSwif));
-    EXPECT_NE(oldSwif, newSwif);
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+    EXPECT_TRUE(vppCallsTo("ip4_nbr_add_del").empty());
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_EQ(swIf, promisc[0].id);
+    EXPECT_TRUE(promisc[0].flag);
+    EXPECT_TRUE(shared.l3_promisc);
+    EXPECT_TRUE(encapEntry(nh1, 4000).has_decap);
+    EXPECT_TRUE(encapEntry(nh2, 4000).has_decap);
 
-    bool addedMac1 = false;
-    bool addedMac2 = false;
-    for (const auto& c : vppCallsTo("ip4_nbr_add_del"))
-    {
-        if (c.flag && c.sub_id == newSwif)
-        {
-            if (c.name == "02:00:00:00:06:01" && c.id == nbr1.addr.ip4) addedMac1 = true;
-            if (c.name == "02:00:00:00:06:02" && c.id == nbr2.addr.ip4) addedMac2 = true;
-        }
-    }
-    EXPECT_TRUE(addedMac1);
-    EXPECT_TRUE(addedMac2);
-
-    // Remove the first next hop, then remove the map entry to trigger another
-    // rebuild; only the remaining next hop's active MAC must be programmed.
+    // the map entry goes with one next hop left: the tunnel stays for it
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh1)));
+    EXPECT_TRUE(shared.l3_promisc);
     vppMock().calls.clear();
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(mapEntry)));
 
-    uint32_t finalSwif = ~0u;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh2, m_defaultVr, finalSwif));
-    EXPECT_NE(newSwif, finalSwif);
-
-    bool rebuiltMac1 = false;
-    bool rebuiltMac2 = false;
-    for (const auto& c : vppCallsTo("ip4_nbr_add_del"))
-    {
-        if (c.flag && c.sub_id == finalSwif)
-        {
-            if (c.name == "02:00:00:00:06:01") rebuiltMac1 = true;
-            if (c.name == "02:00:00:00:06:02" && c.id == nbr2.addr.ip4) rebuiltMac2 = true;
-        }
-    }
-    EXPECT_FALSE(rebuiltMac1);
-    EXPECT_TRUE(rebuiltMac2);
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+    EXPECT_TRUE(vppCallsTo("ip4_nbr_add_del").empty());
+    promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_EQ(swIf, promisc[0].id);
+    EXPECT_FALSE(promisc[0].flag);
+    EXPECT_FALSE(shared.l3_promisc);
+    EXPECT_FALSE(encapEntry(nh2, 4000).has_decap);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nh2, m_defaultVr, swIf2));
+    EXPECT_EQ(swIf, swIf2);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh2)));
 }

@@ -339,8 +339,9 @@ struct VppMock
     std::set<std::string> vxlanTunnelDelFailKeys;
     // the next vpp_vxlan_tunnel_add_del adds that fail, changing nothing
     unsigned int vxlanTunnelAddFailures = 0;
-    // the l3_promisc of each add that failed so, in order
-    std::vector<bool> failedVxlanTunnelAddL3Promisc;
+    // tunnels whose next vpp_vxlan_tunnel_set_l3_promiscuous call fails,
+    // changing nothing
+    std::set<uint32_t> vxlanL3PromiscSetFailSwIfs;
     // with modelVxlanTunnelKeys, local addresses whose next add creates the
     // tunnel but loses the reply
     std::set<std::string> vxlanTunnelAddReplyLostSrcs;
@@ -362,7 +363,7 @@ struct VppMock
      * When true, vpp_vxlan_tunnel_add_del keeps VPP's VXLAN tunnel key table,
      * vxlanTunnelKey() -> sw_if_index. Patch 0017 also keys the
      * source-independent entry of a decap_any tunnel there,
-     * vxlanWildcardKey(), but not of one that is only l3_promisc. An add
+     * vxlanWildcardKey(), but not of one only set L3-promiscuous. An add
      * whose key is there fails; a delete removes
      * the tunnel its key leads to, which need not be the one asked for, and
      * re-points the source-independent entry at another decap_any tunnel

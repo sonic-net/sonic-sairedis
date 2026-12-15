@@ -76,7 +76,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_intf_stats_query create_bvi_interface delete_bvi_interface \
 				create_sub_interface create_vlan_sub_interface delete_sub_interface configure_lcp_interface \
 				l2fib_add_del l2fib_flush_all l2fib_flush_int l2fib_flush_bd \
-				l2fib_add_del_by_index vpp_vxlan_tunnel_add_del \
+				l2fib_add_del_by_index vpp_vxlan_tunnel_add_del vpp_vxlan_tunnel_set_l3_promiscuous \
 				set_sw_interface_l2_bridge_by_index set_sw_interface_l2_bridge_shg_by_index \
 				set_l2_interface_flags_by_index \
 				sw_interface_set_mac_by_index interface_ip_address_add_del \

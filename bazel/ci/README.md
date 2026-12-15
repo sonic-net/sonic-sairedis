@@ -123,6 +123,8 @@ Bridge port protection adds `vpp/SwitchVppBridgePortProtection.cpp` and the
 VPP test linker wrappers `vpp_classify_set_interface_l2_tables_by_index`,
 `vpp_sonic_ext_l2_protection_supported`, `vpp_sonic_ext_l2_protection_set` and
 `vpp_sonic_ext_l2_protection_del` under `if USE_VPP`.
+VXLAN L3-promiscuous mode adds `vpp_vxlan_tunnel_set_l3_promiscuous` under
+the same `if USE_VPP`.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.
