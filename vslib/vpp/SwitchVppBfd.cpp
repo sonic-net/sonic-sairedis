@@ -249,7 +249,6 @@ sai_status_t SwitchVpp::vpp_bfd_session_add(
          * VPP applies the latest globally, which implicitly retags
          * those too. */
         {
-            BFD_MUTEX;
             if (s_last_bfd_tos != static_cast<int>(tos))
             {
                 if (s_last_bfd_tos != -1 && !m_bfd_info_map.empty())
@@ -267,9 +266,8 @@ sai_status_t SwitchVpp::vpp_bfd_session_add(
 
                     /* the TOS is global: a failed create must not retag the other sessions */
                     VppTransaction::current().onRollback("BFD TOS",
-                            [this, previous_tos]()
+                            [previous_tos]()
                             {
-                                std::lock_guard<std::mutex> tosLock(bfdMapMutex);
                                 if (previous_tos != -1)
                                 {
                                     int rv = bfd_udp_set_tos(static_cast<uint8_t>(previous_tos));
@@ -288,8 +286,6 @@ sai_status_t SwitchVpp::vpp_bfd_session_add(
         ret = bfd_udp_add(multihop, hwif_name.empty() ? nullptr : hwif_name.c_str(), &vpp_local_addr, &vpp_peer_addr, detect_mult, required_min_tx, required_min_rx);
         if (ret >= 0)
         {
-            BFD_MUTEX;
-
             // store bfd attributes to sai oid mapping
             vpp_bfd_info_t bfd_info;
             bfd_info.multihop = multihop;
@@ -303,7 +299,6 @@ sai_status_t SwitchVpp::vpp_bfd_session_add(
                     {
                         int rv = bfd_udp_del(multihop, hwif_name.empty() ? nullptr : hwif_name.c_str(),
                                 &vpp_local_addr, &vpp_peer_addr);
-                        std::lock_guard<std::mutex> mapLock(bfdMapMutex);
                         m_bfd_info_map.erase(bfd_info);
                         return rv < 0 ? rv : 0;
                     });
@@ -418,8 +413,6 @@ sai_status_t SwitchVpp::vpp_bfd_session_del(
         ret = bfd_udp_del(multihop, hwif_name.empty() ? nullptr : hwif_name.c_str(), &vpp_local_addr, &vpp_peer_addr);
         if (ret >= 0)
         {
-            BFD_MUTEX;
-
             // remove bfd attributes to sai oid mapping
             vpp_bfd_info_t bfd_info;
             bfd_info.multihop = multihop;
