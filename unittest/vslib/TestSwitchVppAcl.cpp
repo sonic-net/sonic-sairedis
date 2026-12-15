@@ -763,3 +763,153 @@ TEST_F(SwitchVppAclCoreTest, CounterWithoutAnEntryIsNotReadable)
     EXPECT_EQ(SAI_STATUS_FAILURE, readCounter(counter, packets, bytes));
     EXPECT_TRUE(vppMock().ruleStatsCalls.empty());
 }
+
+TEST_F(SwitchVppAclCoreTest, MemberOfAnUnboundGroupIsRecordedWithoutAVppCall)
+{
+    auto group = createGroup();
+    auto table = createTable();
+    auto calls = vppMock().calls.size();
+
+    auto member = newMember(group, table, 10);
+
+    EXPECT_EQ(calls, vppMock().calls.size());
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+    EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, member));
+    EXPECT_EQ(std::list<sai_object_id_t>{ member }, m_sw->m_acl_tbl_grp_mbr_map[group]);
+}
+
+TEST_F(SwitchVppAclCoreTest, MembersOfABoundGroupAreListedOnThePortByPriority)
+{
+    auto group = createGroup();
+    auto low = createTable();
+    auto high = createTable();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(m_port, group));
+
+    newMember(group, low, 10);
+    newMember(group, high, 20);
+
+    auto& lists = vppMock().aclLists[ACL_PORT_HWIF];
+
+    EXPECT_EQ((std::vector<uint32_t>{ aclIndex(high), aclIndex(low), m_sw->m_acl_default_swindex }),
+            lists.ingress);
+    EXPECT_TRUE(lists.egress.empty());
+}
+
+TEST_F(SwitchVppAclCoreTest, MemberOfAnEgressGroupIsListedOnTheEgressSide)
+{
+    auto group = createGroup(SAI_ACL_STAGE_EGRESS);
+    auto table = createTable(SAI_ACL_STAGE_EGRESS);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(m_port, group, false));
+
+    newMember(group, table, 10);
+
+    auto& lists = vppMock().aclLists[ACL_PORT_HWIF];
+
+    EXPECT_EQ((std::vector<uint32_t>{ aclIndex(table), m_sw->m_acl_default_swindex }), lists.egress);
+    EXPECT_TRUE(lists.ingress.empty());
+}
+
+TEST_F(SwitchVppAclCoreTest, MemberRemoveRebuildsThePortList)
+{
+    auto group = createGroup();
+    auto low = createTable();
+    auto high = createTable();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(m_port, group));
+
+    auto lowMember = newMember(group, low, 10);
+    auto highMember = newMember(group, high, 20);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, highMember));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, highMember));
+    EXPECT_EQ((std::vector<uint32_t>{ aclIndex(low), m_sw->m_acl_default_swindex }),
+            vppMock().aclLists[ACL_PORT_HWIF].ingress);
+
+    // with no table left the port has no ACL at all, not even the default permit
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, lowMember));
+
+    EXPECT_TRUE(vppMock().aclLists[ACL_PORT_HWIF].ingress.empty());
+    EXPECT_TRUE(m_sw->m_acl_tbl_grp_mbr_map[group].empty());
+}
+
+TEST_F(SwitchVppAclCoreTest, MemberVppRejectsIsNotCreatedAndThePortListIsKept)
+{
+    auto group = createGroup();
+    auto table = createTable();
+    auto other = createTable();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(m_port, group));
+
+    newMember(group, table, 10);
+
+    auto before = vppMock().aclLists[ACL_PORT_HWIF].ingress;
+    auto member = allocate(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER);
+
+    vppMock().aclListResult = -1;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createMember(member, group, other, 20));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, member));
+    EXPECT_EQ(1u, m_sw->m_acl_tbl_grp_mbr_map[group].size());
+    EXPECT_EQ(before, vppMock().aclLists[ACL_PORT_HWIF].ingress);
+}
+
+TEST_F(SwitchVppAclCoreTest, RemovingAMemberItsGroupDoesNotListFails)
+{
+    auto group = createGroup();
+    auto table = createTable();
+    auto member = allocate(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER);
+    std::vector<sai_attribute_t> attrs(2);
+
+    attrs[0].id = SAI_ACL_TABLE_GROUP_MEMBER_ATTR_ACL_TABLE_GROUP_ID;
+    attrs[0].value.oid = group;
+    attrs[1].id = SAI_ACL_TABLE_GROUP_MEMBER_ATTR_ACL_TABLE_ID;
+    attrs[1].value.oid = table;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER,
+                sai_serialize_object_id(member), m_switchId, (uint32_t)attrs.size(), attrs.data()));
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, remove(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, member));
+
+    EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, member));
+}
+
+TEST_F(SwitchVppAclCoreTest, MemberOfAGroupWithAnUnsupportedStageIsNotCreated)
+{
+    auto group = createGroup(SAI_ACL_STAGE_PRE_INGRESS);
+    auto table = createTable();
+    auto member = allocate(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createMember(member, group, table, 10));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, member));
+    EXPECT_EQ(0u, m_sw->m_acl_tbl_grp_mbr_map.count(group));
+}
+
+TEST_F(SwitchVppAclCoreTest, MemberOfAGroupWithoutAStageIsNotCreated)
+{
+    auto group = allocate(SAI_OBJECT_TYPE_ACL_TABLE_GROUP);
+    auto table = createTable();
+    auto member = allocate(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, create(SAI_OBJECT_TYPE_ACL_TABLE_GROUP, group, {}));
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createMember(member, group, table, 10));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP_MEMBER, member));
+}
+
+TEST_F(SwitchVppAclCoreTest, EmptyGroupRemoveMakesNoVppCall)
+{
+    auto group = createGroup();
+    auto calls = vppMock().calls.size();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_TABLE_GROUP, group));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_TABLE_GROUP, group));
+    EXPECT_EQ(calls, vppMock().calls.size());
+    EXPECT_TRUE(vppMock().aclListCalls.empty());
+}
