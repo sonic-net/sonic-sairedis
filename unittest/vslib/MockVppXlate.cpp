@@ -205,7 +205,19 @@ extern "C" int __wrap_ip_route_add_del_get_stats(
         mock.routeHook();
     }
     auto index = mock.routeCalls.size();
-    mock.routeCalls.push_back({is_add, route->is_multipath, route->nexthop_cnt, next_hops});
+    VppRouteCall call;
+    call.isAdd = is_add;
+    call.isMultipath = route->is_multipath;
+    call.nextHopCount = route->nexthop_cnt;
+    call.nextHops = next_hops;
+    call.vrfId = route->vrf_id;
+    for (uint32_t i = 0; i < route->nexthop_cnt; i++)
+    {
+        call.nextHopTypes.push_back(route->nexthop[i].type);
+        call.nextHopSwIfIndexes.push_back(route->nexthop[i].sw_if_index);
+        call.nextHopTableIds.push_back(route->nexthop[i].nh_table_id);
+    }
+    mock.routeCalls.push_back(call);
     int result = index < mock.routeResults.size() ? mock.routeResults[index] : 0;
     if (result == 0 && stats_index)
     {

@@ -27,7 +27,8 @@ extern "C" {
     typedef enum {
 	VPP_NEXTHOP_NORMAL = 1,
     VPP_NEXTHOP_LOCAL = 2,
-    VPP_NEXTHOP_DROP = 3
+    VPP_NEXTHOP_DROP = 3,
+    VPP_NEXTHOP_TABLE_LOOKUP = 4
     } vpp_nexthop_type_e;
 
     /* Maximum MPLS label stack depth carried on a single fib path (VPP API limit). */
@@ -56,6 +57,8 @@ typedef struct vpp_ip_addr_ {
         uint8_t preference;
 	vpp_nexthop_type_e type;
         uint32_t flags;
+        /* Table looked up again by a VPP_NEXTHOP_TABLE_LOOKUP path. */
+        uint32_t nh_table_id;
         uint8_t n_labels;
         /*
          * Labels imposed on an IP route (ingress LER). SAI models the TTL and

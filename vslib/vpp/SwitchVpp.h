@@ -1232,6 +1232,14 @@ namespace saivs
                     _Out_ uint32_t *stats_index = nullptr,
                     _In_ bool replace = false);
 
+            // True when rif_oid is a router interface in a virtual router other
+            // than route_vr_id, with target_vrf_id set to that router's VPP table.
+            // A route through it is programmed as a lookup in that table.
+            bool resolveCrossVrfRifTable(
+                    _In_ sai_object_id_t route_vr_id,
+                    _In_ sai_object_id_t rif_oid,
+                    _Out_ uint32_t &target_vrf_id);
+
             sai_status_t IpRoutePathAddRemove(
                     _In_ const SaiObject* route_obj,
                     _In_ nexthop_grp_member_t *member,
