@@ -3040,6 +3040,17 @@ sai_status_t SwitchVpp::set_dispatch(
 
     if (objectType == SAI_OBJECT_TYPE_SWITCH)
     {
+        // a MAC VPP cannot take is refused, as on a virtual router
+        const bool refreshes_macs = attr->id == SAI_SWITCH_ATTR_SRC_MAC_ADDRESS ||
+                                    attr->id == SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
+        const std::array<uint8_t, 6> router_mac = m_tunnel_mgr.get_router_mac();
+        SaiAttrBackup backup;
+
+        if (refreshes_macs)
+        {
+            CHECK_STATUS(backupAttr(objectType, serializedObjectId, attr->id, backup));
+        }
+
         switch(attr->id)
         {
             case SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC:
@@ -3130,12 +3141,23 @@ sai_status_t SwitchVpp::set_dispatch(
         CHECK_STATUS(set_internal(objectType, serializedObjectId, attr));
 
         // inner source MAC and the default inner destination MAC of protection
-        if (attr->id == SAI_SWITCH_ATTR_SRC_MAC_ADDRESS ||
-            attr->id == SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC)
+        if (refreshes_macs)
         {
             // the tunnels and decap BVIs whose VRF has no MAC of its own
             // take them too, so a peer's frames still match the BVI
-            m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+            sai_status_t status = m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                sai_attribute_t old_router_mac{};
+
+                old_router_mac.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
+                memcpy(old_router_mac.value.mac, router_mac.data(), sizeof(sai_mac_t));
+                m_tunnel_mgr.set_router_mac(&old_router_mac);
+                restoreAttr(backup);
+                m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+                return status;
+            }
             resyncBridgePortProtections();
         }
 

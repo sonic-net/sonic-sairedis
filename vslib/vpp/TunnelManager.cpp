@@ -1460,9 +1460,13 @@ TunnelManager::release_shared_vxlan_encap(
             txn.onRollback("decap of VXLAN tunnel sw_if " + std::to_string(saved_decap.sw_if_index),
                     [this, key = entry.key, nexthop_oid, saved_decap]() mutable
                     {
+                        // the tunnel may have been made again by now
                         auto sit = m_shared_encap_tunnels.find(key);
                         if (sit != m_shared_encap_tunnels.end()) {
-                            saved_decap.sw_if_index = sit->second.tunnel_data.sw_if_index;
+                            const TunnelVPPData& now = sit->second.tunnel_data;
+                            saved_decap.sw_if_index = now.sw_if_index;
+                            saved_decap.encap_router_mac = now.encap_router_mac;
+                            saved_decap.has_encap_router_mac = now.has_encap_router_mac;
                         }
                         const bool restored = create_vpp_vxlan_decap(saved_decap) == SAI_STATUS_SUCCESS;
                         if (!restored) {
@@ -1510,9 +1514,12 @@ TunnelManager::release_shared_vxlan_encap(
             txn.onRollback("removed VXLAN tunnel for VNI " + std::to_string(saved_shared.req.vni),
                     [this, key = entry.key, nexthop_oid, saved_req = saved_shared.req,
                      l3_promisc = saved_shared.l3_promisc,
+                     ip_vrf = saved_shared.tunnel_data.ip_vrf,
                      dst_mac = entry.dst_mac, vpp_nbr]() mutable
                     {
+                        // the VRF gives the tunnel its inner source MAC
                         TunnelVPPData restored;
+                        restored.ip_vrf = ip_vrf;
                         if (create_vpp_vxlan_encap(saved_req, restored, false, dst_mac.data(),
                                                    &vpp_nbr, nullptr) != SAI_STATUS_SUCCESS) {
                             SWSS_LOG_ERROR("Failed to restore VXLAN tunnel for VNI %u", saved_req.vni);
@@ -1531,9 +1538,15 @@ TunnelManager::release_shared_vxlan_encap(
                                 ret = -1;
                             }
                         }
+                        auto keep_encap = [&restored](TunnelVPPData& td)
+                        {
+                            td.sw_if_index = restored.sw_if_index;
+                            td.encap_router_mac = restored.encap_router_mac;
+                            td.has_encap_router_mac = restored.has_encap_router_mac;
+                        };
                         auto sit = m_shared_encap_tunnels.find(key);
                         if (sit != m_shared_encap_tunnels.end()) {
-                            sit->second.tunnel_data.sw_if_index = restored.sw_if_index;
+                            keep_encap(sit->second.tunnel_data);
                             sit->second.l3_promisc = l3_promisc && (ret == 0 || unsure);
                             sit->second.l3_promisc_unsure = unsure;
                         }
@@ -1541,7 +1554,7 @@ TunnelManager::release_shared_vxlan_encap(
                         if (nh_it != m_tunnel_encap_nexthop_map.end()) {
                             for (auto& candidate : nh_it->second) {
                                 if (candidate.key == key) {
-                                    candidate.tunnel_data.sw_if_index = restored.sw_if_index;
+                                    keep_encap(candidate.tunnel_data);
                                 }
                             }
                         }

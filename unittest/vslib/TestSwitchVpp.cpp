@@ -8739,6 +8739,42 @@ TEST_F(SwitchVppTunnelNexthop, DecapBvisFollowTheVxlanDefaultRouterMac)
     EXPECT_EQ("02:00:c0:a8:69:0d", vppMock().macs.at(termBvi));
 }
 
+/*
+ * A VXLAN default router MAC a decap BVI cannot take is refused, as on a
+ * virtual router: the switch keeps the MAC it had, and takes the new one
+ * once VPP does.
+ */
+TEST_F(SwitchVppTunnelNexthop, RefusedVxlanDefaultRouterMacKeepsTheOldOne)
+{
+    const uint8_t oldMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x69, 0x0d };
+    const uint8_t newMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x69, 0x0e };
+    const std::string sw = sai_serialize_object_id(m_switchId);
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    const std::string bvi = "bvi" + std::to_string(vppCallsTo("create_bvi_interface").back().id);
+
+    sai_attribute_t attr{};
+    attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
+    memcpy(attr.value.mac, oldMac, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sw, &attr));
+
+    vppMock().macResult = -1;
+    memcpy(attr.value.mac, newMac, sizeof(sai_mac_t));
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sw, &attr));
+    vppMock().macResult = 0;
+
+    auto stored = m_sw->stored_attr(SAI_OBJECT_TYPE_SWITCH, sw, SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC);
+
+    ASSERT_NE(nullptr, stored);
+    EXPECT_EQ(0, memcmp(oldMac, stored->value.mac, sizeof(sai_mac_t)));
+    EXPECT_EQ(0, memcmp(oldMac, m_sw->m_tunnel_mgr.get_router_mac().data(), sizeof(sai_mac_t)));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sw, &attr));
+    EXPECT_EQ("02:00:c0:a8:69:0e", vppMock().macs.at(bvi));
+}
+
 TEST_F(SwitchVppTunnelNexthop, CreatingAndRemovingL3VniSviRefreshesExistingTunnels)
 {
     const uint8_t sharedMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x67, 0x0d };
@@ -8850,6 +8886,125 @@ TEST_F(SwitchVppTunnelNexthop, VirtualRouterSrcMacUpdateFailureRollsBackAndRepor
     ASSERT_EQ(1u, retryMacs.size());
     EXPECT_EQ("02:00:de:ad:be:ef", retryMacs[0].name);
     EXPECT_EQ("02:00:de:ad:be:ef", vppMock().macs.at(encapBvi));
+}
+
+namespace
+{
+    // the VXLAN tunnel of a VNI made last; ~0u if none
+    uint32_t lastTunnelOfVni(
+            uint32_t vni)
+    {
+        SWSS_LOG_ENTER();
+
+        uint32_t tunnel = ~0u;
+
+        for (const auto& call: vppCallsTo("vpp_vxlan_tunnel_add_del"))
+        {
+            if (call.flag && call.id == vni)
+            {
+                tunnel = call.sub_id;
+            }
+        }
+        return tunnel;
+    }
+
+    // the inner source MAC set last on a VXLAN tunnel; empty if none
+    std::string lastMacOn(
+            uint32_t tunnel)
+    {
+        SWSS_LOG_ENTER();
+
+        std::string mac;
+
+        for (const auto& call: vppCallsTo("sw_interface_set_mac_by_index"))
+        {
+            if (call.id == tunnel)
+            {
+                mac = call.name;
+            }
+        }
+        return mac;
+    }
+}
+
+/*
+ * A next hop without a VNI of its own has a tunnel per mapped VNI, removed
+ * in reverse. VPP refuses to delete the VNI 1000 tunnel, so the removal fails
+ * and makes again the VNI 2000 tunnel it deleted, with the router MAC of the
+ * VRF of that VNI as the inner source.
+ */
+TEST_F(SwitchVppTunnelNexthop, FailedRemovalMakesATunnelAgainWithTheMacOfItsVrf)
+{
+    const uint8_t sviMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x65, 0x0d };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, sviMac));
+
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(0, nh, REMOTE_ROUTER_MAC));
+
+    vppMock().calls.clear();
+    vppMock().vxlanTunnelDelFailKeys.insert("10.0.0.1|10.0.0.2|1000");
+    EXPECT_NE(SAI_STATUS_SUCCESS,
+            m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    vppMock().vxlanTunnelDelFailKeys.clear();
+
+    const uint32_t remade = lastTunnelOfVni(2000);
+
+    ASSERT_NE(~0u, remade);
+    EXPECT_EQ("02:00:c0:a8:65:0d", lastMacOn(remade));
+
+    vppMock().calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+
+    std::set<uint32_t> deleted;
+
+    for (const auto& call: vppCallsTo("vpp_vxlan_tunnel_add_del"))
+    {
+        if (!call.flag)
+        {
+            deleted.insert(call.id);
+        }
+    }
+    EXPECT_EQ((std::set<uint32_t>{1000, 2000}), deleted);
+}
+
+/*
+ * The VNI 2000 tunnel is made again with the switch MAC of the time, which
+ * changed without a refresh. Its record keeps that MAC, so the refresh after
+ * the switch MAC changes back sets it on the tunnel again.
+ */
+TEST_F(SwitchVppTunnelNexthop, TunnelMadeAgainKeepsItsMacForTheNextRefresh)
+{
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(0, nh, REMOTE_ROUTER_MAC));
+
+    sai_attribute_t mac{};
+
+    mac.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+    memcpy(mac.value.mac, REMOTE_ROUTER_MAC, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set_internal(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &mac));
+
+    vppMock().calls.clear();
+    vppMock().vxlanTunnelDelFailKeys.insert("10.0.0.1|10.0.0.2|1000");
+    EXPECT_NE(SAI_STATUS_SUCCESS,
+            m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    vppMock().vxlanTunnelDelFailKeys.clear();
+
+    const uint32_t remade = lastTunnelOfVni(2000);
+
+    ASSERT_NE(~0u, remade);
+    ASSERT_EQ("22:36:29:c2:14:f1", lastMacOn(remade));
+
+    memcpy(mac.value.mac, SWITCH_MAC, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->set_internal(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &mac));
+    vppMock().calls.clear();
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ("22:fd:e1:99:49:9e", lastMacOn(remade));
 }
 
 TEST_F(SwitchVppTunnelNexthop, RouterMacRefreshReportsSwitchMacReadFailure)
