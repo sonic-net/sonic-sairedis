@@ -77,6 +77,8 @@ jobs:
         cd ..
         git clone https://github.com/sonic-net/sonic-swss-common
         pushd sonic-swss-common
+        git checkout --detach "$SWSSCOMMON_REVISION"
+        test "$(git rev-parse HEAD)" = "$SWSSCOMMON_REVISION"
         ./autogen.sh
         dpkg-buildpackage -rfakeroot -us -uc -b -Pnoyangmod,nopython2 -j$(nproc)
         popd
@@ -84,6 +86,7 @@ jobs:
         dpkg-deb -x libswsscommon-dev_${SWSSCOMMON_VER}_amd64.deb $(dirname $GITHUB_WORKSPACE)
       env:
         SWSSCOMMON_VER: "1.0.0"
+        SWSSCOMMON_REVISION: "8a2e71b6523faeae6b0107fe54c22793b0509067"
 
     - if: matrix.language == 'cpp'
       name: Build repository
