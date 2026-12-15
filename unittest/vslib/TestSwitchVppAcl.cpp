@@ -645,3 +645,121 @@ TEST_F(SwitchVppAclCoreTest, EntryRangeSetReprogramsTheTable)
     EXPECT_EQ(5000, rules[0].dstport_or_icmpcode_first);
     EXPECT_EQ(6000, rules[0].dstport_or_icmpcode_last);
 }
+
+TEST_F(SwitchVppAclCoreTest, CounterReadsTheRuleOfItsEntry)
+{
+    auto table = createTable();
+    auto counter = createCounter(table);
+
+    newEntry(table, 20, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+    newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+            packetAction(SAI_PACKET_ACTION_DROP),
+            counterAction(counter) });
+
+    auto index = aclIndex(table);
+
+    vppMock().ruleStats[{ index, 0 }] = ruleStats(7, 700);
+    vppMock().ruleStats[{ index, 1 }] = ruleStats(5, 500);
+
+    uint64_t packets = 0, bytes = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, readCounter(counter, packets, bytes));
+
+    EXPECT_EQ(5u, packets);
+    EXPECT_EQ(500u, bytes);
+
+    ASSERT_EQ(1u, vppMock().ruleStatsCalls.size());
+    EXPECT_EQ(VPP_RULE_STATS_ACL, vppMock().ruleStatsCalls[0].type);
+    EXPECT_EQ(index, vppMock().ruleStatsCalls[0].table_index);
+    EXPECT_EQ(1u, vppMock().ruleStatsCalls[0].rule_index);
+}
+
+TEST_F(SwitchVppAclCoreTest, CounterOfAnEntryWithSeveralRulesSumsThem)
+{
+    auto table = createTable();
+    auto counter = createCounter(table);
+
+    // no protocol, so one rule for UDP and one for TCP
+    newEntry(table, 10, {
+            u16Field(SAI_ACL_ENTRY_ATTR_FIELD_L4_DST_PORT, 53),
+            packetAction(SAI_PACKET_ACTION_DROP),
+            counterAction(counter) });
+
+    auto index = aclIndex(table);
+
+    ASSERT_EQ(2u, aclRules(table).size());
+
+    vppMock().ruleStats[{ index, 0 }] = ruleStats(3, 300);
+    vppMock().ruleStats[{ index, 1 }] = ruleStats(4, 400);
+
+    uint64_t packets = 0, bytes = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, readCounter(counter, packets, bytes));
+
+    EXPECT_EQ(7u, packets);
+    EXPECT_EQ(700u, bytes);
+}
+
+TEST_F(SwitchVppAclCoreTest, CounterLeavesOutARuleVppFailsToRead)
+{
+    auto table = createTable();
+    auto counter = createCounter(table);
+
+    newEntry(table, 10, {
+            u16Field(SAI_ACL_ENTRY_ATTR_FIELD_L4_DST_PORT, 53),
+            packetAction(SAI_PACKET_ACTION_DROP),
+            counterAction(counter) });
+
+    auto index = aclIndex(table);
+
+    vppMock().ruleStatsFailures.insert({ index, 0 });
+    vppMock().ruleStats[{ index, 1 }] = ruleStats(4, 400);
+
+    uint64_t packets = 0, bytes = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, readCounter(counter, packets, bytes));
+
+    EXPECT_EQ(4u, packets);
+    EXPECT_EQ(400u, bytes);
+    EXPECT_EQ(2u, vppMock().ruleStatsCalls.size());
+}
+
+TEST_F(SwitchVppAclCoreTest, CounterFollowsItsEntryWhenAHigherPriorityEntryIsAdded)
+{
+    auto table = createTable();
+    auto counter = createCounter(table);
+
+    newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+            packetAction(SAI_PACKET_ACTION_DROP),
+            counterAction(counter) });
+    newEntry(table, 20, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto index = aclIndex(table);
+
+    vppMock().ruleStats[{ index, 0 }] = ruleStats(7, 700);
+    vppMock().ruleStats[{ index, 1 }] = ruleStats(5, 500);
+
+    uint64_t packets = 0, bytes = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, readCounter(counter, packets, bytes));
+
+    EXPECT_EQ(5u, packets);
+    EXPECT_EQ(500u, bytes);
+}
+
+TEST_F(SwitchVppAclCoreTest, CounterWithoutAnEntryIsNotReadable)
+{
+    auto table = createTable();
+    auto counter = createCounter(table);
+
+    uint64_t packets = 0, bytes = 0;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, readCounter(counter, packets, bytes));
+    EXPECT_TRUE(vppMock().ruleStatsCalls.empty());
+}

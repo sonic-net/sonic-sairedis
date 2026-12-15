@@ -462,6 +462,42 @@ namespace saivs_test
                 return counter;
             }
 
+            static vpp_ace_stats_t ruleStats(
+                    uint64_t packets,
+                    uint64_t bytes)
+            {
+                SWSS_LOG_ENTER();
+
+                vpp_ace_stats_t stats = {};
+
+                stats.packets = packets;
+                stats.bytes = bytes;
+
+                return stats;
+            }
+
+            // Reads a counter's packets and bytes, as the flex counter poll does
+            sai_status_t readCounter(
+                    sai_object_id_t counter,
+                    uint64_t& packets,
+                    uint64_t& bytes)
+            {
+                SWSS_LOG_ENTER();
+
+                sai_attribute_t attrs[2] = {};
+
+                attrs[0].id = SAI_ACL_COUNTER_ATTR_PACKETS;
+                attrs[1].id = SAI_ACL_COUNTER_ATTR_BYTES;
+
+                auto status = m_sw->get(SAI_OBJECT_TYPE_ACL_COUNTER,
+                        sai_serialize_object_id(counter), 2, attrs);
+
+                packets = attrs[0].value.u64;
+                bytes = attrs[1].value.u64;
+
+                return status;
+            }
+
             /*
              * Table groups.
              */
