@@ -96,6 +96,18 @@ struct VppAclListCall
 };
 
 /**
+ * @brief One vpp_acl_add_replace() call: the index of the ACL it replaced, or
+ * the index VPP gave a new one, and the rules, copied as the caller frees them.
+ */
+struct VppAclCall
+{
+    bool is_replace;
+    uint32_t index;
+    std::string name;
+    std::vector<vpp_acl_rule_t> rules;
+};
+
+/**
  * @brief One vpp_classify_session_add() call: the node a frame the session
  * matches goes to, and its match, which tells what it is for.
  */
@@ -224,6 +236,20 @@ struct VppMock
     std::vector<uint32_t> pbhTableDels;
     std::vector<VppPbhAttachCall> pbhAttachCalls;
     std::vector<VppRuleStatsCall> ruleStatsCalls;
+    // Counters vpp_rule_stats_query() returns by (table index, rule index), and
+    // the rules it fails for; any other rule gets pbhStats
+    std::map<std::pair<uint32_t, uint32_t>, vpp_ace_stats_t> ruleStats;
+    std::set<std::pair<uint32_t, uint32_t>> ruleStatsFailures;
+    // ACL plugin ACLs: the results of vpp_acl_add_replace(), consumed in call
+    // order before aclAddReplaceResult applies, and of vpp_acl_del(); the index
+    // the next new ACL gets; the calls made; and the rules of each ACL VPP holds.
+    std::vector<int> aclAddReplaceResults;
+    int aclAddReplaceResult = 0;
+    int aclDelResult = 0;
+    uint32_t nextAclIndex = 1000;
+    std::vector<VppAclCall> aclCalls;
+    std::vector<uint32_t> aclDels;
+    std::map<uint32_t, std::vector<vpp_acl_rule_t>> acls;
     int aclListResult = 0;
     int aclListReadResult = 0;
     std::vector<VppAclListResult> aclListResults;

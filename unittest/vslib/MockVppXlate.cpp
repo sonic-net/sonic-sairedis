@@ -146,6 +146,58 @@ extern "C" int __wrap_vpp_acl_interface_get_acl_list(const char *name,
     return 0;
 }
 
+/*
+ * vpp_acl_add_replace() and vpp_acl_del(), recorded in aclCalls and aclDels,
+ * and in calls as name: ACL name, empty for a delete; id: ACL index;
+ * flag: replace. A new ACL gets nextAclIndex.
+ */
+extern "C" int __wrap_vpp_acl_add_replace(vpp_acl_t *acl, uint32_t *acl_index, bool is_replace)
+{
+    SWSS_LOG_ENTER();
+
+    int result = vppMock().aclAddReplaceResult;
+
+    if (!vppMock().aclAddReplaceResults.empty())
+    {
+        result = vppMock().aclAddReplaceResults.front();
+        vppMock().aclAddReplaceResults.erase(vppMock().aclAddReplaceResults.begin());
+    }
+
+    VppAclCall call{is_replace, *acl_index, acl->acl_name ? acl->acl_name : "",
+        std::vector<vpp_acl_rule_t>(acl->rules, acl->rules + acl->count)};
+
+    if (result == 0 && !is_replace)
+    {
+        call.index = vppMock().nextAclIndex++;
+        *acl_index = call.index;
+    }
+
+    if (result == 0)
+    {
+        vppMock().acls[call.index] = call.rules;
+    }
+
+    vppMock().calls.push_back({"vpp_acl_add_replace", call.name, call.index, 0, is_replace});
+    vppMock().aclCalls.push_back(std::move(call));
+
+    return result;
+}
+
+extern "C" int __wrap_vpp_acl_del(uint32_t acl_index)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().aclDels.push_back(acl_index);
+    vppMock().calls.push_back({"vpp_acl_del", "", acl_index, 0, false});
+
+    if (vppMock().aclDelResult == 0)
+    {
+        vppMock().acls.erase(acl_index);
+    }
+
+    return vppMock().aclDelResult;
+}
+
 bool VppMock::isAdminUp(const std::string& hwif) const
 {
     SWSS_LOG_ENTER();
@@ -517,6 +569,23 @@ extern "C" int __wrap_vpp_rule_stats_query(vpp_rule_stats_type_t type, uint32_t 
     SWSS_LOG_ENTER();
 
     vppMock().ruleStatsCalls.push_back({type, table_index, rule_index});
+
+    const auto rule = std::make_pair(table_index, rule_index);
+
+    if (vppMock().ruleStatsFailures.count(rule))
+    {
+        return -1;
+    }
+
+    auto it = vppMock().ruleStats.find(rule);
+
+    if (it != vppMock().ruleStats.end())
+    {
+        *stats = it->second;
+        stats->ace_index = rule_index;
+
+        return 0;
+    }
 
     if (vppMock().pbhStatsResult != 0)
     {
