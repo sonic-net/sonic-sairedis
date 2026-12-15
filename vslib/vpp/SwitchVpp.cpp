@@ -1707,7 +1707,13 @@ sai_status_t SwitchVpp::create_dispatch(
 
             if (status != SAI_STATUS_SUCCESS)
             {
-                remove_internal(object_type, serializedObjectId);
+                sai_status_t removed = remove_internal(object_type, serializedObjectId);
+
+                if (removed != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("bridge port %s: failed to remove the object a failed create left: %s",
+                            serializedObjectId.c_str(), sai_serialize_status(removed).c_str());
+                }
 
                 // an entry kept for a push VPP may have applied
                 if (removeBridgePortProtection(object_id) != SAI_STATUS_SUCCESS)

@@ -1206,6 +1206,11 @@ static bool vl_api_to_vpp_ip_addr(vl_api_address_t *vpp_addr, vpp_ip_addr_t *ipa
     return ret;
 }
 
+static bool vpp_ip_addr_family_ok(const vpp_ip_addr_t *ipaddr)
+{
+    return ipaddr->sa_family == AF_INET || ipaddr->sa_family == AF_INET6;
+}
+
 static bool vpp_to_vl_api_ip_addr(vl_api_address_t *vpp_addr, vpp_ip_addr_t *ipaddr)
 {
     bool ret = true;
@@ -7836,10 +7841,9 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
     vl_api_vxlan_add_del_tunnel_v3_t *mp;
     uint32_t context;
     int ret;
-    vpp_ip_addr_t *addr;
-    vl_api_address_t *api_addr;
 
-    if (!sw_if_index) {
+    if (!sw_if_index || !vpp_ip_addr_family_ok(&tunnel->src_address) ||
+        !vpp_ip_addr_family_ok(&tunnel->dst_address)) {
         return -EINVAL;
     }
 
@@ -7858,37 +7862,8 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
 
     mp->is_add = is_add;
     mp->instance = htonl(tunnel->instance);
-    api_addr = &mp->src_address;
-    addr = &tunnel->src_address;
-    if (addr->sa_family == AF_INET) {
-        struct sockaddr_in *ip4 = &addr->addr.ip4;
-        api_addr->af = ADDRESS_IP4;
-        memcpy(api_addr->un.ip4, &ip4->sin_addr.s_addr, sizeof(api_addr->un.ip4));
-    } else if (addr->sa_family == AF_INET6) {
-        struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
-        api_addr->af = ADDRESS_IP6;
-        memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
-    } else {
-            release_index(context);
-            VPP_UNLOCK();
-            return -EINVAL;
-    }
-
-    api_addr = &mp->dst_address;
-    addr = &tunnel->dst_address;
-    if (addr->sa_family == AF_INET) {
-        struct sockaddr_in *ip4 = &addr->addr.ip4;
-        api_addr->af = ADDRESS_IP4;
-        memcpy(api_addr->un.ip4, &ip4->sin_addr.s_addr, sizeof(api_addr->un.ip4));
-    } else if (addr->sa_family == AF_INET6) {
-        struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
-        api_addr->af = ADDRESS_IP6;
-        memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
-    } else {
-            release_index(context);
-            VPP_UNLOCK();
-            return -EINVAL;
-    }
+    vpp_to_vl_api_ip_addr(&mp->src_address, &tunnel->src_address);
+    vpp_to_vl_api_ip_addr(&mp->dst_address, &tunnel->dst_address);
 
     mp->src_port = htons(tunnel->src_port);
     mp->dst_port = htons(tunnel->dst_port);
