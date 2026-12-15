@@ -1,0 +1,18 @@
+{
+  "sonic-sairedis": {
+    "repository": "sonic-net/sonic-sairedis",
+    "branch": "master",
+    "workflow": ".github/workflows/bazel.yml",
+    "adapter": "reviewed",
+    "architectures": [
+      "amd64",
+      "arm64"
+    ],
+    "legacy_repository": "securely1g/sonic-sairedis",
+    "mode": "patched",
+    "patches": [
+      "0001-module-version.patch"
+    ],
+    "overlay": []
+  }
+}
