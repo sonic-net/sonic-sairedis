@@ -342,6 +342,9 @@ struct VppMock
     // tunnels whose next vpp_vxlan_tunnel_set_l3_promiscuous call fails,
     // changing nothing
     std::set<uint32_t> vxlanL3PromiscSetFailSwIfs;
+    // tunnels whose next vpp_vxlan_tunnel_set_l3_promiscuous call VPP
+    // applies but whose reply is lost; taken before a failure set above
+    std::set<uint32_t> vxlanL3PromiscReplyLostSwIfs;
     // with modelVxlanTunnelKeys, local addresses whose next add creates the
     // tunnel but loses the reply
     std::set<std::string> vxlanTunnelAddReplyLostSrcs;

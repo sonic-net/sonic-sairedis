@@ -910,7 +910,7 @@ TunnelManager::set_shared_vxlan_l3_promisc(
     if (shared_it == m_shared_encap_tunnels.end()) {
         return SAI_STATUS_FAILURE;
     }
-    if (shared_it->second.l3_promisc == enable) {
+    if (shared_it->second.l3_promisc == enable && !shared_it->second.l3_promisc_unsure) {
         return SAI_STATUS_SUCCESS;
     }
     // An L2VNI in the VLAN's bridge domain shares the VPP tunnel
@@ -931,9 +931,22 @@ TunnelManager::set_shared_vxlan_l3_promisc(
         if (sit == m_shared_encap_tunnels.end()) {
             return 0;
         }
-        const int ret = vpp_vxlan_tunnel_set_l3_promiscuous(sit->second.tunnel_data.sw_if_index, on);
+        SharedVxlanEncapTunnel& shared = sit->second;
+        const uint32_t sw_if = shared.tunnel_data.sw_if_index;
+        const int ret = vpp_vxlan_tunnel_set_l3_promiscuous(sw_if, on);
         if (ret == 0) {
-            sit->second.l3_promisc = on;
+            shared.l3_promisc = on;
+            shared.l3_promisc_unsure = false;
+        } else if (ret == -99 || ret == -EAGAIN) {
+            // VPP may have taken the set: put the mode it had back, so the
+            // failure leaves the tunnel as a refusal would
+            if (shared.l3_promisc_unsure ||
+                vpp_vxlan_tunnel_set_l3_promiscuous(sw_if, shared.l3_promisc) != 0) {
+                SWSS_LOG_ERROR("L3-promiscuous mode of VXLAN tunnel sw_if %u is unknown; "
+                               "no L2VNI shares the tunnel until a set confirms it", sw_if);
+                shared.l3_promisc = true;
+                shared.l3_promisc_unsure = true;
+            }
         }
         return ret;
     };
@@ -1301,7 +1314,7 @@ TunnelManager::acquire_shared_vxlan_encap(
         SWSS_LOG_ERROR("VXLAN encap tunnel VNI %u already bound to another VRF", req.vni);
         return SAI_STATUS_FAILURE;
     }
-    if (l3_promisc && !shared.l3_promisc) {
+    if (l3_promisc && (!shared.l3_promisc || shared.l3_promisc_unsure)) {
         if (l2_tunnel_of(key) != nullptr) {
             SWSS_LOG_ERROR("Existing VXLAN encap tunnel VNI %u is an L2 tunnel; "
                            "it cannot be L3-promiscuous", req.vni);
@@ -1506,16 +1519,23 @@ TunnelManager::release_shared_vxlan_encap(
                             return -1;
                         }
                         int ret = 0;
-                        if (l3_promisc &&
-                            vpp_vxlan_tunnel_set_l3_promiscuous(restored.sw_if_index, true) != 0) {
-                            SWSS_LOG_ERROR("Failed to restore L3-promiscuous receive of VXLAN "
-                                           "tunnel sw_if %u", restored.sw_if_index);
-                            ret = -1;
+                        bool unsure = false;
+                        if (l3_promisc) {
+                            const int set_ret =
+                                vpp_vxlan_tunnel_set_l3_promiscuous(restored.sw_if_index, true);
+                            if (set_ret != 0) {
+                                SWSS_LOG_ERROR("Failed to restore L3-promiscuous receive of VXLAN "
+                                               "tunnel sw_if %u", restored.sw_if_index);
+                                // a lost reply may have left it set
+                                unsure = set_ret == -99 || set_ret == -EAGAIN;
+                                ret = -1;
+                            }
                         }
                         auto sit = m_shared_encap_tunnels.find(key);
                         if (sit != m_shared_encap_tunnels.end()) {
                             sit->second.tunnel_data.sw_if_index = restored.sw_if_index;
-                            sit->second.l3_promisc = l3_promisc && ret == 0;
+                            sit->second.l3_promisc = l3_promisc && (ret == 0 || unsure);
+                            sit->second.l3_promisc_unsure = unsure;
                         }
                         auto nh_it = m_tunnel_encap_nexthop_map.find(nexthop_oid);
                         if (nh_it != m_tunnel_encap_nexthop_map.end()) {
@@ -3513,7 +3533,12 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
     auto shared_it = m_shared_encap_tunnels.find(SharedEncapKey{key, req.src_port, req.dst_port});
     const bool shares_l3 = shared_it != m_shared_encap_tunnels.end();
     if (shares_l3) {
-        const SharedVxlanEncapTunnel& shared = shared_it->second;
+        SharedVxlanEncapTunnel& shared = shared_it->second;
+        // a mode left on a tunnel that decapsulates nothing, by a clear that
+        // failed or a set whose reply was lost, goes first
+        if (tunnel_term_oid == SAI_NULL_OBJECT_ID && shared.decap_owners.empty()) {
+            clear_shared_vxlan_l3_promisc(shared_it->first);
+        }
         if (tunnel_term_oid != SAI_NULL_OBJECT_ID ||
             !shared.decap_owners.empty() || shared.l3_promisc) {
             SWSS_LOG_ERROR("VXLAN tunnel src=%s dst=%s VNI=%u (sw_if %u) is an L3 "
@@ -3521,7 +3546,9 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
                            src_str, dst_str, vni, shared.tunnel_data.sw_if_index,
                            tunnel_term_oid != SAI_NULL_OBJECT_ID
                                ? "a static termination cannot share"
-                               : "decapsulates into a VRF",
+                               : !shared.decap_owners.empty()
+                                   ? "decapsulates into a VRF"
+                                   : "may be L3-promiscuous",
                            vlan_id);
             return SAI_STATUS_NOT_SUPPORTED;
         }

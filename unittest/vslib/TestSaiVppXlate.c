@@ -40,10 +40,15 @@ static uint32_t vxlan_sent_context;
 static uint32_t vxlan_sent_decap_next_index;
 static int vxlan_reply_lost;
 
-/* L3-promiscuous set requests put on the wire, and the last one's fields */
+/*
+ * L3-promiscuous set requests put on the wire, the last one's fields and
+ * tag, and whether its reply is lost
+ */
 static unsigned int promisc_requests;
 static uint32_t promisc_sent_sw_if_index;
 static uint8_t promisc_sent_enable;
+static uint32_t promisc_sent_context;
+static int promisc_reply_lost;
 
 /* the last MAC age or trim setting request put on the wire, and its tag */
 static unsigned int setting_requests;
@@ -151,7 +156,8 @@ int __wrap_vl_socket_client_read(int wait)
     }
     if (request == NULL) {
         /* WR() reads on for a reply that never comes */
-        assert(classify_reply_lost || feature_reply_lost || vxlan_reply_lost || bridge_reply_lost);
+        assert(classify_reply_lost || feature_reply_lost || vxlan_reply_lost || bridge_reply_lost ||
+               promisc_reply_lost);
         return -1;
     }
     u16 msg_id = ntohs(request->_vl_msg_id);
@@ -256,9 +262,16 @@ int __wrap_vl_socket_client_read(int wait)
         ++promisc_requests;
         promisc_sent_sw_if_index = ntohl(promisc->sw_if_index);
         promisc_sent_enable = promisc->enable;
-        reply.context = promisc->context;
-        reply.retval = htonl((uint32_t)reply_status);
-        vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t_handler(&reply);
+        promisc_sent_context = promisc->context;
+        if (!promisc_reply_lost) {
+            /* the late reply to a set that timed out: VPP did it */
+            reply.context = late_context;
+            vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t_handler(&reply);
+            assert(!vat_main.result_ready);
+            reply.context = promisc->context;
+            reply.retval = htonl((uint32_t)reply_status);
+            vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t_handler(&reply);
+        }
     } else if (msg_id == (u16)(VL_API_BRIDGE_DOMAIN_SET_MAC_AGE + l2_msg_id_base)) {
         vl_api_bridge_domain_set_mac_age_t *age = request_message;
         vl_api_bridge_domain_set_mac_age_reply_t reply = {0};
@@ -611,7 +624,9 @@ static int test_feature_queries(void)
 /*
  * VPP refuses to add a VXLAN tunnel whose key it has with TUNNEL_EXIST,
  * which the caller must see: the tunnel is another's, not one it made. A
- * delete of a tunnel VPP doesn't have is done.
+ * delete of a tunnel VPP doesn't have is done. The L3-promiscuous set is
+ * tagged too: the late success of one that timed out doesn't pass for the
+ * reply to the set back that follows, which VPP refuses.
  */
 static int test_vxlan_tunnel_requests(void)
 {
@@ -723,6 +738,31 @@ static int test_vxlan_tunnel_requests(void)
         promisc_sent_enable)
         return 81;
     reply_status = 0;
+
+    /* VPP's reply to a set is lost: the set times out */
+    promisc_reply_lost = 1;
+    if (vpp_vxlan_tunnel_set_l3_promiscuous(77, true) != -99 || promisc_requests != 3 ||
+        promisc_sent_context == VPP_INVALID_CTX_INDEX || get_index_ptr(promisc_sent_context))
+        return 82;
+    promisc_reply_lost = 0;
+
+    /* its success comes while the set back is pending: that set gets VPP's
+     * refusal */
+    late_context = promisc_sent_context;
+    reply_status = VNET_API_ERROR_INVALID_VALUE;
+    if (vpp_vxlan_tunnel_set_l3_promiscuous(77, false) != VNET_API_ERROR_INVALID_VALUE ||
+        promisc_requests != 4 || promisc_sent_context == late_context ||
+        get_index_ptr(promisc_sent_context))
+        return 83;
+    reply_status = 0;
+    late_context = VPP_INVALID_CTX_INDEX;
+
+    /* with no context slot free, nothing is sent */
+    held = idx_map.index_map;
+    idx_map.index_map = ~0u;
+    if (vpp_vxlan_tunnel_set_l3_promiscuous(77, true) != -ENOMEM || promisc_requests != 4)
+        return 84;
+    idx_map.index_map = held;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;

@@ -586,6 +586,10 @@ namespace saivs
             // VPP L3-promiscuous receive, set while the tunnel decapsulates
             // into a VRF for a P2MP next hop or a protection path
             bool l3_promisc = false;
+            // VPP's mode is not known: a set whose reply was lost could not
+            // be put back. l3_promisc is then true, so no L2VNI shares the
+            // tunnel until a set confirms the mode.
+            bool l3_promisc_unsure = false;
         };
         std::map<SharedEncapKey, SharedVxlanEncapTunnel> m_shared_encap_tunnels;
         // One next hop can select a different mapped VNI for each route VRF.
@@ -807,7 +811,8 @@ namespace saivs
         /*
          * Set or clear VPP L3-promiscuous receive on the shared tunnel at
          * key, with an undo in the current transaction. An L2VNI's tunnel
-         * cannot have it.
+         * cannot have it. A set, or its undo, whose reply is lost puts the
+         * mode it had back; when that fails too, the mode is unsure.
          */
         sai_status_t set_shared_vxlan_l3_promisc(
                         _In_ const SharedEncapKey& key,

@@ -604,28 +604,34 @@ int __wrap_vpp_vxlan_tunnel_set_l3_promiscuous(uint32_t sw_if_index, bool enable
 
     auto& mock = vppMock();
     mock.calls.push_back({"vpp_vxlan_tunnel_set_l3_promiscuous", "", sw_if_index, 0, enable});
-    if (mock.vxlanL3PromiscSetFailSwIfs.erase(sw_if_index))
+    const bool replyLost = mock.vxlanL3PromiscReplyLostSwIfs.erase(sw_if_index) != 0;
+    if (!replyLost && mock.vxlanL3PromiscSetFailSwIfs.erase(sw_if_index))
     {
         return -1;
     }
-    auto t_it = mock.vxlanTunnels.find(sw_if_index);
-    if (mock.modelVxlanTunnelKeys ? t_it == mock.vxlanTunnels.end()
-                                  : !g_vxlanTunnelL3Promisc.count(sw_if_index))
+    auto apply = [&]()
     {
-        return -2; // VNET_API_ERROR_INVALID_INTERFACE
-    }
-    const bool decap_any = t_it != mock.vxlanTunnels.end()
-        ? t_it->second.decapAny : g_vxlanTunnelDecapAny[sw_if_index];
-    if (decap_any)
-    {
-        return enable ? 0 : -3; // VNET_API_ERROR_INVALID_VALUE
-    }
-    g_vxlanTunnelL3Promisc[sw_if_index] = enable;
-    if (t_it != mock.vxlanTunnels.end())
-    {
-        t_it->second.l3Promisc = enable;
-    }
-    return 0;
+        auto t_it = mock.vxlanTunnels.find(sw_if_index);
+        if (mock.modelVxlanTunnelKeys ? t_it == mock.vxlanTunnels.end()
+                                      : !g_vxlanTunnelL3Promisc.count(sw_if_index))
+        {
+            return -2; // VNET_API_ERROR_INVALID_INTERFACE
+        }
+        const bool decap_any = t_it != mock.vxlanTunnels.end()
+            ? t_it->second.decapAny : g_vxlanTunnelDecapAny[sw_if_index];
+        if (decap_any)
+        {
+            return enable ? 0 : -3; // VNET_API_ERROR_INVALID_VALUE
+        }
+        g_vxlanTunnelL3Promisc[sw_if_index] = enable;
+        if (t_it != mock.vxlanTunnels.end())
+        {
+            t_it->second.l3Promisc = enable;
+        }
+        return 0;
+    };
+    const int ret = apply();
+    return replyLost ? -99 : ret;
 }
 
 int __wrap_set_sw_interface_l2_bridge_by_index(uint32_t sw_if_index, uint32_t bridge_id, bool l2_enable, uint32_t port_type)
@@ -8067,6 +8073,148 @@ TEST_F(SwitchVppTunnelNexthop, TunnelLosesL3PromiscWithItsLastDecap)
     ASSERT_EQ(1u, bridging.size());
     EXPECT_EQ(300u, bridging[0].id);
     EXPECT_TRUE(bridging[0].flag);
+}
+
+/*
+ * VPP may have taken a set of L3-promiscuous receive whose reply is lost:
+ * the mode the tunnel had is put back, so the next hop is left as a refusal
+ * would leave it, and an L2VNI can still share the tunnel.
+ */
+TEST_F(SwitchVppTunnelNexthop, LostL3PromiscReplyPutsTheModeBack)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    const uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+    const auto& shared = m_sw->m_tunnel_mgr.m_shared_encap_tunnels;
+
+    ASSERT_EQ(1u, shared.size());
+
+    vppMock().vxlanL3PromiscReplyLostSwIfs = {tunnel};
+    vppMock().calls.clear();
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 4000));
+
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+
+    ASSERT_EQ(2u, promisc.size());
+    EXPECT_EQ(tunnel, promisc[0].id);
+    EXPECT_TRUE(promisc[0].flag);
+    EXPECT_EQ(tunnel, promisc[1].id);
+    EXPECT_FALSE(promisc[1].flag);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_FALSE(shared.begin()->second.l3_promisc);
+    EXPECT_FALSE(shared.begin()->second.l3_promisc_unsure);
+    EXPECT_TRUE(shared.begin()->second.decap_owners.empty());
+
+    vppMock().calls.clear();
+
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous").empty());
+    EXPECT_EQ(1u, bridgingOf(tunnel).size());
+}
+
+/*
+ * When the mode cannot be put back either, it is unsure: the tunnel counts
+ * as L3-promiscuous, so no L2VNI shares it until a set confirms the mode.
+ * With nothing decapsulating from the tunnel, the L2VNI clears it first.
+ */
+TEST_F(SwitchVppTunnelNexthop, UnsureL3PromiscModeKeepsAnL2VniOffUntilCleared)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    const uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+    const auto& shared = m_sw->m_tunnel_mgr.m_shared_encap_tunnels;
+
+    ASSERT_EQ(1u, shared.size());
+
+    vppMock().vxlanL3PromiscReplyLostSwIfs = {tunnel};
+    vppMock().vxlanL3PromiscSetFailSwIfs = {tunnel};
+    vppMock().calls.clear();
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 4000));
+    EXPECT_EQ(2u, vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous").size());
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_TRUE(shared.begin()->second.l3_promisc);
+    EXPECT_TRUE(shared.begin()->second.l3_promisc_unsure);
+
+    // a clear VPP refuses keeps the L2VNI off
+    vppMock().vxlanL3PromiscSetFailSwIfs = {tunnel};
+    vppMock().calls.clear();
+
+    sai_object_id_t l2Entry;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+    EXPECT_EQ(1u, vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous").size());
+    EXPECT_TRUE(bridgingOf(tunnel).empty());
+    EXPECT_TRUE(shared.begin()->second.l3_promisc_unsure);
+
+    // one VPP takes confirms the mode, and the L2VNI shares the tunnel
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_FALSE(promisc[0].flag);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_FALSE(shared.begin()->second.l3_promisc);
+    EXPECT_FALSE(shared.begin()->second.l3_promisc_unsure);
+    EXPECT_EQ(1u, bridgingOf(tunnel).size());
+}
+
+/*
+ * A clear whose reply is lost and that cannot be put back, when the last
+ * next hop that decapsulates goes, leaves the mode unsure. The next one that
+ * decapsulates sets it again.
+ */
+TEST_F(SwitchVppTunnelNexthop, DecapNexthopConfirmsAnUnsureL3PromiscMode)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    sai_object_id_t decapNh;
+    sai_object_id_t sendNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, decapNh, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, sendNh, REMOTE_ROUTER_MAC, createUnmappedTunnel()));
+
+    const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+    const auto& shared = m_sw->m_tunnel_mgr.m_shared_encap_tunnels;
+
+    ASSERT_NE(~0u, tunnel);
+    ASSERT_EQ(1u, shared.size());
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+
+    vppMock().vxlanL3PromiscReplyLostSwIfs = {tunnel};
+    vppMock().vxlanL3PromiscSetFailSwIfs = {tunnel};
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(decapNh)));
+    EXPECT_EQ(2u, vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous").size());
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_TRUE(shared.begin()->second.l3_promisc);
+    ASSERT_TRUE(shared.begin()->second.l3_promisc_unsure);
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, decapNh, REMOTE_ROUTER_MAC));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+
+    auto promisc = vppCallsTo("vpp_vxlan_tunnel_set_l3_promiscuous");
+
+    ASSERT_EQ(1u, promisc.size());
+    EXPECT_EQ(tunnel, promisc[0].id);
+    EXPECT_TRUE(promisc[0].flag);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).l3Promisc);
+    EXPECT_TRUE(shared.begin()->second.l3_promisc);
+    EXPECT_FALSE(shared.begin()->second.l3_promisc_unsure);
+    EXPECT_EQ(1u, shared.begin()->second.decap_owners.count(decapNh));
 }
 
 // A late map entry and its removal keep the tunnel, so routes stay on it.

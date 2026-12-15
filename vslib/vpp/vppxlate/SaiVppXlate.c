@@ -2127,7 +2127,9 @@ vl_api_bridge_domain_details_t_handler (vl_api_bridge_domain_details_t *mp)
 /*
  * Tunnel add and delete are tagged: the late reply to one that timed out
  * neither writes the sw_if_index of a caller that has returned nor completes
- * the request now pending, which would take a TUNNEL_EXIST for its own.
+ * the request now pending, which would take a TUNNEL_EXIST for its own. So is
+ * the L3-promiscuous set, whose late success would otherwise pass for the
+ * reply to a set VPP refuses.
  */
 static void
 vl_api_vxlan_add_del_tunnel_v3_reply_t_handler (
@@ -2148,7 +2150,7 @@ vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t_handler (
     vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -7928,20 +7930,29 @@ int vpp_vxlan_tunnel_set_l3_promiscuous(uint32_t sw_if_index, bool enable)
 {
     vat_main_t *vam = &vat_main;
     vl_api_vxlan_tunnel_set_l3_promiscuous_t *mp;
+    uint32_t context;
     int ret;
 
     VPP_LOCK();
+
+    /* tagged, as the tunnel add and delete are */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = vxlan_msg_id_base;
 
     M (VXLAN_TUNNEL_SET_L3_PROMISCUOUS, mp);
 
+    mp->context = context;
     mp->sw_if_index = htonl(sw_if_index);
     mp->enable = enable;
 
     S (mp);
-
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) sw_if_index %u enable %d", __func__, ret, sw_if_index, enable); }
     else { SAIVPP_INFO("%s sw_if_index %u enable %d", __func__, sw_if_index, enable); }
