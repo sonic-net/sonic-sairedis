@@ -2634,11 +2634,12 @@ namespace saivs
                 std::set<TunnelManager::SharedEncapKey> left_out;
 
                 // After a sync with more members than VPP takes: the key of
-                // each member's tunnel, with the VRF it decapsulated into.
-                // Once one decapsulates into another VRF or is an L2VNI's,
-                // which a sync of another bridge port or an L3 next hop can
-                // do without a SAI change to the group, its member is left
-                // out, which can make room: synced again then
+                // each member's tunnel it took before it stopped, with the
+                // VRF it decapsulated into. Once one decapsulates into
+                // another VRF or is an L2VNI's, which a sync of another
+                // bridge port or an L3 next hop can do without a SAI change
+                // to the group, its member is left out, which can make room:
+                // synced again then
                 std::map<TunnelManager::SharedEncapKey, sai_object_id_t> no_room;
             };
 

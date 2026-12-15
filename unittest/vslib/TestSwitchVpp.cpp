@@ -14254,6 +14254,47 @@ TEST_F(SwitchVppBridgePortProtectionVpp, MembersOfAllVrfsCountAgainstTheLimit)
 }
 
 /*
+ * A sync stops at the first member over the limit: a VRF after the ones that
+ * already hold too many members never gets a tunnel.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, SyncStopsTakingTunnelsAtTheLimit)
+{
+    auto vrC = createVr();
+
+    addEncapMapEntry(vrC, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(vrC, 3000));
+
+    addVlanMember(createRoutedVlan(m_vrB, 300), m_bp);
+    addVlanMember(createRoutedVlan(vrC, 400), m_bp);
+
+    auto group = createGroup();
+    auto nh = createProtectionNexthop("10.0.0.2");
+    const int half = VPP_L2_PROTECTION_MAX_MEMBERS / 2 + 1;
+
+    for (int i = 0; i < half; i++)
+    {
+        addGroupMember(group, nh);
+    }
+
+    vppMock().calls.clear();
+
+    EXPECT_EQ(SAI_STATUS_INSUFFICIENT_RESOURCES, setGroup(group));
+    EXPECT_EQ(nullptr, vppEntry());
+
+    bool tookB = false;
+
+    for (const auto& call: vppCallsTo("vpp_vxlan_tunnel_add_del"))
+    {
+        EXPECT_NE(3000u, call.id);
+
+        tookB |= call.flag && call.id == 2000;
+    }
+
+    EXPECT_TRUE(tookB);
+}
+
+/*
  * A forced sync can fail for want of room, here as a VLAN of another VRF
  * brings too many members. If its push of the entry kept fails too, VPP
  * may have the node off: that sync is retried, forced, though the failure

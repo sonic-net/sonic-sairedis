@@ -824,15 +824,19 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             next.members.push_back(member);
 
             taken.emplace(tunnel.key, vr);
+
+            // Stop at the first member over the limit rather than take a
+            // tunnel for every next hop in every VRF. Only one of the members
+            // taken can make room by being left out, as no later one can
+            // bring them under the limit.
+            if (next.members.size() > static_cast<size_t>(VPP_L2_PROTECTION_MAX_MEMBERS))
+            {
+                SWSS_LOG_ERROR("bridge port %s: more than %d protection members over its VRFs",
+                        sid.c_str(), VPP_L2_PROTECTION_MAX_MEMBERS);
+
+                return fail(SAI_STATUS_INSUFFICIENT_RESOURCES);
+            }
         }
-    }
-
-    if (next.members.size() > static_cast<size_t>(VPP_L2_PROTECTION_MAX_MEMBERS))
-    {
-        SWSS_LOG_ERROR("bridge port %s: %zu protection members, at most %d are supported",
-                sid.c_str(), next.members.size(), VPP_L2_PROTECTION_MAX_MEMBERS);
-
-        return fail(SAI_STATUS_INSUFFICIENT_RESOURCES);
     }
 
     bool unchanged = cur != m_bp_protection.end() &&
