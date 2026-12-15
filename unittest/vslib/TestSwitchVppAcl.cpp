@@ -101,3 +101,426 @@ TEST_F(SwitchVppAclCoreTest, TableRemoveVppRejectsKeepsItsAcl)
     EXPECT_EQ(index, aclIndex(table));
     EXPECT_EQ(1u, vppMock().acls.count(index));
 }
+
+//
+// Entries.
+//
+
+TEST_F(SwitchVppAclCoreTest, FirstEntryReplacesThePlaceholderInPlace)
+{
+    auto table = createTable();
+    auto index = aclIndex(table);
+
+    auto entry = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.0", "255.255.255.0"),
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.1"),
+            u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_TCP),
+            u16Field(SAI_ACL_ENTRY_ATTR_FIELD_L4_DST_PORT, 22),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    ASSERT_EQ(2u, vppMock().aclCalls.size());
+
+    const auto& call = vppMock().aclCalls[1];
+
+    EXPECT_TRUE(call.is_replace);
+    EXPECT_EQ(index, call.index);
+    EXPECT_EQ(index, aclIndex(table));
+
+    ASSERT_EQ(1u, call.rules.size());
+
+    const auto& rule = call.rules[0];
+
+    EXPECT_EQ(VPP_ACL_ACTION_API_DENY, rule.action);
+    EXPECT_EQ("10.0.0.0/255.255.255.0", prefix(rule.src_prefix, rule.src_prefix_mask));
+    EXPECT_EQ("20.0.0.1/255.255.255.255", prefix(rule.dst_prefix, rule.dst_prefix_mask));
+    EXPECT_EQ(IPPROTO_TCP, rule.proto);
+    EXPECT_EQ(22, rule.dstport_or_icmpcode_first);
+    EXPECT_EQ(22, rule.dstport_or_icmpcode_last);
+    EXPECT_STREQ("", rule.in_hwif_name);
+
+    EXPECT_EQ(std::list<sai_object_id_t>{ entry }, entriesOf(table));
+    EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+}
+
+TEST_F(SwitchVppAclCoreTest, ForwardEntryIsAPermitRule)
+{
+    auto table = createTable();
+
+    newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_FORWARD) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ(VPP_ACL_ACTION_API_PERMIT, rules[0].action);
+}
+
+TEST_F(SwitchVppAclCoreTest, RulesAreOrderedByPriorityHighestFirst)
+{
+    auto table = createTable();
+
+    for (auto priority: { 10, 30, 20 })
+    {
+        auto src = "10.0.0." + std::to_string(priority);
+
+        newEntry(table, priority, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, src.c_str()),
+                packetAction(SAI_PACKET_ACTION_DROP) });
+    }
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(3u, rules.size());
+    EXPECT_EQ("10.0.0.30/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+    EXPECT_EQ("10.0.0.20/255.255.255.255", prefix(rules[1].src_prefix, rules[1].src_prefix_mask));
+    EXPECT_EQ("10.0.0.10/255.255.255.255", prefix(rules[2].src_prefix, rules[2].src_prefix_mask));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntryWithoutAddressesTakesTheIpFamilyOfItsTable)
+{
+    const std::vector<std::pair<std::vector<sai_acl_table_attr_t>, std::vector<int>>> cases = {
+        { ipv4Fields(), { AF_INET } },
+        { { SAI_ACL_TABLE_ATTR_FIELD_SRC_IPV6, SAI_ACL_TABLE_ATTR_FIELD_DST_IPV6 }, { AF_INET6 } },
+        { { SAI_ACL_TABLE_ATTR_FIELD_SRC_IP, SAI_ACL_TABLE_ATTR_FIELD_SRC_IPV6 }, { AF_INET, AF_INET6 } },
+        // a table matching on neither family, such as a VLAN one, takes both
+        { { SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID }, { AF_INET, AF_INET6 } },
+    };
+
+    for (const auto& c: cases)
+    {
+        auto table = createTable(SAI_ACL_STAGE_INGRESS, c.first);
+
+        newEntry(table, 10, {
+                u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_UDP),
+                packetAction(SAI_PACKET_ACTION_FORWARD) });
+
+        auto rules = aclRules(table);
+
+        ASSERT_EQ(c.second.size(), rules.size());
+
+        for (size_t i = 0; i < rules.size(); i++)
+        {
+            EXPECT_EQ(c.second[i], rules[i].src_prefix.sa_family);
+            EXPECT_EQ(c.second[i], rules[i].dst_prefix.sa_family);
+            EXPECT_EQ(IPPROTO_UDP, rules[i].proto);
+        }
+    }
+}
+
+TEST_F(SwitchVppAclCoreTest, UntranslatableEntryIsRejectedWithoutAVppCall)
+{
+    auto table = createTable();
+
+    auto kept = newEntry(table, 20, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+    auto calls = vppMock().aclCalls.size();
+
+    // an IPv4 and an IPv6 address: no single rule can match both
+    auto rejected = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createEntry(rejected, table, 10, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+                ipv6Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IPV6, "2001:db8::1"),
+                packetAction(SAI_PACKET_ACTION_DROP) }));
+
+    EXPECT_EQ(calls, vppMock().aclCalls.size());
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, rejected));
+    EXPECT_EQ(std::list<sai_object_id_t>{ kept }, entriesOf(table));
+    EXPECT_EQ(1u, aclRules(table).size());
+    EXPECT_EQ(0, memcmp(rules.data(), aclRules(table).data(), sizeof(vpp_acl_rule_t)));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntryVppRejectsIsNotCreatedAndLaterEntriesLeaveItOut)
+{
+    auto table = createTable();
+    auto index = aclIndex(table);
+
+    auto first = newEntry(table, 30, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    vppMock().aclAddReplaceResult = -1;
+
+    auto rejected = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createEntry(rejected, table, 20, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+                packetAction(SAI_PACKET_ACTION_DROP) }));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, rejected));
+    EXPECT_EQ(std::list<sai_object_id_t>{ first }, entriesOf(table));
+    EXPECT_EQ(1u, vppMock().acls.at(index).size());
+
+    vppMock().aclAddReplaceResult = 0;
+
+    auto third = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.3"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(2u, rules.size());
+    EXPECT_EQ("10.0.0.1/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+    EXPECT_EQ("10.0.0.3/255.255.255.255", prefix(rules[1].src_prefix, rules[1].src_prefix_mask));
+    EXPECT_EQ((std::list<sai_object_id_t>{ first, third }), entriesOf(table));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntryWithoutTableIsRejectedWithoutAVppCall)
+{
+    createTable();
+
+    auto calls = vppMock().aclCalls.size();
+    auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, create(SAI_OBJECT_TYPE_ACL_ENTRY, entry, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+                packetAction(SAI_PACKET_ACTION_DROP) }));
+
+    EXPECT_EQ(calls, vppMock().aclCalls.size());
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntrySetReprogramsTheTableInPlace)
+{
+    auto table = createTable();
+    auto index = aclIndex(table);
+
+    auto entry = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, set(SAI_OBJECT_TYPE_ACL_ENTRY, entry,
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.9")));
+
+    const auto& call = vppMock().aclCalls.back();
+
+    EXPECT_TRUE(call.is_replace);
+    EXPECT_EQ(index, call.index);
+    ASSERT_EQ(1u, call.rules.size());
+    EXPECT_EQ("10.0.0.9/255.255.255.255", prefix(call.rules[0].src_prefix, call.rules[0].src_prefix_mask));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntrySetVppRejectsKeepsTheOldValue)
+{
+    auto table = createTable();
+
+    auto entry = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    vppMock().aclAddReplaceResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, set(SAI_OBJECT_TYPE_ACL_ENTRY, entry,
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.9")));
+
+    sai_attribute_t attr = {};
+
+    attr.id = SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_ACL_ENTRY, sai_serialize_object_id(entry), 1, &attr));
+    EXPECT_EQ(ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1").value.aclfield.data.ip4,
+            attr.value.aclfield.data.ip4);
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ("10.0.0.1/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+
+    // the next change is built from the old value
+    vppMock().aclAddReplaceResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, set(SAI_OBJECT_TYPE_ACL_ENTRY, entry,
+                packetAction(SAI_PACKET_ACTION_FORWARD)));
+
+    rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ("10.0.0.1/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+    EXPECT_EQ(VPP_ACL_ACTION_API_PERMIT, rules[0].action);
+}
+
+TEST_F(SwitchVppAclCoreTest, EntrySetToAnUntranslatableValueKeepsTheOldValue)
+{
+    auto table = createTable();
+
+    auto entry = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto calls = vppMock().aclCalls.size();
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, set(SAI_OBJECT_TYPE_ACL_ENTRY, entry,
+                ipv6Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IPV6, "2001:db8::1")));
+
+    EXPECT_EQ(calls, vppMock().aclCalls.size());
+
+    sai_attribute_t attr = {};
+
+    attr.id = SAI_ACL_ENTRY_ATTR_FIELD_DST_IPV6;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_ACL_ENTRY, sai_serialize_object_id(entry), 1, &attr));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntryRemoveDropsItsRules)
+{
+    auto table = createTable();
+
+    auto removed = newEntry(table, 20, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+    auto kept = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_ENTRY, removed));
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ("10.0.0.2/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+    EXPECT_TRUE(vppMock().aclCalls.back().is_replace);
+    EXPECT_EQ(std::list<sai_object_id_t>{ kept }, entriesOf(table));
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, removed));
+}
+
+TEST_F(SwitchVppAclCoreTest, LastEntryRemoveBringsThePlaceholderBack)
+{
+    auto table = createTable();
+    auto index = aclIndex(table);
+
+    auto entry = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    const auto& call = vppMock().aclCalls.back();
+
+    // replaced, so the ports the table is bound to stop matching the old rule
+    EXPECT_TRUE(call.is_replace);
+    EXPECT_EQ(index, call.index);
+    EXPECT_TRUE(isPlaceholder(call.rules));
+    EXPECT_EQ(index, aclIndex(table));
+    EXPECT_TRUE(entriesOf(table).empty());
+}
+
+TEST_F(SwitchVppAclCoreTest, EntryRemoveVppRejectsKeepsTheEntry)
+{
+    auto table = createTable();
+
+    auto entry = newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    vppMock().aclAddReplaceResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+    EXPECT_EQ(std::list<sai_object_id_t>{ entry }, entriesOf(table));
+    EXPECT_EQ(1u, aclRules(table).size());
+    EXPECT_FALSE(isPlaceholder(aclRules(table)));
+
+    vppMock().aclAddReplaceResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    EXPECT_TRUE(isPlaceholder(aclRules(table)));
+}
+
+TEST_F(SwitchVppAclCoreTest, TableWithEntriesRemoveDeletesItsAclAndForgetsTheEntries)
+{
+    auto table = createTable();
+    auto index = aclIndex(table);
+
+    newEntry(table, 20, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+    newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_TABLE, table));
+
+    EXPECT_EQ(std::vector<uint32_t>{ index }, vppMock().aclDels);
+    EXPECT_EQ(0u, m_sw->m_acl_tbl_rules_map.count(table));
+    EXPECT_TRUE(vppMock().acls.empty());
+}
+
+TEST_F(SwitchVppAclCoreTest, InPortsEntryIsProgrammedOncePerPort)
+{
+    auto other = addPort("Ethernet4");
+    auto table = createTable();
+
+    newEntry(table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS, { other, m_port }),
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(2u, rules.size());
+    EXPECT_STREQ("Ethernet0", rules[0].in_hwif_name);
+    EXPECT_STREQ("Ethernet4", rules[1].in_hwif_name);
+
+    for (const auto& rule: rules)
+    {
+        EXPECT_EQ("10.0.0.1/255.255.255.255", prefix(rule.src_prefix, rule.src_prefix_mask));
+        EXPECT_EQ(VPP_ACL_ACTION_API_DENY, rule.action);
+    }
+}
+
+TEST_F(SwitchVppAclCoreTest, InPortsEntryIsLimitedToThePortsVppKnows)
+{
+    auto unknown = allocate(SAI_OBJECT_TYPE_PORT);
+    auto table = createTable();
+
+    newEntry(table, 20, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS, { unknown, m_port }),
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_STREQ("Ethernet0", rules[0].in_hwif_name);
+
+    // With none of its ports known the entry gets no rule, rather than one
+    // that would match on every port the table is bound to
+    newEntry(table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS, { unknown }),
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ("10.0.0.1/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+}
+
+TEST_F(SwitchVppAclCoreTest, InPortsEntryInAnEgressTableGetsNoRule)
+{
+    auto table = createTable(SAI_ACL_STAGE_EGRESS);
+
+    newEntry(table, 20, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS, { m_port }),
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.1"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    // bound outbound, VPP would match the port packets leave by instead
+    EXPECT_TRUE(isPlaceholder(aclRules(table)));
+
+    newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_SRC_IP, "10.0.0.2"),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ("10.0.0.2/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
+    EXPECT_STREQ("", rules[0].in_hwif_name);
+}
