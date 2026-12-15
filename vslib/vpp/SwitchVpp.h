@@ -1521,6 +1521,12 @@ namespace saivs
             sai_status_t vpp_remove_ospf_rif_routes(
                     _In_ const std::string &hwif);
 
+            // An owned interface deletion removes its MFIB paths in VPP even
+            // when an earlier explicit route undo failed. Forget only that
+            // interface's ownership so a replacement RIF reprograms it.
+            void vpp_invalidate_ospf_rif_owners(
+                    _In_ const std::string &hwif);
+
             bool vpp_ospf_rif_table(
                     _In_ sai_object_id_t rif_oid,
                     _Out_ uint32_t &table_id);

@@ -8,6 +8,20 @@ static int check_cache_locks;
 static unsigned int cache_updates;
 static unsigned int unlocked_cache_updates;
 
+typedef struct {
+    int active;
+    int seen;
+    bool is_ip6;
+    bool is_add;
+    bool with_local_path;
+    uint32_t table_id;
+    uint32_t sw_if_index;
+    uint8_t group[16];
+    uint8_t group_length;
+} mroute_expectation_t;
+
+static mroute_expectation_t mroute_expectation;
+
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
 
@@ -75,19 +89,63 @@ int __wrap_vl_socket_client_write(void)
 
 int __wrap_vl_socket_client_read(int wait)
 {
-    vl_api_create_subif_t *request = request_message;
-    assert(request != NULL);
-    if (ntohs(request->_vl_msg_id) == VL_API_CREATE_SUBIF) {
+    assert(request_message != NULL);
+    u16 message_id = ntohs(*(u16 *)request_message);
+
+    if (message_id == VL_API_CREATE_SUBIF) {
+        vl_api_create_subif_t *request = request_message;
         vl_api_create_subif_reply_t reply = {0};
         reply.context = request->context;
         reply.retval = htonl((uint32_t)reply_status);
         reply.sw_if_index = htonl(139);
         vl_api_create_subif_reply_t_handler(&reply);
-    } else {
-        assert(ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF);
+    } else if (message_id == VL_API_DELETE_SUBIF) {
         vl_api_delete_subif_reply_t reply = {0};
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_delete_subif_reply_t_handler(&reply);
+    } else {
+        assert(message_id == VL_API_IP_MROUTE_ADD_DEL);
+        assert(mroute_expectation.active);
+        vl_api_ip_mroute_add_del_t *request = request_message;
+        vl_api_mfib_path_t *paths = request->route.paths;
+        const uint8_t *group = mroute_expectation.is_ip6 ?
+            request->route.prefix.grp_address.ip6 :
+            request->route.prefix.grp_address.ip4;
+        const size_t group_size = mroute_expectation.is_ip6 ? 16 : 4;
+
+        assert(request->is_add == mroute_expectation.is_add);
+        assert(request->is_multipath);
+        assert(ntohl(request->route.table_id) == mroute_expectation.table_id);
+        assert(ntohl(request->route.entry_flags) == MFIB_API_ENTRY_FLAG_NONE);
+        assert(ntohl(request->route.rpf_id) == (uint32_t)~0);
+        assert(request->route.prefix.af ==
+                (mroute_expectation.is_ip6 ? ADDRESS_IP6 : ADDRESS_IP4));
+        assert(ntohs(request->route.prefix.grp_address_length) ==
+                mroute_expectation.group_length);
+        assert(memcmp(group, mroute_expectation.group, group_size) == 0);
+        assert(request->route.n_paths ==
+                (mroute_expectation.with_local_path ? 2 : 1));
+
+        assert(ntohl(paths[0].itf_flags) == MFIB_API_ITF_FLAG_ACCEPT);
+        assert(ntohl(paths[0].path.sw_if_index) == mroute_expectation.sw_if_index);
+        assert(ntohl(paths[0].path.type) == FIB_API_PATH_TYPE_NORMAL);
+        assert(ntohl(paths[0].path.proto) == (mroute_expectation.is_ip6 ?
+                    FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4));
+        assert(ntohl(paths[0].path.rpf_id) == (uint32_t)~0);
+
+        if (mroute_expectation.with_local_path) {
+            assert(ntohl(paths[1].itf_flags) == MFIB_API_ITF_FLAG_FORWARD);
+            assert(ntohl(paths[1].path.sw_if_index) == (uint32_t)~0);
+            assert(ntohl(paths[1].path.type) == FIB_API_PATH_TYPE_LOCAL);
+            assert(ntohl(paths[1].path.proto) == (mroute_expectation.is_ip6 ?
+                        FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4));
+            assert(ntohl(paths[1].path.rpf_id) == (uint32_t)~0);
+        }
+
+        mroute_expectation.seen = 1;
+        vl_api_ip_mroute_add_del_reply_t reply = {0};
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_ip_mroute_add_del_reply_t_handler(&reply);
     }
     free(request_message);
     request_message = NULL;
@@ -149,6 +207,52 @@ static int test_subinterface_cache(void)
     assert(cache_updates == 4);
     assert(get_swif_idx(&vat_main, "bobm16.50") == (u32)~0);
     assert(count_unlocked_cache_locks() == 2);
+
+    /*
+     * Exercise the real request encoder for both OSPF address families. The
+     * socket wrapper above inspects the complete API message before replying.
+     */
+    ip_msg_id_base = 0;
+    reply_status = 0;
+    const uint8_t ospf4[4] = {224, 0, 0, 5};
+    const uint8_t ospf6[16] = {
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
+    };
+
+#define EXPECT_MROUTE(ip6, add, local, table, address, length) do { \
+        memset(&mroute_expectation, 0, sizeof(mroute_expectation)); \
+        mroute_expectation.active = 1; \
+        mroute_expectation.is_ip6 = (ip6); \
+        mroute_expectation.is_add = (add); \
+        mroute_expectation.with_local_path = (local); \
+        mroute_expectation.table_id = (table); \
+        mroute_expectation.sw_if_index = 16; \
+        mroute_expectation.group_length = (length); \
+        memcpy(mroute_expectation.group, (address), sizeof(address)); \
+    } while (0)
+
+    EXPECT_MROUTE(false, true, true, 17, ospf4, 32);
+    assert(ip4_mroute_local_add_del(17, ospf4, 32, "bobm16", true, true) == 0);
+    assert(mroute_expectation.seen);
+
+    EXPECT_MROUTE(false, false, false, 17, ospf4, 32);
+    assert(ip4_mroute_local_add_del(17, ospf4, 32, "bobm16", false, false) == 0);
+    assert(mroute_expectation.seen);
+
+    EXPECT_MROUTE(true, true, false, 23, ospf6, 128);
+    assert(ip6_mroute_local_add_del(23, ospf6, 128, "bobm16", false, true) == 0);
+    assert(mroute_expectation.seen);
+
+    EXPECT_MROUTE(true, false, true, 23, ospf6, 128);
+    assert(ip6_mroute_local_add_del(23, ospf6, 128, "bobm16", true, false) == 0);
+    assert(mroute_expectation.seen);
+
+#undef EXPECT_MROUTE
+
+    mroute_expectation.active = 0;
+    assert(ip4_mroute_local_add_del(17, ospf4, 33, "bobm16", true, true) == -EINVAL);
+    assert(ip6_mroute_local_add_del(23, ospf6, 129, "bobm16", true, true) == -EINVAL);
+    assert(request_message == NULL);
 
     check_cache_locks = 0;
     hash_free(vat_main.sw_if_index_by_interface_name);

@@ -2486,6 +2486,32 @@ sai_status_t SwitchVpp::vpp_remove_ospf_rif_routes(
     return SAI_STATUS_SUCCESS;
 }
 
+void SwitchVpp::vpp_invalidate_ospf_rif_owners(
+        _In_ const std::string &hwif)
+{
+    SWSS_LOG_ENTER();
+
+    auto invalidate = [&hwif](OspfMrouteOwners &owners)
+    {
+        for (auto table = owners.begin(); table != owners.end();)
+        {
+            const bool erased = table->second.erase(hwif) != 0;
+
+            if (erased && table->second.empty())
+            {
+                table = owners.erase(table);
+            }
+            else
+            {
+                ++table;
+            }
+        }
+    };
+
+    invalidate(m_ospf4_mroute_ifaces);
+    invalidate(m_ospf6_mroute_ifaces);
+}
+
 sai_status_t SwitchVpp::vpp_create_router_interface(
         _In_ uint32_t attr_count,
         _In_ const sai_attribute_t *attr_list,
@@ -2665,6 +2691,7 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
                     // a deferred admin up is only dropped with the interface
                     if (ret == 0)
                     {
+                        vpp_invalidate_ospf_rif_owners(sub_hwif);
                         m_ifaceRegistry.remove(sub_hwif);
                         m_sub_if_admin_up_pending.erase(sub_hwif);
                     }

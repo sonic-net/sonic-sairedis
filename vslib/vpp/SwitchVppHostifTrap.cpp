@@ -1334,11 +1334,24 @@ sai_status_t SwitchVpp::vpp_set_ospf_trap_state(
         {
             for (const auto &kv : rifs->second)
             {
-                auto admin = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
-                        is_ipv6 ? SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE :
-                                  SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE);
-                if (admin != nullptr && !admin->value.booldata)
+                auto type = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                        SAI_ROUTER_INTERFACE_ATTR_TYPE);
+                if (type == nullptr)
                 {
+                    SWSS_LOG_WARN("No type stored for RIF %s; skipping OSPF paths",
+                            kv.first.c_str());
+                    continue;
+                }
+
+                const bool realized =
+                    type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_PORT ||
+                    type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_SUB_PORT ||
+                    type->value.s32 == SAI_ROUTER_INTERFACE_TYPE_VLAN;
+
+                if (!realized)
+                {
+                    SWSS_LOG_DEBUG("RIF %s type %d has no VPP OSPF path",
+                            kv.first.c_str(), type->value.s32);
                     continue;
                 }
 
@@ -1346,16 +1359,18 @@ sai_status_t SwitchVpp::vpp_set_ospf_trap_state(
                         SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID);
                 if (vr == nullptr)
                 {
-                    continue;
+                    SWSS_LOG_ERROR("No virtual router stored for realized RIF %s",
+                            kv.first.c_str());
+                    return SAI_STATUS_FAILURE;
                 }
 
                 auto table = vrf_objMap.find(vr->value.oid);
                 if (table == vrf_objMap.end() || table->second == nullptr)
                 {
-                    SWSS_LOG_WARN("No VPP table mapping for VRF(%s) of RIF %s",
+                    SWSS_LOG_ERROR("No VPP table mapping for VRF(%s) of realized RIF %s",
                             sai_serialize_object_id(vr->value.oid).c_str(),
                             kv.first.c_str());
-                    continue;
+                    return SAI_STATUS_FAILURE;
                 }
 
                 sai_object_id_t rif_oid = SAI_NULL_OBJECT_ID;
@@ -1364,7 +1379,16 @@ sai_status_t SwitchVpp::vpp_set_ospf_trap_state(
 
                 if (hwif.empty())
                 {
-                    SWSS_LOG_DEBUG("No VPP interface resolved for RIF %s", kv.first.c_str());
+                    SWSS_LOG_ERROR("No VPP interface resolved for realized RIF %s",
+                            kv.first.c_str());
+                    return SAI_STATUS_FAILURE;
+                }
+
+                auto admin = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, kv.first,
+                        is_ipv6 ? SAI_ROUTER_INTERFACE_ATTR_ADMIN_V6_STATE :
+                                  SAI_ROUTER_INTERFACE_ATTR_ADMIN_V4_STATE);
+                if (admin != nullptr && !admin->value.booldata)
+                {
                     continue;
                 }
 

@@ -2380,6 +2380,7 @@ sai_status_t SwitchVpp::vpp_create_bvi_interface(
 
                 if (ret == 0)
                 {
+                    vpp_invalidate_ospf_rif_owners(bvi_hwif);
                     m_ifaceRegistry.remove(bvi_hwif);
                 }
 
