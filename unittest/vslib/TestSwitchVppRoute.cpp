@@ -91,13 +91,20 @@ protected:
         }
     }
 
+    // Through set(), so a failure rolls back the request
+    sai_status_t setRoute(const sai_attribute_t& attr)
+    {
+        SWSS_LOG_ENTER();
+        return m_sw->set(SAI_OBJECT_TYPE_ROUTE_ENTRY, m_route, &attr);
+    }
+
     sai_status_t setPacketAction(sai_int32_t packet_action)
     {
         SWSS_LOG_ENTER();
         sai_attribute_t attr = {};
         attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
         attr.value.s32 = packet_action;
-        return m_sw->updateIpRoute(m_route, &attr);
+        return setRoute(attr);
     }
 
     sai_status_t updateNextHop(sai_object_id_t next_hop)
@@ -106,7 +113,38 @@ protected:
         sai_attribute_t attr = {};
         attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
         attr.value.oid = next_hop;
-        return m_sw->updateIpRoute(m_route, &attr);
+        return setRoute(attr);
+    }
+
+    sai_object_id_t addCounter()
+    {
+        SWSS_LOG_ENTER();
+        auto counter = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_COUNTER, m_switchId);
+        sai_attribute_t attr = {};
+        attr.id = SAI_COUNTER_ATTR_TYPE;
+        attr.value.s32 = SAI_COUNTER_TYPE_REGULAR;
+        EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(
+                SAI_OBJECT_TYPE_COUNTER, sai_serialize_object_id(counter), m_switchId, 1, &attr));
+        return counter;
+    }
+
+    sai_status_t bindCounter(sai_object_id_t counter)
+    {
+        SWSS_LOG_ENTER();
+        sai_attribute_t attr = {};
+        attr.id = SAI_ROUTE_ENTRY_ATTR_COUNTER_ID;
+        attr.value.oid = counter;
+        return setRoute(attr);
+    }
+
+    sai_int32_t storedPacketAction()
+    {
+        SWSS_LOG_ENTER();
+        sai_attribute_t attr = {};
+        attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+        EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->get(
+                SAI_OBJECT_TYPE_ROUTE_ENTRY, m_route, 1, &attr));
+        return attr.value.s32;
     }
 
     void expectNextHop(sai_object_id_t next_hop)
@@ -151,13 +189,86 @@ TEST_P(SwitchVppRouteTest, FailedReplacementKeepsCommittedRoute)
 
 TEST_P(SwitchVppRouteTest, PacketActionChangeKeepsDeleteAddPath)
 {
-    sai_attribute_t attr = {};
-    attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
-    attr.value.s32 = SAI_PACKET_ACTION_DROP;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->updateIpRoute(m_route, &attr));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setPacketAction(SAI_PACKET_ACTION_DROP));
     ASSERT_EQ(2u, vppMock().routeCalls.size());
     EXPECT_FALSE(vppMock().routeCalls[0].isAdd);
     EXPECT_TRUE(vppMock().routeCalls[1].isAdd);
+}
+
+// The old route is deleted before the new one is added. When the add fails,
+// the request's rollback adds the old route back.
+TEST_P(SwitchVppRouteTest, FailedAddAfterDeleteRestoresOldRoute)
+{
+    vppMock().routeResults = {0, -1};
+    EXPECT_NE(SAI_STATUS_SUCCESS, setPacketAction(SAI_PACKET_ACTION_DROP));
+
+    const auto& calls = vppMock().routeCalls;
+    ASSERT_EQ(3u, calls.size());
+    EXPECT_FALSE(calls[0].isAdd);
+    EXPECT_TRUE(calls[1].isAdd);
+    EXPECT_TRUE(calls[2].isAdd);
+    EXPECT_EQ(std::vector<std::string>{m_oldAddress}, calls[2].nextHops);
+    EXPECT_EQ(SAI_PACKET_ACTION_FORWARD, storedPacketAction());
+    expectNextHop(m_oldNextHop);
+}
+
+// A route with a counter needs a stats index. When the replacing add returns
+// none, the rollback swaps the old next hop back in and keeps the old index.
+TEST_P(SwitchVppRouteTest, ReplacementWithoutStatsIndexSwapsOldRouteBack)
+{
+    auto counter = addCounter();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindCounter(counter));
+    const uint32_t old_stats_index = vppMock().routeStatsIndex;
+
+    vppMock().routeStatsIndex = UINT32_MAX;
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, updateNextHop(m_newNextHop));
+
+    const auto& calls = vppMock().routeCalls;
+    ASSERT_EQ(2u, calls.size());
+    for (const auto& call : calls)
+    {
+        EXPECT_TRUE(call.isAdd);
+        EXPECT_FALSE(call.isMultipath);
+    }
+    EXPECT_EQ(std::vector<std::string>{m_newAddress}, calls[0].nextHops);
+    EXPECT_EQ(std::vector<std::string>{m_oldAddress}, calls[1].nextHops);
+    EXPECT_EQ(old_stats_index, m_sw->m_routeStatsIndexMap.at(m_route));
+    EXPECT_EQ(1u, m_sw->m_routeCounterStatsBaseMap.count(counter));
+
+    sai_attribute_t attr = {};
+    attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_ROUTE_ENTRY, m_route, 1, &attr));
+    EXPECT_EQ(m_oldNextHop, attr.value.oid);
+}
+
+// A new route with a counter that VPP gives no stats index is removed again,
+// and leaves no stats index or counter base behind.
+TEST_P(SwitchVppRouteTest, CreateWithoutStatsIndexRemovesTheRoute)
+{
+    auto counter = addCounter();
+
+    sai_route_entry_t route = {};
+    route.switch_id = m_switchId;
+    route.vr_id = m_defaultVr;
+    sai_deserialize_ip_prefix(GetParam() ? "2001:db8:2::1/128" : "198.51.100.2/32", route.destination);
+    const std::string id = sai_serialize_route_entry(route);
+
+    sai_attribute_t attrs[2] = {};
+    attrs[0].id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    attrs[0].value.oid = m_oldNextHop;
+    attrs[1].id = SAI_ROUTE_ENTRY_ATTR_COUNTER_ID;
+    attrs[1].value.oid = counter;
+
+    vppMock().routeStatsIndex = UINT32_MAX;
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, m_sw->create(SAI_OBJECT_TYPE_ROUTE_ENTRY, id, m_switchId, 2, attrs));
+
+    const auto& calls = vppMock().routeCalls;
+    ASSERT_EQ(2u, calls.size());
+    EXPECT_TRUE(calls[0].isAdd);
+    EXPECT_FALSE(calls[1].isAdd);
+    EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_ROUTE_ENTRY, id));
+    EXPECT_EQ(0u, m_sw->m_routeStatsIndexMap.count(id));
+    EXPECT_EQ(0u, m_sw->m_routeCounterStatsBaseMap.count(counter));
 }
 
 // The route moves to 4 next hops, then shrinks to 3 and to 1 like the default
@@ -220,18 +331,11 @@ TEST_P(SwitchVppRouteTest, UnchangedForwardingLeavesVppAlone)
 // nothing, not even the packets VPP counts during the update.
 TEST_P(SwitchVppRouteTest, InPlaceUpdateKeepsRouteCounter)
 {
-    auto counter = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_COUNTER, m_switchId);
-    sai_attribute_t attr = {};
-    attr.id = SAI_COUNTER_ATTR_TYPE;
-    attr.value.s32 = SAI_COUNTER_TYPE_REGULAR;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(
-            SAI_OBJECT_TYPE_COUNTER, sai_serialize_object_id(counter), m_switchId, 1, &attr));
+    auto counter = addCounter();
 
     auto& stats = vppMock().routeStats[vppMock().routeStatsIndex];
     stats.packets = 100;
-    attr.id = SAI_ROUTE_ENTRY_ATTR_COUNTER_ID;
-    attr.value.oid = counter;
-    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->updateIpRoute(m_route, &attr));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindCounter(counter));
 
     sai_object_id_t group = SAI_NULL_OBJECT_ID;
     ASSERT_NO_FATAL_FAILURE(addGroup({m_oldNextHop, m_newNextHop}, group));
