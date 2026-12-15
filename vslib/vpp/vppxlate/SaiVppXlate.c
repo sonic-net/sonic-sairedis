@@ -4276,18 +4276,22 @@ int ip_route_add_del (vpp_ip_route_t *prefix, bool is_add)
  *   ip mroute add [table N] <grp>/<len> via local Forward
  * Either path can be omitted. In particular, a NULL accept_hwif permits
  * deleting a table-local path after its interface has already disappeared.
+ * An explicit accept_sw_if_index permits deleting an Accept path after the
+ * interface name has disappeared, while still targeting the exact old index.
  */
 static int ip_mroute_local_add_del (uint32_t table_id, const uint8_t *grp, uint8_t grp_len,
-                                    const char *accept_hwif, bool with_local_path,
+                                    const char *accept_hwif, uint32_t accept_sw_if_index,
+                                    bool with_local_path,
                                     bool is_add, bool is_ip6)
 {
     vat_main_t *vam = &vat_main;
     vl_api_ip_mroute_add_del_t *mp;
     vl_api_mfib_path_t *path;
-    u32 sw_if_index = (u32)~0;
+    u32 sw_if_index = accept_sw_if_index;
     int ret;
     const uint8_t max_grp_len = is_ip6 ? 128 : 32;
-    const uint8_t n_paths = (uint8_t)((accept_hwif ? 1u : 0u) +
+    const bool with_accept_path = accept_hwif != NULL || sw_if_index != (u32)~0;
+    const uint8_t n_paths = (uint8_t)((with_accept_path ? 1u : 0u) +
             (with_local_path ? 1u : 0u));
 
     if (!grp || n_paths == 0 || grp_len > max_grp_len) {
@@ -4329,7 +4333,7 @@ static int ip_mroute_local_add_del (uint32_t table_id, const uint8_t *grp, uint8
     path = &mp->route.paths[0];
     memset(path, 0, sizeof(*path) * n_paths);
 
-    if (accept_hwif) {
+    if (with_accept_path) {
         path->itf_flags = htonl(MFIB_API_ITF_FLAG_ACCEPT);
         path->path.sw_if_index = htonl(sw_if_index);
         path->path.type = htonl(FIB_API_PATH_TYPE_NORMAL);
@@ -4365,14 +4369,30 @@ static int ip_mroute_local_add_del (uint32_t table_id, const uint8_t *grp, uint8
 int ip4_mroute_local_add_del (uint32_t table_id, const uint8_t grp[4], uint8_t grp_len,
                               const char *accept_hwif, bool with_local_path, bool is_add)
 {
-    return ip_mroute_local_add_del(table_id, grp, grp_len, accept_hwif,
+    return ip_mroute_local_add_del(table_id, grp, grp_len, accept_hwif, (u32)~0,
             with_local_path, is_add, false);
 }
 
 int ip6_mroute_local_add_del (uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
                               const char *accept_hwif, bool with_local_path, bool is_add)
 {
-    return ip_mroute_local_add_del(table_id, grp, grp_len, accept_hwif,
+    return ip_mroute_local_add_del(table_id, grp, grp_len, accept_hwif, (u32)~0,
+            with_local_path, is_add, true);
+}
+
+int ip4_mroute_local_add_del_by_index (uint32_t table_id, const uint8_t grp[4], uint8_t grp_len,
+                                       uint32_t accept_sw_if_index, bool with_local_path,
+                                       bool is_add)
+{
+    return ip_mroute_local_add_del(table_id, grp, grp_len, NULL, accept_sw_if_index,
+            with_local_path, is_add, false);
+}
+
+int ip6_mroute_local_add_del_by_index (uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
+                                       uint32_t accept_sw_if_index, bool with_local_path,
+                                       bool is_add)
+{
+    return ip_mroute_local_add_del(table_id, grp, grp_len, NULL, accept_sw_if_index,
             with_local_path, is_add, true);
 }
 

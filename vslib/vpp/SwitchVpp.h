@@ -1527,14 +1527,21 @@ namespace saivs
             sai_status_t vpp_repair_ospf_dirty_state(
                     _In_ bool is_ipv6);
 
+            sai_status_t vpp_reconcile_ospf_pending_state(
+                    _In_ bool is_ipv6);
+
+            sai_status_t vpp_cleanup_ospf_pending_accept_paths(
+                    _In_ bool is_ipv6);
+
             sai_status_t vpp_cleanup_ospf_pending_local_paths(
                     _In_ bool is_ipv6);
 
-            // Interface deletion removes its Accept paths in VPP. Forget the
-            // interface owner and independently clean any table-local paths
-            // that can survive after the last owner disappears.
+            // Interface deletion can leave its Accept paths unresolved but
+            // still keyed by the old sw_if_index. Preserve exact-index and
+            // table-local cleanup independently after forgetting the owner.
             void vpp_invalidate_ospf_rif_owners(
-                    _In_ const std::string &hwif);
+                    _In_ const std::string &hwif,
+                    _In_ uint32_t sw_if_index);
 
             bool vpp_ospf_rif_table(
                     _In_ sai_object_id_t rif_oid,
@@ -1546,7 +1553,8 @@ namespace saivs
                     _In_ bool is_ipv6,
                     _In_ size_t group_index,
                     _In_ bool with_local_path,
-                    _In_ bool is_add);
+                    _In_ bool is_add,
+                    _In_ uint32_t accept_sw_if_index = ~0u);
 
             // Confirmed Accept-path owners by family and VPP table. Both OSPF
             // groups transition together; the first owner installs each
@@ -1554,11 +1562,15 @@ namespace saivs
             using OspfMrouteOwners = std::map<uint32_t, std::set<std::string>>;
             using OspfDirtyGroups = std::map<
                 std::pair<uint32_t, std::string>, std::set<size_t>>;
+            using OspfPendingAcceptGroups = std::map<
+                std::pair<uint32_t, uint32_t>, std::set<size_t>>;
             using OspfPendingLocalGroups = std::map<uint32_t, std::set<size_t>>;
             OspfMrouteOwners m_ospf4_mroute_ifaces;
             OspfMrouteOwners m_ospf6_mroute_ifaces;
             OspfDirtyGroups m_ospf4_dirty_groups;
             OspfDirtyGroups m_ospf6_dirty_groups;
+            OspfPendingAcceptGroups m_ospf4_pending_accept_groups;
+            OspfPendingAcceptGroups m_ospf6_pending_accept_groups;
             OspfPendingLocalGroups m_ospf4_pending_local_groups;
             OspfPendingLocalGroups m_ospf6_pending_local_groups;
 

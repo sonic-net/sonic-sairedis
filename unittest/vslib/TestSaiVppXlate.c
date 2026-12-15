@@ -262,10 +262,24 @@ static int test_subinterface_cache(void)
     assert(ip6_mroute_local_add_del(23, ospf6, 128, NULL, true, false) == 0);
     assert(mroute_expectation.seen);
 
+    EXPECT_MROUTE(false, false, true, false, 17, ospf4, 32);
+    mroute_expectation.sw_if_index = 91;
+    assert(ip4_mroute_local_add_del_by_index(
+            17, ospf4, 32, 91, false, false) == 0);
+    assert(mroute_expectation.seen);
+
+    EXPECT_MROUTE(true, false, true, false, 23, ospf6, 128);
+    mroute_expectation.sw_if_index = 92;
+    assert(ip6_mroute_local_add_del_by_index(
+            23, ospf6, 128, 92, false, false) == 0);
+    assert(mroute_expectation.seen);
+
 #undef EXPECT_MROUTE
 
     mroute_expectation.active = 0;
     assert(ip4_mroute_local_add_del(17, ospf4, 32, NULL, false, false) == -EINVAL);
+    assert(ip4_mroute_local_add_del_by_index(
+            17, ospf4, 32, (uint32_t)~0, false, false) == -EINVAL);
     assert(ip4_mroute_local_add_del(17, ospf4, 33, "bobm16", true, true) == -EINVAL);
     assert(ip6_mroute_local_add_del(23, ospf6, 129, "bobm16", true, true) == -EINVAL);
     assert(request_message == NULL);

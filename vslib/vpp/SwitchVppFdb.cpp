@@ -2376,11 +2376,13 @@ sai_status_t SwitchVpp::vpp_create_bvi_interface(
 
     txn.onRollback("BVI " + bvi_hwif, [this, bvi_hwif]()
             {
+                const uint32_t sw_if_index =
+                    vpp_get_swif_idx_by_name(bvi_hwif.c_str());
                 int ret = delete_bvi_interface(bvi_hwif.c_str());
 
                 if (ret == 0)
                 {
-                    vpp_invalidate_ospf_rif_owners(bvi_hwif);
+                    vpp_invalidate_ospf_rif_owners(bvi_hwif, sw_if_index);
                     m_ifaceRegistry.remove(bvi_hwif);
                 }
 

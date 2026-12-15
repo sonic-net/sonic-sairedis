@@ -416,6 +416,42 @@ int __wrap_ip4_mroute_local_add_del(uint32_t table_id, const uint8_t grp[4], uin
     return 0;
 }
 
+int __wrap_ip4_mroute_local_add_del_by_index(uint32_t table_id, const uint8_t grp[4],
+                                             uint8_t grp_len, uint32_t accept_sw_if_index,
+                                             bool with_local_path, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    for (const auto &entry : vppMock().swIfIndexByName)
+    {
+        if (entry.second == accept_sw_if_index)
+        {
+            return __wrap_ip4_mroute_local_add_del(table_id, grp, grp_len,
+                    entry.first.c_str(), with_local_path, is_add);
+        }
+    }
+
+    return -1;
+}
+
+int __wrap_ip6_mroute_local_add_del_by_index(uint32_t table_id, const uint8_t grp[16],
+                                             uint8_t grp_len, uint32_t accept_sw_if_index,
+                                             bool with_local_path, bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    for (const auto &entry : vppMock().swIfIndexByName)
+    {
+        if (entry.second == accept_sw_if_index)
+        {
+            return __wrap_ip6_mroute_local_add_del(table_id, grp, grp_len,
+                    entry.first.c_str(), with_local_path, is_add);
+        }
+    }
+
+    return -1;
+}
+
 int __wrap_vpp_sonic_ext_copp_ip2me_addr_add_del(uint32_t addr, bool is_add)
 {
     SWSS_LOG_ENTER();
@@ -3699,12 +3735,43 @@ TEST_F(SwitchVppOspfTrap, TrapRouteFailuresRollBackAndRetry)
     expectNoOspfRoutes();
 }
 
+TEST_F(SwitchVppOspfTrap, FailedTrapActivationIsRepairedBeforeRifOwnerCheck)
+{
+    registerVrf(m_defaultVr, 47);
+    const auto rif = addStoredRif(RifKind::PORT, "ospf-dirty-create", m_defaultVr);
+    const auto trap = m_mgr->allocateNewObjectId(
+            SAI_OBJECT_TYPE_HOSTIF_TRAP, m_switchId);
+
+    // The first group is added, the second fails, and undoing the first also
+    // fails. Trap creation has no confirmed owner, but the dirty group still
+    // has to be removed before RIF teardown is allowed past its owner lookup.
+    g_ospfMrouteResults = {0, -1, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, createOspfTrap(trap));
+    EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+    ASSERT_EQ(1u, m_sw->m_ospf4_dirty_groups.size());
+    EXPECT_EQ(1u, g_ip4LocalMroutes.count(
+            std::make_tuple(47u, "224.0.0.5/32", rif.hwif)));
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->vpp_remove_ospf_rif_routes(rif.hwif));
+    EXPECT_TRUE(m_sw->m_ospf4_dirty_groups.empty());
+    expectNoOspfRoutes();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createOspfTrap(trap));
+    expectIpv4(rif, 47, true, true);
+    removeTrap(trap);
+    expectNoOspfRoutes();
+}
+
 TEST_F(SwitchVppOspfTrap, FailedOwnedRifRollbackCannotSuppressReplacementProgramming)
 {
     registerVrf(m_defaultVr, 0);
     m_sw->m_switchConfig->m_useTapDevice = true;
+    const auto survivor = addStoredRif(
+            RifKind::PORT, "ospf-surviving-owner", m_defaultVr);
     const auto trap = createTrap(
             SAI_PACKET_ACTION_TRAP, SAI_HOSTIF_TRAP_TYPE_OSPF);
+    expectIpv4(survivor, 0, true, true);
 
     for (RifKind kind : {RifKind::SUB_PORT, RifKind::VLAN})
     {
@@ -3744,6 +3811,10 @@ TEST_F(SwitchVppOspfTrap, FailedOwnedRifRollbackCannotSuppressReplacementProgram
             hwif = "bvi" + std::to_string(VLAN_ID);
         }
 
+        const uint32_t old_sw_if_index =
+            kind == RifKind::SUB_PORT ? 701u : 702u;
+        vppMock().swIfIndexByName[hwif] = old_sw_if_index;
+
         {
             TxnScope request;
             ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
@@ -3756,42 +3827,53 @@ TEST_F(SwitchVppOspfTrap, FailedOwnedRifRollbackCannotSuppressReplacementProgram
 
             // The first group is removed, the second fails, and the helper
             // restores the first. Interface deletion still succeeds later in
-            // this rollback. Its first table-local cleanup is also failed so
-            // pending cleanup has to survive independently of the owner key.
+            // this rollback. Its first exact-index Accept cleanup is also
+            // failed so pending cleanup must outlive the owner key.
             g_ospfMrouteResults = {0, -1, 0, -1};
             EXPECT_EQ(SAI_STATUS_FAILURE, request.rollback());
         }
 
         EXPECT_TRUE(m_sw->m_ifaceRegistry.resolveHwIfByRifOid(rif).empty());
-        EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+        ASSERT_EQ(1u, m_sw->m_ospf4_mroute_ifaces.size());
+        EXPECT_EQ(1u, m_sw->m_ospf4_mroute_ifaces.at(0).count(survivor.hwif));
         EXPECT_TRUE(m_sw->m_ospf4_dirty_groups.empty());
-        ASSERT_EQ(1u, m_sw->m_ospf4_pending_local_groups.size());
-        EXPECT_EQ(2u, m_sw->m_ospf4_pending_local_groups.at(0).size());
+        ASSERT_EQ(1u, m_sw->m_ospf4_pending_accept_groups.size());
+        EXPECT_EQ(2u, m_sw->m_ospf4_pending_accept_groups.at(
+                std::make_pair(0u, old_sw_if_index)).size());
+        EXPECT_TRUE(m_sw->m_ospf4_pending_local_groups.empty());
+        EXPECT_EQ(4u, g_ip4LocalMroutes.size());
         EXPECT_EQ(2u, g_ip4LocalForwardMroutes.size());
         EXPECT_EQ(0u, m_sw->m_objectHash.at(
                 SAI_OBJECT_TYPE_ROUTER_INTERFACE).count(
                     sai_serialize_object_id(rif)));
 
-        // A replacement is blocked until every pending local path is gone.
-        // Clean the first group, fail the second both during CREATE and its
-        // interface rollback, then verify the pending group remains durable.
-        g_ospfMrouteResults = {0, -1, -1};
+        // A replacement is blocked until every stale Accept path on the old
+        // index is gone. Clean the first group, fail the second, and verify
+        // the exact-index cleanup remains durable.
+        g_ospfMrouteResults = {0, -1};
         EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->create(
                 SAI_OBJECT_TYPE_ROUTER_INTERFACE,
                 sai_serialize_object_id(rif), m_switchId,
                 static_cast<uint32_t>(attrs.size()), attrs.data()));
-        EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
-        ASSERT_EQ(1u, m_sw->m_ospf4_pending_local_groups.size());
-        EXPECT_EQ(1u, m_sw->m_ospf4_pending_local_groups.at(0).count(1));
-        EXPECT_EQ(0u, g_ip4LocalForwardMroutes.count(
-                std::make_pair(0u, "224.0.0.5/32")));
-        EXPECT_EQ(1u, g_ip4LocalForwardMroutes.count(
-                std::make_pair(0u, "224.0.0.6/32")));
+        EXPECT_TRUE(m_sw->m_ifaceRegistry.resolveHwIfByRifOid(rif).empty());
+        EXPECT_EQ(0u, m_sw->m_objectHash.at(
+                SAI_OBJECT_TYPE_ROUTER_INTERFACE).count(
+                    sai_serialize_object_id(rif)));
+        ASSERT_EQ(1u, m_sw->m_ospf4_mroute_ifaces.size());
+        EXPECT_EQ(1u, m_sw->m_ospf4_mroute_ifaces.at(0).count(survivor.hwif));
+        ASSERT_EQ(1u, m_sw->m_ospf4_pending_accept_groups.size());
+        EXPECT_EQ(1u, m_sw->m_ospf4_pending_accept_groups.at(
+                std::make_pair(0u, old_sw_if_index)).count(1));
+        EXPECT_EQ(0u, g_ip4LocalMroutes.count(
+                std::make_tuple(0u, "224.0.0.5/32", hwif)));
+        EXPECT_EQ(1u, g_ip4LocalMroutes.count(
+                std::make_tuple(0u, "224.0.0.6/32", hwif)));
 
         ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
                 SAI_OBJECT_TYPE_ROUTER_INTERFACE,
                 sai_serialize_object_id(rif), m_switchId,
                 static_cast<uint32_t>(attrs.size()), attrs.data()));
+        EXPECT_TRUE(m_sw->m_ospf4_pending_accept_groups.empty());
         EXPECT_TRUE(m_sw->m_ospf4_pending_local_groups.empty());
         auto owner_table = m_sw->m_ospf4_mroute_ifaces.find(0);
         ASSERT_NE(m_sw->m_ospf4_mroute_ifaces.end(), owner_table);
@@ -3799,7 +3881,8 @@ TEST_F(SwitchVppOspfTrap, FailedOwnedRifRollbackCannotSuppressReplacementProgram
         EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(
                 SAI_OBJECT_TYPE_ROUTER_INTERFACE,
                 sai_serialize_object_id(rif)));
-        EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+        ASSERT_EQ(1u, m_sw->m_ospf4_mroute_ifaces.size());
+        EXPECT_EQ(1u, m_sw->m_ospf4_mroute_ifaces.at(0).count(survivor.hwif));
     }
 
     removeTrap(trap);

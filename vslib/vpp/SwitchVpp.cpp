@@ -1613,6 +1613,15 @@ sai_status_t SwitchVpp::create(
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
 
+    /*
+     * A deleted interface's stale OSPF Accept path is journaled by its old
+     * sw_if_index. Drain that journal before any CREATE can let VPP reuse the
+     * index; waiting until the next OSPF route operation would leave a window
+     * where the stale path applies to an unrelated replacement interface.
+     */
+    CHECK_STATUS(vpp_reconcile_ospf_pending_state(false));
+    CHECK_STATUS(vpp_reconcile_ospf_pending_state(true));
+
     TxnScope scope;
 
     sai_status_t status = create_dispatch(object_type, serializedObjectId, switch_id, attr_count, attr_list);

@@ -2418,6 +2418,12 @@ sai_status_t SwitchVpp::vpp_remove_ospf_rif_routes(
 {
     SWSS_LOG_ENTER();
 
+    // A previous failed activation can leave dirty state without a confirmed
+    // owner. Repair it while this interface still exists; otherwise owner-only
+    // lookup below would skip it and interface deletion could strand the path.
+    CHECK_STATUS(vpp_reconcile_ospf_pending_state(false));
+    CHECK_STATUS(vpp_reconcile_ospf_pending_state(true));
+
     /*
      * A failed SAI remove leaves the RIF in the object store, so its OSPF
      * paths must come back as well. Use a nested transaction savepoint: a
@@ -2487,12 +2493,15 @@ sai_status_t SwitchVpp::vpp_remove_ospf_rif_routes(
 }
 
 void SwitchVpp::vpp_invalidate_ospf_rif_owners(
-        _In_ const std::string &hwif)
+        _In_ const std::string &hwif,
+        _In_ uint32_t sw_if_index)
 {
     SWSS_LOG_ENTER();
 
     auto invalidate = [this, &hwif](OspfMrouteOwners &owners,
-            OspfDirtyGroups &dirty, OspfPendingLocalGroups &pending,
+            OspfDirtyGroups &dirty, OspfPendingAcceptGroups &pending_accept,
+            OspfPendingLocalGroups &pending_local,
+            uint32_t deleted_sw_if_index,
             bool is_ipv6)
     {
         std::set<uint32_t> affected_tables;
@@ -2531,24 +2540,36 @@ void SwitchVpp::vpp_invalidate_ospf_rif_owners(
 
         for (uint32_t table_id : affected_tables)
         {
+            pending_accept[{table_id, deleted_sw_if_index}].insert(0);
+            pending_accept[{table_id, deleted_sw_if_index}].insert(1);
+
             if (owners.count(table_id) == 0)
             {
-                pending[table_id].insert(0);
-                pending[table_id].insert(1);
+                pending_local[table_id].insert(0);
+                pending_local[table_id].insert(1);
             }
         }
 
-        if (vpp_cleanup_ospf_pending_local_paths(is_ipv6) != SAI_STATUS_SUCCESS)
+        const sai_status_t accept_status =
+            vpp_cleanup_ospf_pending_accept_paths(is_ipv6);
+        const sai_status_t local_status =
+            vpp_cleanup_ospf_pending_local_paths(is_ipv6);
+
+        if (accept_status != SAI_STATUS_SUCCESS ||
+                local_status != SAI_STATUS_SUCCESS)
         {
-            SWSS_LOG_ERROR("Deferred OSPFv%d local-path cleanup after deleting %s",
-                    is_ipv6 ? 3 : 2, hwif.c_str());
+            SWSS_LOG_ERROR("Deferred OSPFv%d path cleanup after deleting %s "
+                    "(sw_if_index %u)",
+                    is_ipv6 ? 3 : 2, hwif.c_str(), deleted_sw_if_index);
         }
     };
 
     invalidate(m_ospf4_mroute_ifaces, m_ospf4_dirty_groups,
-            m_ospf4_pending_local_groups, false);
+            m_ospf4_pending_accept_groups, m_ospf4_pending_local_groups,
+            sw_if_index, false);
     invalidate(m_ospf6_mroute_ifaces, m_ospf6_dirty_groups,
-            m_ospf6_pending_local_groups, true);
+            m_ospf6_pending_accept_groups, m_ospf6_pending_local_groups,
+            sw_if_index, true);
 }
 
 sai_status_t SwitchVpp::vpp_create_router_interface(
@@ -2725,12 +2746,14 @@ sai_status_t SwitchVpp::vpp_create_router_interface(
 
         txn.onRollback("sub-interface " + sub_hwif, [this, parent_hwif, vlan_id, sub_hwif]()
                 {
+                    const uint32_t sw_if_index =
+                        vpp_get_swif_idx_by_name(sub_hwif.c_str());
                     int ret = delete_sub_interface(parent_hwif.c_str(), vlan_id);
 
                     // a deferred admin up is only dropped with the interface
                     if (ret == 0)
                     {
-                        vpp_invalidate_ospf_rif_owners(sub_hwif);
+                        vpp_invalidate_ospf_rif_owners(sub_hwif, sw_if_index);
                         m_ifaceRegistry.remove(sub_hwif);
                         m_sub_if_admin_up_pending.erase(sub_hwif);
                     }

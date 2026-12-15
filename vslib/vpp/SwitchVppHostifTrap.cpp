@@ -1324,8 +1324,7 @@ sai_status_t SwitchVpp::vpp_set_ospf_trap_state(
 {
     SWSS_LOG_ENTER();
 
-    CHECK_STATUS(vpp_cleanup_ospf_pending_local_paths(is_ipv6));
-    CHECK_STATUS(vpp_repair_ospf_dirty_state(is_ipv6));
+    CHECK_STATUS(vpp_reconcile_ospf_pending_state(is_ipv6));
 
     std::map<std::string, uint32_t> desired;
 
@@ -1506,8 +1505,7 @@ sai_status_t SwitchVpp::vpp_set_ospf_rif_state(
 {
     SWSS_LOG_ENTER();
 
-    CHECK_STATUS(vpp_cleanup_ospf_pending_local_paths(is_ipv6));
-    CHECK_STATUS(vpp_repair_ospf_dirty_state(is_ipv6));
+    CHECK_STATUS(vpp_reconcile_ospf_pending_state(is_ipv6));
 
     auto &owners = is_ipv6 ? m_ospf6_mroute_ifaces : m_ospf4_mroute_ifaces;
     auto &dirty = is_ipv6 ? m_ospf6_dirty_groups : m_ospf4_dirty_groups;
@@ -1665,13 +1663,58 @@ sai_status_t SwitchVpp::vpp_cleanup_ospf_pending_local_paths(
     return SAI_STATUS_SUCCESS;
 }
 
+sai_status_t SwitchVpp::vpp_cleanup_ospf_pending_accept_paths(
+        _In_ bool is_ipv6)
+{
+    SWSS_LOG_ENTER();
+
+    auto &pending = is_ipv6 ?
+        m_ospf6_pending_accept_groups : m_ospf4_pending_accept_groups;
+
+    for (auto path = pending.begin(); path != pending.end();)
+    {
+        const uint32_t table_id = path->first.first;
+        const uint32_t sw_if_index = path->first.second;
+
+        for (auto group = path->second.begin(); group != path->second.end();)
+        {
+            if (vpp_ospf_mroute(nullptr, table_id, is_ipv6,
+                    *group, false, false, sw_if_index) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to clean pending OSPFv%d Accept group %zu "
+                        "on sw_if_index %u in table %u",
+                        is_ipv6 ? 3 : 2, *group, sw_if_index, table_id);
+                return SAI_STATUS_FAILURE;
+            }
+            group = path->second.erase(group);
+        }
+
+        path = pending.erase(path);
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::vpp_reconcile_ospf_pending_state(
+        _In_ bool is_ipv6)
+{
+    SWSS_LOG_ENTER();
+
+    CHECK_STATUS(vpp_cleanup_ospf_pending_accept_paths(is_ipv6));
+    CHECK_STATUS(vpp_cleanup_ospf_pending_local_paths(is_ipv6));
+    CHECK_STATUS(vpp_repair_ospf_dirty_state(is_ipv6));
+
+    return SAI_STATUS_SUCCESS;
+}
+
 int SwitchVpp::vpp_ospf_mroute(
         _In_ const char *accept_hwif,
         _In_ uint32_t table_id,
         _In_ bool is_ipv6,
         _In_ size_t group_index,
         _In_ bool with_local_path,
-        _In_ bool is_add)
+        _In_ bool is_add,
+        _In_ uint32_t accept_sw_if_index)
 {
     SWSS_LOG_ENTER();
 
@@ -1693,18 +1736,28 @@ int SwitchVpp::vpp_ospf_mroute(
         return -1;
     }
 
+    const bool by_index = accept_hwif == nullptr && accept_sw_if_index != ~0u;
     int ret = is_ipv6 ?
-        ip6_mroute_local_add_del(table_id, ospf6_groups[group_index], 128,
-                accept_hwif, with_local_path, is_add) :
-        ip4_mroute_local_add_del(table_id, ospf4_groups[group_index], 32,
-                accept_hwif, with_local_path, is_add);
+        (by_index ?
+            ip6_mroute_local_add_del_by_index(table_id, ospf6_groups[group_index], 128,
+                    accept_sw_if_index, with_local_path, is_add) :
+            ip6_mroute_local_add_del(table_id, ospf6_groups[group_index], 128,
+                    accept_hwif, with_local_path, is_add)) :
+        (by_index ?
+            ip4_mroute_local_add_del_by_index(table_id, ospf4_groups[group_index], 32,
+                    accept_sw_if_index, with_local_path, is_add) :
+            ip4_mroute_local_add_del(table_id, ospf4_groups[group_index], 32,
+                    accept_hwif, with_local_path, is_add));
 
     if (ret != 0)
     {
+        const std::string target = by_index ?
+            "sw_if_index " + std::to_string(accept_sw_if_index) :
+            (accept_hwif == nullptr ? "local path" : accept_hwif);
         SWSS_LOG_ERROR("Failed to %s %s on %s in IPv%d table %u (ret %d)",
                 is_add ? "add" : "remove",
                 group_names[is_ipv6 ? 1 : 0][group_index],
-                accept_hwif == nullptr ? "local path" : accept_hwif,
+                target.c_str(),
                 is_ipv6 ? 6 : 4, table_id, ret);
         return ret;
     }
