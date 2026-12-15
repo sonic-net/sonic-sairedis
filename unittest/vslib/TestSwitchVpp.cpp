@@ -14819,6 +14819,93 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ReattachAfterAFailedDecapRestoreMakesTh
 }
 
 /*
+ * A route next hop whose removal fails, after VPP refused the tunnel delete
+ * and failed to restore the decap, keeps its tunnel's decap with no bridge
+ * domain. Another route next hop through the tunnel makes the decap again
+ * instead of taking the one VPP no longer has.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RouteNexthopAfterAFailedDecapRestoreMakesTheDecapAgain)
+{
+    sai_object_id_t first;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, first));
+
+    const std::string bvi = "bvi" + std::to_string(vppCallsTo("create_bvi_interface").back().id);
+
+    ASSERT_EQ(1u, vppMock().interfaces.count(bvi));
+
+    vppMock().vxlanTunnelDelResult = -EIO;
+    vppMock().adminUpFailures.insert(bvi);
+
+    ASSERT_NE(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(first)));
+    ASSERT_TRUE(tunnelUp("10.0.0.2"));
+    ASSERT_EQ(0u, vppMock().interfaces.count(bvi));
+
+    vppMock().vxlanTunnelDelResult = 0;
+    vppMock().adminUpFailures.clear();
+    vppMock().calls.clear();
+
+    sai_object_id_t second;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, second));
+    expectDecapInto(m_vrA);
+    ASSERT_EQ(1u, vppCallsTo("create_bvi_interface").size());
+    EXPECT_EQ(1u, vppMock().interfaces.count(
+                "bvi" + std::to_string(vppCallsTo("create_bvi_interface").back().id)));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(second)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(first)));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * As above, for a next hop through the tunnel whose VRF map entry comes
+ * later: the late map entry makes the lost decap again before the next hop
+ * takes it.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LateMapAfterAFailedDecapRestoreMakesTheDecapAgain)
+{
+    sai_object_id_t first;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, first));
+
+    const std::string bvi = "bvi" + std::to_string(vppCallsTo("create_bvi_interface").back().id);
+
+    vppMock().vxlanTunnelDelResult = -EIO;
+    vppMock().adminUpFailures.insert(bvi);
+
+    ASSERT_NE(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(first)));
+    ASSERT_TRUE(tunnelUp("10.0.0.2"));
+    ASSERT_EQ(0u, vppMock().interfaces.count(bvi));
+
+    vppMock().vxlanTunnelDelResult = 0;
+    vppMock().adminUpFailures.clear();
+
+    // through a tunnel whose map gives the VNI its VRF only later
+    const sai_object_id_t lateMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+
+    sai_object_id_t second;
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            createNexthop(1000, second, nullptr, createTunnelWithEncapMap(lateMap)));
+    ASSERT_TRUE(vppCallsTo("create_bvi_interface").empty());
+
+    vppMock().calls.clear();
+
+    createEncapMapEntry(m_vrA, 1000, lateMap);
+    expectDecapInto(m_vrA);
+    ASSERT_EQ(1u, vppCallsTo("create_bvi_interface").size());
+    EXPECT_EQ(1u, vppMock().interfaces.count(
+                "bvi" + std::to_string(vppCallsTo("create_bvi_interface").back().id)));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(second)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(first)));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
  * A decap that fails with its BVI or bridge domain left in VPP keeps the
  * bridge domain ID out of use, as VPP would refuse the BVI of every later
  * decap that took the ID. VPP here refuses to bring the BVI up and then to

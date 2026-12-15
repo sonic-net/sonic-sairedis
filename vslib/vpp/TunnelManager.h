@@ -919,6 +919,16 @@ namespace saivs
                         _Inout_ TunnelVPPData& tunnel_data);
 
         /**
+         * @brief Make the decap of the shared tunnel at key again into vrf
+         * when its owners keep it but VPP has none, before another next hop
+         * relies on it. A rollback that failed to restore the decap, after
+         * VPP refused a release's tunnel delete, leaves it so.
+         */
+        sai_status_t remake_lost_shared_decap(
+                        _In_ const SharedEncapKey& key,
+                        _In_ const std::shared_ptr<IpVrfInfo>& vrf);
+
+        /**
          * @brief Create all VNI-to-VLAN tunnels attached to one SAI tunnel.
          */
         sai_status_t create_l2_vxlan_tunnels_for_object(

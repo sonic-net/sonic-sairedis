@@ -754,6 +754,9 @@ TunnelManager::attach_nexthop_vxlan_decap(
                            "not adding decap for next hop %s", vni, nh_id.c_str());
             return SAI_STATUS_FAILURE;
         }
+        if (remake_lost_shared_decap(entry.key, ip_vrf) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
+        }
         if (tunnel_is_p2mp && set_shared_vxlan_l3_promisc(entry.key, true) != SAI_STATUS_SUCCESS) {
             SWSS_LOG_ERROR("Failed to enable L3-promiscuous receive for VNI %u on next hop %s",
                            vni, nh_id.c_str());
@@ -1339,6 +1342,8 @@ TunnelManager::acquire_shared_vxlan_encap(
             return SAI_STATUS_FAILURE;
         }
         created_decap = true;
+    } else if (vrf && remake_lost_shared_decap(key, vrf) != SAI_STATUS_SUCCESS) {
+        return SAI_STATUS_FAILURE;
     }
 
     sai_ip_address_t nbr_ip{};
@@ -1937,28 +1942,8 @@ TunnelManager::acquire_protection_vxlan_tunnel(
             SWSS_LOG_ERROR("VXLAN tunnel VNI %u already decapsulates into another VRF", vni);
             return SAI_STATUS_OBJECT_IN_USE;
         }
-        // A decap VPP failed to restore, after it refused a release's tunnel
-        // delete, is made again before another reference relies on it
-        if (!shared.decap_owners.empty() && shared.tunnel_data.bd_id == 0) {
-            TunnelVPPData decap_data = shared.tunnel_data;
-            decap_data.ip_vrf = vrf;
-            if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
-                SWSS_LOG_ERROR("Failed to make the decap of VXLAN tunnel sw_if %u VNI %u again",
-                               decap_data.sw_if_index, vni);
-                return SAI_STATUS_FAILURE;
-            }
-            const TunnelVPPData no_decap = shared.tunnel_data;
-            shared.tunnel_data = decap_data;
-            scope.txn().onRollback("decap made again of VXLAN tunnel sw_if " + std::to_string(decap_data.sw_if_index),
-                    [this, key, no_decap]()
-                    {
-                        auto sit = m_shared_encap_tunnels.find(key);
-                        if (sit != m_shared_encap_tunnels.end()) {
-                            sit->second.tunnel_data = no_decap;
-                        }
-                        return 0;
-                    });
-            refresh_l3_vni_router_mac(vrf->m_obj_id);
+        if (remake_lost_shared_decap(key, vrf) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
         }
         auto prot_it = shared.protection_owners.find(nexthop_oid);
         if (prot_it != shared.protection_owners.end()) {
@@ -2569,6 +2554,44 @@ TunnelManager::clear_failed_decap(
     tunnel_data.bd_id = 0;
     tunnel_data.decap_host_if.clear();
     tunnel_data.bvi_secondary_macs.clear();
+}
+
+sai_status_t
+TunnelManager::remake_lost_shared_decap(
+                    _In_ const SharedEncapKey& key,
+                    _In_ const std::shared_ptr<IpVrfInfo>& vrf)
+{
+    SWSS_LOG_ENTER();
+
+    auto shared_it = m_shared_encap_tunnels.find(key);
+    if (shared_it == m_shared_encap_tunnels.end() ||
+        shared_it->second.decap_owners.empty() ||
+        shared_it->second.tunnel_data.bd_id != 0) {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    TxnScope scope;
+    TunnelVPPData decap_data = shared_it->second.tunnel_data;
+    decap_data.ip_vrf = vrf;
+    if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_ERROR("Failed to make the decap of VXLAN tunnel sw_if %u VNI %u again",
+                       decap_data.sw_if_index, key.endpoint.vni);
+        return SAI_STATUS_FAILURE;
+    }
+    const TunnelVPPData no_decap = shared_it->second.tunnel_data;
+    shared_it->second.tunnel_data = decap_data;
+    scope.txn().onRollback("decap made again of VXLAN tunnel sw_if " + std::to_string(decap_data.sw_if_index),
+            [this, key, no_decap]()
+            {
+                auto sit = m_shared_encap_tunnels.find(key);
+                if (sit != m_shared_encap_tunnels.end()) {
+                    sit->second.tunnel_data = no_decap;
+                }
+                return 0;
+            });
+    refresh_l3_vni_router_mac(vrf->m_obj_id);
+    scope.commit();
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t
