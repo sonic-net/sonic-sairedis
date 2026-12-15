@@ -524,3 +524,124 @@ TEST_F(SwitchVppAclCoreTest, InPortsEntryInAnEgressTableGetsNoRule)
     EXPECT_EQ("10.0.0.2/255.255.255.255", prefix(rules[0].src_prefix, rules[0].src_prefix_mask));
     EXPECT_STREQ("", rules[0].in_hwif_name);
 }
+
+TEST_F(SwitchVppAclCoreTest, RangeCreateAndRemoveDoNotReachVpp)
+{
+    auto range = createRange(SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, 1000, 2000);
+
+    EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_RANGE, range));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_RANGE, range));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_RANGE, range));
+    EXPECT_TRUE(vppMock().calls.empty());
+}
+
+TEST_F(SwitchVppAclCoreTest, PortRangeWithoutProtocolBecomesAUdpAndATcpRule)
+{
+    auto table = createTable();
+    auto range = createRange(SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, 1000, 2000);
+
+    newEntry(table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { range }),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(2u, rules.size());
+    EXPECT_EQ(IPPROTO_UDP, rules[0].proto);
+    EXPECT_EQ(IPPROTO_TCP, rules[1].proto);
+
+    for (const auto& rule: rules)
+    {
+        EXPECT_EQ(1000, rule.srcport_or_icmptype_first);
+        EXPECT_EQ(2000, rule.srcport_or_icmptype_last);
+        EXPECT_EQ(AF_INET, rule.src_prefix.sa_family);
+        EXPECT_EQ(VPP_ACL_ACTION_API_DENY, rule.action);
+    }
+}
+
+TEST_F(SwitchVppAclCoreTest, PortRangeWithAProtocolIsOneRule)
+{
+    auto table = createTable();
+    auto range = createRange(SAI_ACL_RANGE_TYPE_L4_DST_PORT_RANGE, 5000, 6000);
+
+    newEntry(table, 20, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { range }),
+            u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_TCP),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+    newEntry(table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { range }),
+            u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_UDP),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(2u, rules.size());
+    EXPECT_EQ(IPPROTO_TCP, rules[0].proto);
+    EXPECT_EQ(IPPROTO_UDP, rules[1].proto);
+
+    for (const auto& rule: rules)
+    {
+        EXPECT_EQ(5000, rule.dstport_or_icmpcode_first);
+        EXPECT_EQ(6000, rule.dstport_or_icmpcode_last);
+    }
+}
+
+TEST_F(SwitchVppAclCoreTest, SourceAndDestinationRangesShareARule)
+{
+    auto table = createTable();
+    auto src = createRange(SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, 1000, 2000);
+    auto dst = createRange(SAI_ACL_RANGE_TYPE_L4_DST_PORT_RANGE, 5000, 6000);
+
+    newEntry(table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { src, dst }),
+            u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_TCP),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ(1000, rules[0].srcport_or_icmptype_first);
+    EXPECT_EQ(2000, rules[0].srcport_or_icmptype_last);
+    EXPECT_EQ(5000, rules[0].dstport_or_icmpcode_first);
+    EXPECT_EQ(6000, rules[0].dstport_or_icmpcode_last);
+}
+
+TEST_F(SwitchVppAclCoreTest, PortRangeWithANonPortProtocolIsRejectedWithoutAVppCall)
+{
+    auto table = createTable();
+    auto range = createRange(SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, 1000, 2000);
+    auto calls = vppMock().aclCalls.size();
+    auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createEntry(entry, table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { range }),
+            u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_ICMP),
+            packetAction(SAI_PACKET_ACTION_DROP) }));
+
+    EXPECT_EQ(calls, vppMock().aclCalls.size());
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+    EXPECT_TRUE(isPlaceholder(aclRules(table)));
+}
+
+TEST_F(SwitchVppAclCoreTest, EntryRangeSetReprogramsTheTable)
+{
+    auto table = createTable();
+    auto narrow = createRange(SAI_ACL_RANGE_TYPE_L4_DST_PORT_RANGE, 5000, 5100);
+    auto wide = createRange(SAI_ACL_RANGE_TYPE_L4_DST_PORT_RANGE, 5000, 6000);
+
+    auto entry = newEntry(table, 10, {
+            oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { narrow }),
+            u8Field(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, IPPROTO_TCP),
+            packetAction(SAI_PACKET_ACTION_DROP) });
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, set(SAI_OBJECT_TYPE_ACL_ENTRY, entry,
+                oidListField(SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE, { wide })));
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    EXPECT_EQ(5000, rules[0].dstport_or_icmpcode_first);
+    EXPECT_EQ(6000, rules[0].dstport_or_icmpcode_last);
+}
