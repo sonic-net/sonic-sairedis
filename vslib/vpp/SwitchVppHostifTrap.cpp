@@ -1324,6 +1324,9 @@ sai_status_t SwitchVpp::vpp_set_ospf_trap_state(
 {
     SWSS_LOG_ENTER();
 
+    CHECK_STATUS(vpp_cleanup_ospf_pending_local_paths(is_ipv6));
+    CHECK_STATUS(vpp_repair_ospf_dirty_state(is_ipv6));
+
     std::map<std::string, uint32_t> desired;
 
     if (active)
@@ -1503,7 +1506,11 @@ sai_status_t SwitchVpp::vpp_set_ospf_rif_state(
 {
     SWSS_LOG_ENTER();
 
+    CHECK_STATUS(vpp_cleanup_ospf_pending_local_paths(is_ipv6));
+    CHECK_STATUS(vpp_repair_ospf_dirty_state(is_ipv6));
+
     auto &owners = is_ipv6 ? m_ospf6_mroute_ifaces : m_ospf4_mroute_ifaces;
+    auto &dirty = is_ipv6 ? m_ospf6_dirty_groups : m_ospf4_dirty_groups;
     auto owner = owners.end();
 
     for (auto it = owners.begin(); it != owners.end(); ++it)
@@ -1547,6 +1554,7 @@ sai_status_t SwitchVpp::vpp_set_ospf_rif_state(
                 {
                     SWSS_LOG_ERROR("Failed to roll back OSPFv%d group %zu on %s",
                             is_ipv6 ? 3 : 2, *it, hwif.c_str());
+                    dirty[{operation_table, hwif}].insert(*it);
                 }
             }
             return SAI_STATUS_FAILURE;
@@ -1565,6 +1573,93 @@ sai_status_t SwitchVpp::vpp_set_ospf_rif_state(
         {
             owners.erase(owner);
         }
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::vpp_repair_ospf_dirty_state(
+        _In_ bool is_ipv6)
+{
+    SWSS_LOG_ENTER();
+
+    auto &owners = is_ipv6 ? m_ospf6_mroute_ifaces : m_ospf4_mroute_ifaces;
+    auto &dirty = is_ipv6 ? m_ospf6_dirty_groups : m_ospf4_dirty_groups;
+
+    for (auto entry = dirty.begin(); entry != dirty.end();)
+    {
+        const uint32_t table_id = entry->first.first;
+        const std::string &hwif = entry->first.second;
+        auto owner = owners.end();
+
+        for (auto it = owners.begin(); it != owners.end(); ++it)
+        {
+            if (it->second.count(hwif) == 0)
+            {
+                continue;
+            }
+            if (owner != owners.end())
+            {
+                SWSS_LOG_ERROR("Dirty OSPF route owner %s is recorded in conflicting tables",
+                        hwif.c_str());
+                return SAI_STATUS_FAILURE;
+            }
+            owner = it;
+        }
+
+        const bool receive = owner != owners.end();
+        if (receive && owner->first != table_id)
+        {
+            SWSS_LOG_ERROR("Dirty OSPFv%d state on %s belongs to table %u, not %u",
+                    is_ipv6 ? 3 : 2, hwif.c_str(), table_id, owner->first);
+            return SAI_STATUS_FAILURE;
+        }
+
+        auto table = owners.find(table_id);
+        const size_t owner_count = table == owners.end() ? 0 : table->second.size();
+        const bool with_local_path = receive ? owner_count == 1 : owner_count == 0;
+
+        for (auto group = entry->second.begin(); group != entry->second.end();)
+        {
+            if (vpp_ospf_mroute(hwif.c_str(), table_id, is_ipv6,
+                    *group, with_local_path, receive) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to repair OSPFv%d group %zu on %s",
+                        is_ipv6 ? 3 : 2, *group, hwif.c_str());
+                return SAI_STATUS_FAILURE;
+            }
+            group = entry->second.erase(group);
+        }
+
+        entry = dirty.erase(entry);
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t SwitchVpp::vpp_cleanup_ospf_pending_local_paths(
+        _In_ bool is_ipv6)
+{
+    SWSS_LOG_ENTER();
+
+    auto &pending = is_ipv6 ?
+        m_ospf6_pending_local_groups : m_ospf4_pending_local_groups;
+
+    for (auto table = pending.begin(); table != pending.end();)
+    {
+        for (auto group = table->second.begin(); group != table->second.end();)
+        {
+            if (vpp_ospf_mroute(nullptr, table->first, is_ipv6,
+                    *group, true, false) != 0)
+            {
+                SWSS_LOG_ERROR("Failed to clean pending OSPFv%d local group %zu in table %u",
+                        is_ipv6 ? 3 : 2, *group, table->first);
+                return SAI_STATUS_FAILURE;
+            }
+            group = table->second.erase(group);
+        }
+
+        table = pending.erase(table);
     }
 
     return SAI_STATUS_SUCCESS;
@@ -1593,7 +1688,7 @@ int SwitchVpp::vpp_ospf_mroute(
         {"ff02::5", "ff02::6"},
     };
 
-    if (accept_hwif == nullptr || group_index >= 2)
+    if (group_index >= 2)
     {
         return -1;
     }
@@ -1608,7 +1703,8 @@ int SwitchVpp::vpp_ospf_mroute(
     {
         SWSS_LOG_ERROR("Failed to %s %s on %s in IPv%d table %u (ret %d)",
                 is_add ? "add" : "remove",
-                group_names[is_ipv6 ? 1 : 0][group_index], accept_hwif,
+                group_names[is_ipv6 ? 1 : 0][group_index],
+                accept_hwif == nullptr ? "local path" : accept_hwif,
                 is_ipv6 ? 6 : 4, table_id, ret);
         return ret;
     }

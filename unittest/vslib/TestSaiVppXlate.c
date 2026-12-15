@@ -13,6 +13,7 @@ typedef struct {
     int seen;
     bool is_ip6;
     bool is_add;
+    bool with_accept_path;
     bool with_local_path;
     uint32_t table_id;
     uint32_t sw_if_index;
@@ -124,22 +125,27 @@ int __wrap_vl_socket_client_read(int wait)
                 mroute_expectation.group_length);
         assert(memcmp(group, mroute_expectation.group, group_size) == 0);
         assert(request->route.n_paths ==
-                (mroute_expectation.with_local_path ? 2 : 1));
+                mroute_expectation.with_accept_path +
+                mroute_expectation.with_local_path);
 
-        assert(ntohl(paths[0].itf_flags) == MFIB_API_ITF_FLAG_ACCEPT);
-        assert(ntohl(paths[0].path.sw_if_index) == mroute_expectation.sw_if_index);
-        assert(ntohl(paths[0].path.type) == FIB_API_PATH_TYPE_NORMAL);
-        assert(ntohl(paths[0].path.proto) == (mroute_expectation.is_ip6 ?
-                    FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4));
-        assert(ntohl(paths[0].path.rpf_id) == (uint32_t)~0);
+        size_t path_index = 0;
+        if (mroute_expectation.with_accept_path) {
+            assert(ntohl(paths[path_index].itf_flags) == MFIB_API_ITF_FLAG_ACCEPT);
+            assert(ntohl(paths[path_index].path.sw_if_index) == mroute_expectation.sw_if_index);
+            assert(ntohl(paths[path_index].path.type) == FIB_API_PATH_TYPE_NORMAL);
+            assert(ntohl(paths[path_index].path.proto) == (mroute_expectation.is_ip6 ?
+                        FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4));
+            assert(ntohl(paths[path_index].path.rpf_id) == (uint32_t)~0);
+            ++path_index;
+        }
 
         if (mroute_expectation.with_local_path) {
-            assert(ntohl(paths[1].itf_flags) == MFIB_API_ITF_FLAG_FORWARD);
-            assert(ntohl(paths[1].path.sw_if_index) == (uint32_t)~0);
-            assert(ntohl(paths[1].path.type) == FIB_API_PATH_TYPE_LOCAL);
-            assert(ntohl(paths[1].path.proto) == (mroute_expectation.is_ip6 ?
+            assert(ntohl(paths[path_index].itf_flags) == MFIB_API_ITF_FLAG_FORWARD);
+            assert(ntohl(paths[path_index].path.sw_if_index) == (uint32_t)~0);
+            assert(ntohl(paths[path_index].path.type) == FIB_API_PATH_TYPE_LOCAL);
+            assert(ntohl(paths[path_index].path.proto) == (mroute_expectation.is_ip6 ?
                         FIB_API_PATH_NH_PROTO_IP6 : FIB_API_PATH_NH_PROTO_IP4));
-            assert(ntohl(paths[1].path.rpf_id) == (uint32_t)~0);
+            assert(ntohl(paths[path_index].path.rpf_id) == (uint32_t)~0);
         }
 
         mroute_expectation.seen = 1;
@@ -219,11 +225,12 @@ static int test_subinterface_cache(void)
         0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
     };
 
-#define EXPECT_MROUTE(ip6, add, local, table, address, length) do { \
+#define EXPECT_MROUTE(ip6, add, accept, local, table, address, length) do { \
         memset(&mroute_expectation, 0, sizeof(mroute_expectation)); \
         mroute_expectation.active = 1; \
         mroute_expectation.is_ip6 = (ip6); \
         mroute_expectation.is_add = (add); \
+        mroute_expectation.with_accept_path = (accept); \
         mroute_expectation.with_local_path = (local); \
         mroute_expectation.table_id = (table); \
         mroute_expectation.sw_if_index = 16; \
@@ -231,25 +238,34 @@ static int test_subinterface_cache(void)
         memcpy(mroute_expectation.group, (address), sizeof(address)); \
     } while (0)
 
-    EXPECT_MROUTE(false, true, true, 17, ospf4, 32);
+    EXPECT_MROUTE(false, true, true, true, 17, ospf4, 32);
     assert(ip4_mroute_local_add_del(17, ospf4, 32, "bobm16", true, true) == 0);
     assert(mroute_expectation.seen);
 
-    EXPECT_MROUTE(false, false, false, 17, ospf4, 32);
+    EXPECT_MROUTE(false, false, true, false, 17, ospf4, 32);
     assert(ip4_mroute_local_add_del(17, ospf4, 32, "bobm16", false, false) == 0);
     assert(mroute_expectation.seen);
 
-    EXPECT_MROUTE(true, true, false, 23, ospf6, 128);
+    EXPECT_MROUTE(true, true, true, false, 23, ospf6, 128);
     assert(ip6_mroute_local_add_del(23, ospf6, 128, "bobm16", false, true) == 0);
     assert(mroute_expectation.seen);
 
-    EXPECT_MROUTE(true, false, true, 23, ospf6, 128);
+    EXPECT_MROUTE(true, false, true, true, 23, ospf6, 128);
     assert(ip6_mroute_local_add_del(23, ospf6, 128, "bobm16", true, false) == 0);
+    assert(mroute_expectation.seen);
+
+    EXPECT_MROUTE(false, false, false, true, 17, ospf4, 32);
+    assert(ip4_mroute_local_add_del(17, ospf4, 32, NULL, true, false) == 0);
+    assert(mroute_expectation.seen);
+
+    EXPECT_MROUTE(true, false, false, true, 23, ospf6, 128);
+    assert(ip6_mroute_local_add_del(23, ospf6, 128, NULL, true, false) == 0);
     assert(mroute_expectation.seen);
 
 #undef EXPECT_MROUTE
 
     mroute_expectation.active = 0;
+    assert(ip4_mroute_local_add_del(17, ospf4, 32, NULL, false, false) == -EINVAL);
     assert(ip4_mroute_local_add_del(17, ospf4, 33, "bobm16", true, true) == -EINVAL);
     assert(ip6_mroute_local_add_del(23, ospf6, 129, "bobm16", true, true) == -EINVAL);
     assert(request_message == NULL);

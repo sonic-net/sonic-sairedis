@@ -2491,13 +2491,22 @@ void SwitchVpp::vpp_invalidate_ospf_rif_owners(
 {
     SWSS_LOG_ENTER();
 
-    auto invalidate = [&hwif](OspfMrouteOwners &owners)
+    auto invalidate = [this, &hwif](OspfMrouteOwners &owners,
+            OspfDirtyGroups &dirty, OspfPendingLocalGroups &pending,
+            bool is_ipv6)
     {
+        std::set<uint32_t> affected_tables;
+
         for (auto table = owners.begin(); table != owners.end();)
         {
             const bool erased = table->second.erase(hwif) != 0;
 
-            if (erased && table->second.empty())
+            if (erased)
+            {
+                affected_tables.insert(table->first);
+            }
+
+            if (table->second.empty())
             {
                 table = owners.erase(table);
             }
@@ -2506,10 +2515,40 @@ void SwitchVpp::vpp_invalidate_ospf_rif_owners(
                 ++table;
             }
         }
+
+        for (auto entry = dirty.begin(); entry != dirty.end();)
+        {
+            if (entry->first.second == hwif)
+            {
+                affected_tables.insert(entry->first.first);
+                entry = dirty.erase(entry);
+            }
+            else
+            {
+                ++entry;
+            }
+        }
+
+        for (uint32_t table_id : affected_tables)
+        {
+            if (owners.count(table_id) == 0)
+            {
+                pending[table_id].insert(0);
+                pending[table_id].insert(1);
+            }
+        }
+
+        if (vpp_cleanup_ospf_pending_local_paths(is_ipv6) != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Deferred OSPFv%d local-path cleanup after deleting %s",
+                    is_ipv6 ? 3 : 2, hwif.c_str());
+        }
     };
 
-    invalidate(m_ospf4_mroute_ifaces);
-    invalidate(m_ospf6_mroute_ifaces);
+    invalidate(m_ospf4_mroute_ifaces, m_ospf4_dirty_groups,
+            m_ospf4_pending_local_groups, false);
+    invalidate(m_ospf6_mroute_ifaces, m_ospf6_dirty_groups,
+            m_ospf6_pending_local_groups, true);
 }
 
 sai_status_t SwitchVpp::vpp_create_router_interface(

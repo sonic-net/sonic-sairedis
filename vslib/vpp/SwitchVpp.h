@@ -1521,9 +1521,18 @@ namespace saivs
             sai_status_t vpp_remove_ospf_rif_routes(
                     _In_ const std::string &hwif);
 
-            // An owned interface deletion removes its MFIB paths in VPP even
-            // when an earlier explicit route undo failed. Forget only that
-            // interface's ownership so a replacement RIF reprograms it.
+            // Repair groups left inconsistent when a best-effort rollback
+            // failed, and drain table-local paths that outlived their last
+            // interface owner.
+            sai_status_t vpp_repair_ospf_dirty_state(
+                    _In_ bool is_ipv6);
+
+            sai_status_t vpp_cleanup_ospf_pending_local_paths(
+                    _In_ bool is_ipv6);
+
+            // Interface deletion removes its Accept paths in VPP. Forget the
+            // interface owner and independently clean any table-local paths
+            // that can survive after the last owner disappears.
             void vpp_invalidate_ospf_rif_owners(
                     _In_ const std::string &hwif);
 
@@ -1543,8 +1552,15 @@ namespace saivs
             // groups transition together; the first owner installs each
             // group's local path and the last removes it.
             using OspfMrouteOwners = std::map<uint32_t, std::set<std::string>>;
+            using OspfDirtyGroups = std::map<
+                std::pair<uint32_t, std::string>, std::set<size_t>>;
+            using OspfPendingLocalGroups = std::map<uint32_t, std::set<size_t>>;
             OspfMrouteOwners m_ospf4_mroute_ifaces;
             OspfMrouteOwners m_ospf6_mroute_ifaces;
+            OspfDirtyGroups m_ospf4_dirty_groups;
+            OspfDirtyGroups m_ospf6_dirty_groups;
+            OspfPendingLocalGroups m_ospf4_pending_local_groups;
+            OspfPendingLocalGroups m_ospf6_pending_local_groups;
 
 
         protected: // VPP
