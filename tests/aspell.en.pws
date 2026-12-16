@@ -209,6 +209,8 @@ github
 gSwitchId
 hardcoded
 hasEqualAttribute
+hdel
+hiredis
 hostif
 hpp
 htonl
@@ -355,6 +357,7 @@ str
 struct
 structs
 structure
+subnet
 subport
 suppressions
 sw

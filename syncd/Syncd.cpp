@@ -190,8 +190,8 @@ Syncd::Syncd(
 
     // we need STATE_DB ASIC_DB and COUNTERS_DB
 
-    m_dbAsic = std::make_shared<swss::DBConnector>(m_contextConfig->m_dbAsic, 0);
-    m_dbState = std::make_shared<swss::DBConnector>("STATE_DB", 0);
+    m_dbAsic = std::make_shared<swss::DBConnector>(m_contextConfig->m_dbAsic, 0, false, "", true);
+    m_dbState = std::make_shared<swss::DBConnector>("STATE_DB", 0, false, "", true);
     m_dampingCounterTable = std::make_shared<swss::Table>(m_dbState.get(), "LINK_EVENT_DAMPING_STATS");
     m_mdioIpcServer = std::make_shared<MdioIpcServer>(m_vendorSai, m_commandLineOptions->m_globalContext);
 
@@ -278,7 +278,7 @@ Syncd::Syncd(
     m_restartQuery = std::make_shared<swss::NotificationConsumer>(m_dbAsic.get(), SYNCD_NOTIFICATION_CHANNEL_RESTARTQUERY_PER_DB(m_contextConfig->m_dbAsic));
 
     // TODO to be moved to ASIC_DB
-    m_dbFlexCounter = std::make_shared<swss::DBConnector>(m_contextConfig->m_dbFlex, 0);
+    m_dbFlexCounter = std::make_shared<swss::DBConnector>(m_contextConfig->m_dbFlex, 0, false, "", true);
     m_flexCounter = std::make_shared<swss::ConsumerTable>(m_dbFlexCounter.get(), FLEX_COUNTER_TABLE);
     m_flexCounterGroup = std::make_shared<swss::ConsumerTable>(m_dbFlexCounter.get(), FLEX_COUNTER_GROUP_TABLE);
     m_flexCounterTable = std::make_shared<swss::Table>(m_dbFlexCounter.get(), FLEX_COUNTER_TABLE);
@@ -302,7 +302,8 @@ Syncd::Syncd(
             m_vendorSai,
             m_contextConfig->m_dbCounters,
             m_commandLineOptions->m_supportingBulkCounterGroups,
-            m_translator);
+            m_translator,
+            true);
 
     m_processor->m_translator = m_translator; // TODO as param
 
@@ -3606,13 +3607,32 @@ sai_status_t Syncd::processBulkOidRemove(
      * remove all related objects from REDIS DB and also from existing
      * object references since at this point they are no longer valid
      */
+    std::vector<sai_object_id_t> removedRids;
+    std::vector<sai_object_id_t> removedVids;
+
+    removedRids.reserve(object_count);
+    removedVids.reserve(object_count);
+
+    for (size_t idx = 0; idx < object_count; idx++)
+    {
+        if (statuses[idx] == SAI_STATUS_SUCCESS)
+        {
+            removedRids.push_back(objectRids[idx]);
+            removedVids.push_back(objectVids[idx]);
+        }
+    }
+
+    m_translator->eraseRidsAndVids(removedRids.size(), removedRids.data(), removedVids.data());
+
+    // the maps of all removed objects are erased before the clean up below,
+    // which looks up only the queues, scheduler groups and ingress priority
+    // groups of a removed port (postPortRemove), never the removed objects
+
     sai_object_id_t switchVid;
     for (size_t idx = 0; idx < object_count; idx++)
     {
         if (statuses[idx] == SAI_STATUS_SUCCESS)
         {
-            m_translator->eraseRidAndVid(objectRids[idx], objectVids[idx]);
-
             switchVid = VidManager::switchIdQuery(objectVids[idx]);
 
             if (m_switches.at(switchVid)->isDiscoveredRid(objectRids[idx]))
@@ -6623,7 +6643,7 @@ void Syncd::setSaiApiLogLevel()
         swss::Logger::linkToDb(
                 sai_metadata_enum_sai_api_t.valuesnames[idx],
                 std::bind(&Syncd::saiLoglevelNotify, this, _1, _2),
-                sai_serialize_log_level(SAI_LOG_LEVEL_NOTICE));
+                sai_serialize_log_level(SAI_LOG_LEVEL_NOTICE), true);
     }
 }
 
