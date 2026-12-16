@@ -146,8 +146,8 @@ class SwitchVppAclFeaturesTest : public SwitchVppAclTest
             return nextHop;
         }
 
-        // The attributes of a tunnel-terminated entry matching dst, redirected
-        // to nextHop
+        // The attributes of a tunnel-terminated entry matching the destination
+        // field given, redirected to nextHop
         static std::vector<sai_attribute_t> tuntermAttrs(
                 const sai_attribute_t& dst,
                 sai_object_id_t nextHop)
@@ -896,4 +896,114 @@ TEST_F(SwitchVppAclTuntermTest, DeleteVppRejectsKeepsTheEntryAndTheIndex)
     EXPECT_EQ(1u, vppMock().tuntermAcls.count(index));
     EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
     EXPECT_EQ(std::list<sai_object_id_t>{ entry }, entriesOf(table));
+}
+
+static const char * const SECOND_PORT_HWIF = "Ethernet4";
+
+TEST_F(SwitchVppAclTuntermTest, FirstEntryInABoundTableBindsItToEachPort)
+{
+    auto table = createTable();
+    auto group = bindTable(table, m_port);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(addPort(SECOND_PORT_HWIF), group));
+
+    tuntermEntry(table, m_nextHop);
+
+    EXPECT_EQ((std::set<std::string>{ ACL_PORT_HWIF, SECOND_PORT_HWIF }),
+            vppMock().tuntermBinds[tuntermIndex(table)]);
+}
+
+TEST_F(SwitchVppAclTuntermTest, BindingAndUnbindingTheTableBindsAndUnbindsItsTuntermAcl)
+{
+    auto table = createTable();
+
+    tuntermEntry(table, m_nextHop);
+
+    auto index = tuntermIndex(table);
+
+    EXPECT_TRUE(vppMock().tuntermBinds[index].empty());
+
+    bindTable(table, m_port);
+
+    EXPECT_EQ(std::set<std::string>{ ACL_PORT_HWIF }, vppMock().tuntermBinds[index]);
+    EXPECT_TRUE(m_sw->m_acl_tunterm_pending.empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(m_port, SAI_NULL_OBJECT_ID));
+
+    EXPECT_TRUE(vppMock().tuntermBinds[index].empty());
+    // the bind, then the unbind
+    EXPECT_EQ(2u, callCount("vpp_tunterm_acl_interface_add_del", ACL_PORT_HWIF));
+    EXPECT_TRUE(m_sw->m_acl_tunterm_pending.empty());
+}
+
+TEST_F(SwitchVppAclTuntermTest, RemovingTheLastEntryUnbindsEachPortBeforeTheDelete)
+{
+    auto table = createTable();
+    auto group = bindTable(table, m_port);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindGroup(addPort(SECOND_PORT_HWIF), group));
+
+    auto entry = tuntermEntry(table, m_nextHop);
+    auto index = tuntermIndex(table);
+    auto first = vppMock().calls.size();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    std::vector<std::string> tunterm;
+
+    for (auto i = first; i < vppMock().calls.size(); i++)
+    {
+        const auto& call = vppMock().calls[i];
+
+        if (call.api == "vpp_tunterm_acl_interface_add_del")
+        {
+            EXPECT_FALSE(call.flag);
+            EXPECT_EQ(index, call.id);
+            tunterm.push_back(call.name);
+        }
+        else if (call.api == "vpp_tunterm_acl_del")
+        {
+            EXPECT_EQ(index, call.id);
+            tunterm.push_back("delete");
+        }
+    }
+
+    EXPECT_EQ((std::vector<std::string>{ ACL_PORT_HWIF, SECOND_PORT_HWIF, "delete" }), tunterm);
+    EXPECT_EQ(~0u, tuntermIndex(table));
+}
+
+TEST_F(SwitchVppAclTuntermTest, UnbindVppRejectsKeepsTheTuntermAcl)
+{
+    auto table = createTable();
+
+    bindTable(table, m_port);
+
+    auto entry = tuntermEntry(table, m_nextHop);
+    auto index = tuntermIndex(table);
+
+    vppMock().tuntermBindFailures.insert(std::make_tuple(index, std::string(ACL_PORT_HWIF), false));
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    EXPECT_TRUE(vppMock().tuntermDels.empty());
+    EXPECT_EQ(index, tuntermIndex(table));
+    EXPECT_TRUE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+}
+
+TEST_F(SwitchVppAclTuntermTest, BindVppRejectsFailsTheFirstEntry)
+{
+    auto table = createTable();
+
+    bindTable(table, m_port);
+
+    auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    vppMock().tuntermBindFailures.insert(
+            std::make_tuple(vppMock().nextTuntermIndex, std::string(ACL_PORT_HWIF), true));
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createEntry(entry, table, 10, tuntermAttrs(
+                    ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "10.1.0.0", "255.255.0.0"), m_nextHop)));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+    EXPECT_TRUE(entriesOf(table).empty());
 }
