@@ -65,7 +65,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				TestSwitchVppIpIp.cpp \
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
-				SwitchVppAclTest.h TestSwitchVppAcl.cpp \
+				SwitchVppAclTest.h TestSwitchVppAcl.cpp TestSwitchVppAclFeatures.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
 				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
