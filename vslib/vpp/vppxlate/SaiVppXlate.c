@@ -4358,8 +4358,13 @@ static int ip_mroute_local_add_del (uint32_t table_id, const uint8_t *grp, uint8
 
     ret = vpp_normalize_ret(ret, !is_add, __func__);
 
-    if (ret) { SAIVPP_ERROR("%s failed(%d) table %u accept %s is_add %d", __func__, ret, table_id, accept_hwif ? accept_hwif : "none", is_add); }
-    else { SAIVPP_INFO("%s table %u accept %s is_add %d", __func__, table_id, accept_hwif ? accept_hwif : "none", is_add); }
+    if (with_accept_path && accept_hwif == NULL) {
+        if (ret) { SAIVPP_ERROR("%s failed(%d) table %u accept_sw_if_index %u is_add %d", __func__, ret, table_id, sw_if_index, is_add); }
+        else { SAIVPP_INFO("%s table %u accept_sw_if_index %u is_add %d", __func__, table_id, sw_if_index, is_add); }
+    } else {
+        if (ret) { SAIVPP_ERROR("%s failed(%d) table %u accept %s is_add %d", __func__, ret, table_id, accept_hwif ? accept_hwif : "none", is_add); }
+        else { SAIVPP_INFO("%s table %u accept %s is_add %d", __func__, table_id, accept_hwif ? accept_hwif : "none", is_add); }
+    }
 
     VPP_UNLOCK();
 

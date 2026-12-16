@@ -411,6 +411,8 @@ int __wrap_ip4_mroute_local_add_del(uint32_t table_id, const uint8_t grp[4], uin
     }
     if (with_local_path)
     {
+        // Production normalizes VPP's no-such-entry result on delete, so
+        // removing an already absent table-local Forward path is idempotent.
         g_ip4LocalForwardMroutes.erase(forward);
     }
     return 0;
@@ -3744,7 +3746,7 @@ TEST_F(SwitchVppOspfTrap, FailedTrapActivationIsRepairedBeforeRifOwnerCheck)
 
     // The first group is added, the second fails, and undoing the first also
     // fails. Trap creation has no confirmed owner, but the dirty group still
-    // has to be removed before RIF teardown is allowed past its owner lookup.
+    // has to be removed before RIF removal is allowed past its owner lookup.
     g_ospfMrouteResults = {0, -1, -1};
     EXPECT_EQ(SAI_STATUS_FAILURE, createOspfTrap(trap));
     EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
@@ -3761,6 +3763,18 @@ TEST_F(SwitchVppOspfTrap, FailedTrapActivationIsRepairedBeforeRifOwnerCheck)
     expectIpv4(rif, 47, true, true);
     removeTrap(trap);
     expectNoOspfRoutes();
+}
+
+TEST_F(SwitchVppOspfTrap, MissingDeletedInterfaceIndexDoesNotPoisonPendingCleanup)
+{
+    const std::string hwif = "ospf-missing-deleted-index";
+    m_sw->m_ospf4_mroute_ifaces[47].insert(hwif);
+
+    m_sw->vpp_invalidate_ospf_rif_owners(hwif, ~0u);
+
+    EXPECT_TRUE(m_sw->m_ospf4_mroute_ifaces.empty());
+    EXPECT_TRUE(m_sw->m_ospf4_pending_accept_groups.empty());
+    EXPECT_TRUE(m_sw->m_ospf4_pending_local_groups.empty());
 }
 
 TEST_F(SwitchVppOspfTrap, FailedOwnedRifRollbackCannotSuppressReplacementProgramming)

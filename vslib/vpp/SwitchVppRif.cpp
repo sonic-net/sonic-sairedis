@@ -2538,10 +2538,20 @@ void SwitchVpp::vpp_invalidate_ospf_rif_owners(
             }
         }
 
+        if (deleted_sw_if_index == ~0u && !affected_tables.empty())
+        {
+            SWSS_LOG_WARN("Cannot clean OSPFv%d Accept paths for deleted %s: "
+                    "sw_if_index lookup failed",
+                    is_ipv6 ? 3 : 2, hwif.c_str());
+        }
+
         for (uint32_t table_id : affected_tables)
         {
-            pending_accept[{table_id, deleted_sw_if_index}].insert(0);
-            pending_accept[{table_id, deleted_sw_if_index}].insert(1);
+            if (deleted_sw_if_index != ~0u)
+            {
+                pending_accept[{table_id, deleted_sw_if_index}].insert(0);
+                pending_accept[{table_id, deleted_sw_if_index}].insert(1);
+            }
 
             if (owners.count(table_id) == 0)
             {
