@@ -23,6 +23,20 @@ struct VppCall
     bool flag;
 };
 
+/**
+ * @brief One vpp_sonic_ext_subnet_decap_add_del() call, its prefixes as text
+ * ("192.168.0.0/24").
+ */
+struct VppSubnetDecapCall
+{
+    bool isAdd;
+    uint32_t vrfId;
+    std::string dst;
+    std::string src;
+    uint32_t swIfIndex;
+    uint8_t flags;
+};
+
 struct VppRouteCall
 {
     bool isAdd;
@@ -107,6 +121,28 @@ struct VppClassifySession
     uint32_t table_index;
     uint32_t hit_next_index;
     std::vector<uint8_t> match;
+};
+
+struct VppL2ClassifyBinding
+{
+    uint32_t swIfIndex;
+    std::array<uint32_t, 3> tables;
+    bool isInput;
+};
+
+struct VppIpv4NeighborCall
+{
+    uint32_t swIfIndex;
+    std::array<uint8_t, 6> mac;
+    bool noFibEntry;
+    bool isAdd;
+};
+
+struct VppVxlanTunnelCall
+{
+    vpp_vxlan_tunnel_t request;
+    uint32_t swIfIndex;
+    bool isAdd;
 };
 
 struct VppAclListResult
@@ -204,6 +240,9 @@ struct VppMock
     std::map<std::string, uint32_t> nodeNexts;
     uint32_t nextClassifyTable = 0;
     std::vector<VppClassifySession> classifySessions;
+    std::vector<VppL2ClassifyBinding> l2ClassifyBindings;
+    std::vector<VppIpv4NeighborCall> ipv4NeighborCalls;
+    std::vector<VppVxlanTunnelCall> vxlanCalls;
 
     // Semantic trap rows supplied by sonic_ext_copp.api.
     int coppNeighborMissBindResult = 0;
@@ -288,12 +327,22 @@ struct VppMock
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+    uint32_t findByIpSwIfIndex = 1;
+    int setUnnumberedResult = 0;
     // Encap TTL of the interfaces that have one, by name
     std::map<std::string, uint8_t> encapTtls;
     // The interfaces VPP fails to set an encap TTL on, with that TTL
     std::set<std::pair<std::string, int>> encapTtlFailures;
     // tunnel_encap_decap_flags of the IP-in-IP tunnels, by name
     std::map<std::string, uint8_t> ipipFlags;
+    // Whether VPP has the sonic_ext subnet decap API
+    bool subnetDecapSupported = true;
+    std::vector<VppSubnetDecapCall> subnetDecapCalls;
+    // Subnet decap entries VPP holds, by table, destination and source prefix
+    // ("0 192.168.0.0/21 20.20.20.0/24"): tunnel sw_if_index and flags
+    std::map<std::string, std::pair<uint32_t, uint8_t>> subnetDecaps;
+    // Entries, by the same key, VPP fails to add
+    std::set<std::string> subnetDecapFailures;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;
