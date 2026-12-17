@@ -774,6 +774,94 @@ TEST_F(SwitchVppMACsecTest, disableFlowDestroysRetiredEgressSa)
     EXPECT_TRUE(m_sw->m_vppMacsecRetiredEgressSas.empty());
 }
 
+TEST_F(SwitchVppMACsecTest, disableThenRemoveLastSaThenDisableDestroysRetiredSa)
+{
+    createMacsecPort(m_port, SAI_MACSEC_DIRECTION_EGRESS);
+    auto flow = createMacsecFlow(SAI_MACSEC_DIRECTION_EGRESS);
+    auto sc = createMacsecSc(flow, SAI_MACSEC_DIRECTION_EGRESS);
+    auto sa = createMacsecSa(sc, SAI_MACSEC_DIRECTION_EGRESS, 0);
+
+    auto table = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ACL_TABLE, m_switchId);
+    auto entry = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ACL_ENTRY, m_switchId);
+
+    sai_attribute_t tattr = {};
+
+    tattr.id = SAI_ACL_TABLE_ATTR_ACL_STAGE;
+    tattr.value.s32 = SAI_ACL_STAGE_EGRESS_MACSEC;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              m_sw->create_internal(SAI_OBJECT_TYPE_ACL_TABLE,
+                                    sai_serialize_object_id(table),
+                                    m_switchId, 1, &tattr));
+
+    sai_attribute_t eattrs[2] = {};
+
+    eattrs[0].id = SAI_ACL_ENTRY_ATTR_TABLE_ID;
+    eattrs[0].value.oid = table;
+    eattrs[1].id = SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW;
+    eattrs[1].value.aclaction.enable = true;
+    eattrs[1].value.aclaction.parameter.oid = flow;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              m_sw->create_internal(SAI_OBJECT_TYPE_ACL_ENTRY,
+                                    sai_serialize_object_id(entry),
+                                    m_switchId, 2, eattrs));
+
+    sai_attribute_t seta = {};
+
+    seta.id = SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW;
+    seta.value.aclaction.enable = false;
+    seta.value.aclaction.parameter.oid = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              m_sw->set(SAI_OBJECT_TYPE_ACL_ENTRY, sai_serialize_object_id(entry), &seta));
+    EXPECT_TRUE(m_sw->m_vppMacsecRetiredEgressSas.empty());
+
+    size_t dels = 0;
+
+    for (auto &c : vppMock().macsecSaCalls)
+    {
+        if (!c.is_add)
+        {
+            dels++;
+        }
+    }
+
+    EXPECT_EQ(0u, dels);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              m_sw->remove(SAI_OBJECT_TYPE_MACSEC_SA, sai_serialize_object_id(sa)));
+    EXPECT_EQ(1u, m_sw->m_vppMacsecRetiredEgressSas.size());
+
+    dels = 0;
+
+    for (auto &c : vppMock().macsecSaCalls)
+    {
+        if (!c.is_add)
+        {
+            dels++;
+        }
+    }
+
+    EXPECT_EQ(0u, dels);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              m_sw->set(SAI_OBJECT_TYPE_ACL_ENTRY, sai_serialize_object_id(entry), &seta));
+
+    dels = 0;
+
+    for (auto &c : vppMock().macsecSaCalls)
+    {
+        if (!c.is_add)
+        {
+            dels++;
+        }
+    }
+
+    EXPECT_EQ(1u, dels);
+    EXPECT_TRUE(m_sw->m_vppMacsecRetiredEgressSas.empty());
+}
+
 TEST_F(SwitchVppMACsecTest, setScReplayUpdatesPort)
 {
     createMacsecPort(m_port, SAI_MACSEC_DIRECTION_INGRESS);

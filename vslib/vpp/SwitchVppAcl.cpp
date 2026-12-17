@@ -2088,6 +2088,15 @@ sai_status_t SwitchVpp::createAclEntry(
     }
 
     if (isMacsecAclTable(tbl_oid)) {
+        const sai_attribute_t *flow_attr = sai_metadata_get_attr_by_id(
+                SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW, attr_count, attr_list);
+
+        if (flow_attr && flow_attr->value.aclaction.enable
+                && flow_attr->value.aclaction.parameter.oid != SAI_NULL_OBJECT_ID)
+        {
+            m_vppMacsecAclFlowByEntry[object_id] = flow_attr->value.aclaction.parameter.oid;
+        }
+
         return SAI_STATUS_SUCCESS;
     }
 
@@ -2134,6 +2143,7 @@ sai_status_t SwitchVpp::removeAclEntry(
     }
 
     if (isMacsecAclTable(tbl_oid)) {
+        m_vppMacsecAclFlowByEntry.erase(entry_oid);
         remove_internal(SAI_OBJECT_TYPE_ACL_ENTRY, serializedObjectId);
         return SAI_STATUS_SUCCESS;
     }

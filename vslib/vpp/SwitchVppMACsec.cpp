@@ -1120,12 +1120,26 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
     }
 
     sai_object_id_t flow_id = attr->value.aclaction.parameter.oid;
+    auto sid = sai_serialize_object_id(entry_id);
+
+    if (attr->value.aclaction.enable)
+    {
+        sai_status_t status = set_internal(SAI_OBJECT_TYPE_ACL_ENTRY, sid, attr);
+
+        if (status == SAI_STATUS_SUCCESS && flow_id != SAI_NULL_OBJECT_ID)
+        {
+            m_vppMacsecAclFlowByEntry[entry_id] = flow_id;
+        }
+
+        return status;
+    }
 
     /*
-     * A redis "disabled" SET omits the FLOW oid. Read it from the entry
-     * before set_internal overwrites ACTION_MACSEC_FLOW.
+     * A redis "disabled" SET omits the FLOW oid and overwrites the stored
+     * ACTION_MACSEC_FLOW. Recover from the entry while it is still enabled,
+     * else from the last enable on this entry.
      */
-    if (!attr->value.aclaction.enable && flow_id == SAI_NULL_OBJECT_ID)
+    if (flow_id == SAI_NULL_OBJECT_ID)
     {
         sai_attribute_t prev = {};
 
@@ -1138,10 +1152,23 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
         }
     }
 
-    auto sid = sai_serialize_object_id(entry_id);
+    if (flow_id == SAI_NULL_OBJECT_ID)
+    {
+        auto remembered = m_vppMacsecAclFlowByEntry.find(entry_id);
+
+        if (remembered != m_vppMacsecAclFlowByEntry.end())
+        {
+            flow_id = remembered->second;
+        }
+    }
+    else
+    {
+        m_vppMacsecAclFlowByEntry[entry_id] = flow_id;
+    }
+
     sai_status_t status = set_internal(SAI_OBJECT_TYPE_ACL_ENTRY, sid, attr);
 
-    if (status != SAI_STATUS_SUCCESS || attr->value.aclaction.enable)
+    if (status != SAI_STATUS_SUCCESS)
     {
         return status;
     }
@@ -1184,5 +1211,6 @@ sai_status_t SwitchVpp::setAclEntryMACsecFlowActive(
     }
 
     dropRetiredVppMacsecEgressSa(sw_if_index, direction, 0);
+    m_vppMacsecAclFlowByEntry.erase(entry_id);
     return status;
 }

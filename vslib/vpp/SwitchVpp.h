@@ -2550,6 +2550,9 @@ namespace saivs
             // (setEncodingAN). Keep the VPP SA as encoding until the replacement
             // is programmed, then destroy it. Key is (sw_if_index, direction, sci).
             std::map<std::tuple<uint32_t, uint8_t, uint64_t>, VppMacsecSaState> m_vppMacsecRetiredEgressSas;
+            // FLOW oid last enabled on this ACL entry. A redis "disabled" SET
+            // overwrites ACTION_MACSEC_FLOW, so a later disable still needs it.
+            std::map<sai_object_id_t, sai_object_id_t> m_vppMacsecAclFlowByEntry;
 
             void destroyVppMacsecSa(
                     _In_ const VppMacsecSaState &sa);
