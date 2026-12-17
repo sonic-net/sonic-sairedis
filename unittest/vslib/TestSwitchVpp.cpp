@@ -44,6 +44,7 @@ namespace
         uint32_t skip;
         uint32_t match;
         uint32_t next_table;
+        uint32_t miss_next;
         std::vector<uint8_t> mask;
         std::map<std::vector<uint8_t>, uint32_t> sessions; // masked key -> hit next
     };
@@ -204,6 +205,7 @@ int __wrap_vpp_classify_table_create(uint32_t nbuckets, uint32_t memory_size,
     t.skip = skip_n_vectors;
     t.match = match_n_vectors;
     t.next_table = next_table_index;
+    t.miss_next = miss_next_index;
     t.mask.assign(mask, mask + mask_len);
 
     *new_table_index = g_nextTableIndex++;
@@ -435,6 +437,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
         g_vxlanTunnelDecapAny[*sw_if_index] = tunnel->decap_any;
     }
 
+    vppMock().vxlanCalls.push_back({*tunnel, *sw_if_index, is_add});
     vppMock().calls.push_back({"vpp_vxlan_tunnel_add_del", "", tunnel->vni, is_add ? *sw_if_index : 0, is_add});
     return 0;
 }
@@ -4453,7 +4456,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
             tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
             tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
-            tattrs[1].value.ipaddr = ipv4("10.0.0.1");
+            tattrs[1].value.ipaddr = ipv4(m_localVtep);
             tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
             tattrs[2].value.objlist.count = 1;
             tattrs[2].value.objlist.list = &m_encapMap;
@@ -4597,7 +4600,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             attrs[0].id = SAI_NEXT_HOP_ATTR_TYPE;
             attrs[0].value.s32 = SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP;
             attrs[1].id = SAI_NEXT_HOP_ATTR_IP;
-            attrs[1].value.ipaddr = ipv4("10.0.0.2");
+            attrs[1].value.ipaddr = ipv4(m_remoteVtep);
             attrs[2].id = SAI_NEXT_HOP_ATTR_TUNNEL_ID;
             attrs[2].value.oid = m_tunnel;
 
@@ -4660,6 +4663,8 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
 
         static constexpr uint8_t SWITCH_MAC[6] = { 0x22, 0xfd, 0xe1, 0x99, 0x49, 0x9e };
 
+        const char* m_localVtep = "10.0.0.1";
+        const char* m_remoteVtep = "10.0.0.2";
         sai_object_id_t m_vrA = SAI_NULL_OBJECT_ID;
         sai_object_id_t m_vrB = SAI_NULL_OBJECT_ID;
         sai_object_id_t m_encapMap = SAI_NULL_OBJECT_ID;
@@ -4668,6 +4673,228 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
 };
 
 constexpr uint8_t SwitchVppTunnelNexthop::SWITCH_MAC[6];
+
+class SwitchVppVxlanTest : public SwitchVppTunnelNexthop
+{
+    protected:
+
+        void SetUp() override
+        {
+            m_localVtep = "192.0.2.71";
+            m_remoteVtep = "198.51.100.72";
+            SwitchVppTunnelNexthop::SetUp();
+        }
+
+        void createStaticTerm(sai_object_id_t& term)
+        {
+            SWSS_LOG_ENTER();
+
+            const uint16_t vlanId = 905;
+            const auto vlan = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN, m_switchId);
+            sai_attribute_t vlanAttr{};
+            vlanAttr.id = SAI_VLAN_ATTR_VLAN_ID;
+            vlanAttr.value.u16 = vlanId;
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create_internal(
+                    SAI_OBJECT_TYPE_VLAN, sai_serialize_object_id(vlan), m_switchId, 1, &vlanAttr));
+
+            auto map = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+            const auto entry = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, m_switchId);
+            sai_attribute_t mapAttrs[4]{};
+            mapAttrs[0].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
+            mapAttrs[0].value.s32 = SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID;
+            mapAttrs[1].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
+            mapAttrs[1].value.oid = map;
+            mapAttrs[2].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY;
+            mapAttrs[2].value.u32 = 1905;
+            mapAttrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_VALUE;
+            mapAttrs[3].value.u16 = vlanId;
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
+                    SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry), m_switchId, 4, mapAttrs));
+
+            const auto tunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+            sai_attribute_t tunnelAttrs[3]{};
+            tunnelAttrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+            tunnelAttrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+            tunnelAttrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+            tunnelAttrs[1].value.ipaddr = ipv4(m_localVtep);
+            tunnelAttrs[2].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+            tunnelAttrs[2].value.objlist = {1, &map};
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(
+                    SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(tunnel), m_switchId, 3, tunnelAttrs));
+
+            term = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, m_switchId);
+            sai_attribute_t termAttrs[6]{};
+            termAttrs[0].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TYPE;
+            termAttrs[0].value.s32 = SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2P;
+            termAttrs[1].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_VR_ID;
+            termAttrs[1].value.oid = m_defaultVr;
+            termAttrs[2].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TUNNEL_TYPE;
+            termAttrs[2].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+            termAttrs[3].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_ACTION_TUNNEL_ID;
+            termAttrs[3].value.oid = tunnel;
+            termAttrs[4].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP;
+            termAttrs[4].value.ipaddr = ipv4(m_localVtep);
+            termAttrs[5].id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP;
+            termAttrs[5].value.ipaddr = ipv4(m_remoteVtep);
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY,
+                    sai_serialize_object_id(term), m_switchId, 6, termAttrs));
+        }
+};
+
+TEST_F(SwitchVppVxlanTest, L3NextHopCreatesAndRemovesTunnelAndDecapBvi)
+{
+    sai_object_id_t nextHop;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nextHop));
+    const auto& tunnels = vppMock().vxlanCalls;
+    ASSERT_EQ(1u, tunnels.size());
+    const uint32_t swIfIndex = tunnels.front().swIfIndex;
+    auto bvis = vppCallsTo("create_bvi_interface");
+    ASSERT_EQ(1u, bvis.size());
+    const uint32_t bridgeDomain = bvis.front().id;
+    const auto bvi = "bvi" + std::to_string(bridgeDomain);
+    const auto binds = bindsOf(bvi);
+    ASSERT_EQ(2u, binds.size());
+    EXPECT_EQ(tableOf(m_vrB), binds[0].id);
+    EXPECT_EQ(tableOf(m_vrB), binds[1].id);
+    EXPECT_FALSE(binds[0].flag);
+    EXPECT_TRUE(binds[1].flag);
+
+    const auto key = sai_serialize_object_id(nextHop);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, key));
+    EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP, key));
+    ASSERT_EQ(2u, tunnels.size());
+    EXPECT_TRUE(tunnels.front().isAdd);
+    EXPECT_FALSE(tunnels.back().isAdd);
+    for (const auto& call : tunnels)
+    {
+        EXPECT_EQ(swIfIndex, call.swIfIndex);
+        EXPECT_EQ(2000u, call.request.vni);
+        EXPECT_TRUE(call.request.decap_any);
+        ASSERT_EQ(AF_INET, call.request.src_address.sa_family);
+        ASSERT_EQ(AF_INET, call.request.dst_address.sa_family);
+        EXPECT_EQ(ipv4(m_localVtep).addr.ip4, call.request.src_address.addr.ip4.sin_addr.s_addr);
+        EXPECT_EQ(ipv4(m_remoteVtep).addr.ip4, call.request.dst_address.addr.ip4.sin_addr.s_addr);
+        EXPECT_EQ(4789u, call.request.src_port);
+        EXPECT_EQ(4789u, call.request.dst_port);
+    }
+
+    const auto bridgeCalls = vppCallsTo("set_sw_interface_l2_bridge_shg_by_index", std::to_string(swIfIndex));
+    ASSERT_EQ(2u, bridgeCalls.size());
+    EXPECT_EQ(bridgeDomain, bridgeCalls[0].id);
+    EXPECT_EQ(bridgeDomain, bridgeCalls[1].id);
+    EXPECT_TRUE(bridgeCalls[0].flag);
+    EXPECT_FALSE(bridgeCalls[1].flag);
+    EXPECT_EQ(1u, vppCallsTo("delete_bvi_interface", bvi).size());
+    EXPECT_EQ(0u, vppMock().interfaces.count(bvi));
+    EXPECT_EQ(0u, vppMock().bdMembers.count(bridgeDomain));
+}
+
+TEST_F(SwitchVppVxlanTest, RouterMacProgramsTheInnerNeighborAndDecapBvi)
+{
+    const std::array<uint8_t, 6> routerMac = {0x02, 0x00, 0x00, 0x00, 0x71, 0x01};
+    sai_attribute_t attr{};
+    attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
+    std::copy(routerMac.begin(), routerMac.end(), attr.value.mac);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &attr));
+
+    sai_object_id_t nextHop;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nextHop));
+    const auto& tunnels = vppMock().vxlanCalls;
+    ASSERT_EQ(1u, tunnels.size());
+    const auto& neighbors = vppMock().ipv4NeighborCalls;
+    ASSERT_EQ(1u, neighbors.size());
+    EXPECT_EQ(tunnels.front().swIfIndex, neighbors.front().swIfIndex);
+    EXPECT_EQ(routerMac, neighbors.front().mac);
+    EXPECT_TRUE(neighbors.front().noFibEntry);
+    EXPECT_TRUE(neighbors.front().isAdd);
+    EXPECT_EQ(1u, vppCallsTo("create_bvi_interface", macStr(routerMac.data())).size());
+}
+
+TEST_F(SwitchVppVxlanTest, SwitchUdpPortIsUsedForEncapAndDecapTunnelRequests)
+{
+    const uint16_t port = 8472;
+    sai_attribute_t attr{};
+    attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    attr.value.u16 = port;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &attr));
+
+    sai_object_id_t decapEntry;
+    sai_object_id_t nextHop;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &decapEntry));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nextHop));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nextHop)));
+
+    const auto& tunnels = vppMock().vxlanCalls;
+    ASSERT_EQ(4u, tunnels.size());
+    for (const auto& call : tunnels)
+    {
+        EXPECT_EQ(port, call.request.src_port);
+        EXPECT_EQ(port, call.request.dst_port);
+    }
+}
+
+TEST_F(SwitchVppVxlanTest, SecondaryVtepSharesLocalReceiveUntilItsLastVniIsRemoved)
+{
+    vppMock().findByIpResult = -1;
+    sai_object_id_t firstEntry;
+    sai_object_id_t secondEntry;
+    const std::string prefix = std::string(m_localVtep) + "/32";
+    const auto route = std::make_pair(0u, prefix);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &firstEntry));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &secondEntry));
+    const auto& tunnels = vppMock().vxlanCalls;
+    ASSERT_EQ(2u, tunnels.size());
+    EXPECT_EQ(1000u, tunnels[0].request.vni);
+    EXPECT_EQ(2000u, tunnels[1].request.vni);
+    const auto adds = vppCallsTo("ip_route_add_del", prefix);
+    ASSERT_EQ(1u, adds.size());
+    EXPECT_TRUE(adds.front().flag);
+    EXPECT_EQ(0u, adds.front().id);
+    ASSERT_EQ(1u, g_ip4Routes.count(route));
+    EXPECT_EQ(VPP_NEXTHOP_LOCAL, g_ip4Routes.at(route));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(firstEntry)));
+    EXPECT_EQ(1u, vppCallsTo("ip_route_add_del", prefix).size());
+    ASSERT_EQ(1u, g_ip4Routes.count(route));
+    EXPECT_EQ(VPP_NEXTHOP_LOCAL, g_ip4Routes.at(route));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(secondEntry)));
+    const auto routes = vppCallsTo("ip_route_add_del", prefix);
+    ASSERT_EQ(2u, routes.size());
+    EXPECT_FALSE(routes.back().flag);
+    EXPECT_EQ(0u, routes.back().id);
+    EXPECT_EQ(0u, g_ip4Routes.count(route));
+}
+
+TEST_F(SwitchVppVxlanTest, StaticDecapTermBindsAndRemovesOutputDropTable)
+{
+    sai_object_id_t term;
+    ASSERT_NO_FATAL_FAILURE(createStaticTerm(term));
+    const auto& tunnels = vppMock().vxlanCalls;
+    ASSERT_EQ(1u, tunnels.size());
+    const uint32_t swIfIndex = tunnels.front().swIfIndex;
+    const auto& bindings = vppMock().l2ClassifyBindings;
+    ASSERT_EQ(1u, bindings.size());
+    const uint32_t table = bindings.front().tables[0];
+    EXPECT_EQ(swIfIndex, bindings.front().swIfIndex);
+    EXPECT_FALSE(bindings.front().isInput);
+    EXPECT_EQ((std::array<uint32_t, 3>{table, table, table}), bindings.front().tables);
+    ASSERT_EQ(1u, g_tables.count(table));
+    EXPECT_EQ(0u, g_tables.at(table).miss_next);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(
+            SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY, sai_serialize_object_id(term)));
+    ASSERT_EQ(2u, bindings.size());
+    EXPECT_EQ(swIfIndex, bindings.back().swIfIndex);
+    EXPECT_FALSE(bindings.back().isInput);
+    EXPECT_EQ((std::array<uint32_t, 3>{~0u, ~0u, ~0u}), bindings.back().tables);
+    EXPECT_EQ(0u, g_tables.count(table));
+    ASSERT_EQ(2u, tunnels.size());
+    EXPECT_FALSE(tunnels.back().isAdd);
+    EXPECT_EQ(swIfIndex, tunnels.back().swIfIndex);
+}
 
 /*
  * The decap term of an L3VNI needs the VPP table of the VNI's virtual router.
