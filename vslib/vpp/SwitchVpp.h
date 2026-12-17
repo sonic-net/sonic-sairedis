@@ -1498,6 +1498,89 @@ namespace saivs
             // installs the shared local Forward path and the last removes it.
             std::map<uint32_t, std::set<std::string>> m_dhcp6_mroute_ifaces;
 
+        protected: // Control-plane delivery: OSPF multicast
+
+            // Each family is active while at least one installed TRAP or COPY
+            // hostif trap owns it.
+            bool m_ospf4_trap_active = false;
+            bool m_ospf6_trap_active = false;
+
+            sai_status_t vpp_update_ospf_trap_action(
+                    _In_ bool is_ipv6);
+
+            sai_status_t vpp_set_ospf_trap_state(
+                    _In_ bool is_ipv6,
+                    _In_ bool active);
+
+            // Reconcile both OSPF groups on one RIF. table_id is used only
+            // when receive is true; removes use the recorded owner table.
+            sai_status_t vpp_set_ospf_rif_state(
+                    _In_ const std::string &hwif,
+                    _In_ uint32_t table_id,
+                    _In_ bool is_ipv6,
+                    _In_ bool receive);
+
+            sai_status_t vpp_create_ospf_rif_routes(
+                    _In_ const std::string &hwif,
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
+            sai_status_t vpp_remove_ospf_rif_routes(
+                    _In_ const std::string &hwif);
+
+            // Repair groups left inconsistent when a best-effort rollback
+            // failed, and drain table-local paths that outlived their last
+            // interface owner.
+            sai_status_t vpp_repair_ospf_dirty_state(
+                    _In_ bool is_ipv6);
+
+            sai_status_t vpp_reconcile_ospf_pending_state(
+                    _In_ bool is_ipv6);
+
+            sai_status_t vpp_cleanup_ospf_pending_accept_paths(
+                    _In_ bool is_ipv6);
+
+            sai_status_t vpp_cleanup_ospf_pending_local_paths(
+                    _In_ bool is_ipv6);
+
+            // Interface deletion can leave its Accept paths unresolved but
+            // still keyed by the old sw_if_index. Preserve exact-index and
+            // table-local cleanup independently after forgetting the owner.
+            void vpp_invalidate_ospf_rif_owners(
+                    _In_ const std::string &hwif,
+                    _In_ uint32_t sw_if_index);
+
+            bool vpp_ospf_rif_table(
+                    _In_ sai_object_id_t rif_oid,
+                    _Out_ uint32_t &table_id);
+
+            int vpp_ospf_mroute(
+                    _In_ const char *accept_hwif,
+                    _In_ uint32_t table_id,
+                    _In_ bool is_ipv6,
+                    _In_ size_t group_index,
+                    _In_ bool with_local_path,
+                    _In_ bool is_add,
+                    _In_ uint32_t accept_sw_if_index = ~0u);
+
+            // Confirmed Accept-path owners by family and VPP table. Both OSPF
+            // groups transition together; the first owner installs each
+            // group's local path and the last removes it.
+            using OspfMrouteOwners = std::map<uint32_t, std::set<std::string>>;
+            using OspfDirtyGroups = std::map<
+                std::pair<uint32_t, std::string>, std::set<size_t>>;
+            using OspfPendingAcceptGroups = std::map<
+                std::pair<uint32_t, uint32_t>, std::set<size_t>>;
+            using OspfPendingLocalGroups = std::map<uint32_t, std::set<size_t>>;
+            OspfMrouteOwners m_ospf4_mroute_ifaces;
+            OspfMrouteOwners m_ospf6_mroute_ifaces;
+            OspfDirtyGroups m_ospf4_dirty_groups;
+            OspfDirtyGroups m_ospf6_dirty_groups;
+            OspfPendingAcceptGroups m_ospf4_pending_accept_groups;
+            OspfPendingAcceptGroups m_ospf6_pending_accept_groups;
+            OspfPendingLocalGroups m_ospf4_pending_local_groups;
+            OspfPendingLocalGroups m_ospf6_pending_local_groups;
+
 
         protected: // VPP
 
