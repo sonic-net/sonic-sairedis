@@ -1,5 +1,6 @@
 #include "SwitchVppAclTest.h"
 
+#include <cerrno>
 #include <functional>
 
 using namespace saivs;
@@ -479,13 +480,18 @@ class SwitchVppAclMirrorTest : public SwitchVppAclFeaturesTest
             return callCount("vpp_sonic_ext_egress_mirror_enable_disable");
         }
 
-        // The mirror action of a rule that mirrors to sw_if_index at egress
-        static uint32_t deferred(
-                uint32_t sw_if_index)
+        // rule permits and mirrors to sw_if_index with flags
+        static void expectMirror(
+                const vpp_acl_rule_t& rule,
+                uint32_t sw_if_index,
+                uint32_t flags)
         {
             SWSS_LOG_ENTER();
 
-            return sw_if_index | (VPP_ACL_MIRROR_F_DEFERRED << VPP_ACL_MIRROR_FLAGS_SHIFT);
+            EXPECT_EQ(VPP_ACL_ACTION_API_PERMIT, rule.action);
+            EXPECT_TRUE(rule.mirror);
+            EXPECT_EQ(sw_if_index, rule.mirror_sw_if_index);
+            EXPECT_EQ(flags, rule.mirror_flags);
         }
 
         // Creating entry in table fails before any VPP ACL call
@@ -517,8 +523,7 @@ TEST_F(SwitchVppAclMirrorTest, MirrorIngressMirrorsWithoutDeferring)
     auto rules = aclRules(table);
 
     ASSERT_EQ(1u, rules.size());
-    EXPECT_EQ(VPP_ACL_ACTION_PERMIT_MIRROR, rules[0].action);
-    EXPECT_EQ(MIRROR_SW_IF_INDEX, rules[0].mirror_action);
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, 0);
     EXPECT_EQ(0u, toggles());
     EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count);
 }
@@ -533,12 +538,26 @@ TEST_F(SwitchVppAclMirrorTest, MirrorEgressDefersAndEnablesTheFeature)
     auto rules = aclRules(table);
 
     ASSERT_EQ(1u, rules.size());
-    EXPECT_EQ(VPP_ACL_ACTION_PERMIT_MIRROR, rules[0].action);
-    EXPECT_EQ(deferred(MIRROR_SW_IF_INDEX), rules[0].mirror_action);
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, VPP_ACL_MIRROR_F_DEFERRED);
     EXPECT_EQ(1u, toggles());
     EXPECT_TRUE(vppMock().egressMirrorEnabled);
     EXPECT_EQ(1u, m_sw->m_acl_deferred_mirror_count);
     EXPECT_EQ(1u, m_sw->m_acl_deferred_mirror_count_map[table]);
+}
+
+TEST_F(SwitchVppAclMirrorTest, MirrorEgressInEgressTableMirrorsWithoutDeferring)
+{
+    auto table = createTable(SAI_ACL_STAGE_EGRESS);
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    mirrorEntry(table, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, session);
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, 0);
+    EXPECT_EQ(0u, toggles());
+    EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count);
 }
 
 TEST_F(SwitchVppAclMirrorTest, FeatureStaysOnUntilTheLastEgressMirrorGoes)
@@ -597,8 +616,7 @@ TEST_F(SwitchVppAclMirrorTest, PacketActionDoesNotOverrideTheMirror)
     auto rules = aclRules(table);
 
     ASSERT_EQ(1u, rules.size());
-    EXPECT_EQ(VPP_ACL_ACTION_PERMIT_MIRROR, rules[0].action);
-    EXPECT_EQ(MIRROR_SW_IF_INDEX, rules[0].mirror_action);
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, 0);
 }
 
 TEST_F(SwitchVppAclMirrorTest, UnknownSessionRejectsTheEntry)
@@ -622,14 +640,21 @@ TEST_F(SwitchVppAclMirrorTest, EmptySessionListRejectsTheEntry)
             oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, {}) });
 }
 
-TEST_F(SwitchVppAclMirrorTest, SessionTooHighToPackRejectsTheEntry)
+TEST_F(SwitchVppAclMirrorTest, NoSonicExtAclApiFailsTheEntryAsNotSupported)
 {
     auto table = createTable();
-    auto session = mirrorSession(VPP_ACL_MIRROR_SW_IF_INDEX_MASK + 1);
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+    auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
 
-    expectRejected(table, {
-            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
-            oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, { session }) });
+    vppMock().aclAddReplaceResult = -ENOTSUP;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, createEntry(entry, table, 10, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+                oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, { session }) }));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+    EXPECT_TRUE(entriesOf(table).empty());
+    EXPECT_TRUE(isPlaceholder(aclRules(table)));
 }
 
 TEST_F(SwitchVppAclMirrorTest, ToggleVppRejectsFailsTheCreateAndIsRetried)
