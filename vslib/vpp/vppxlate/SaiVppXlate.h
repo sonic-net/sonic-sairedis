@@ -83,29 +83,13 @@ typedef struct vpp_ip_addr_ {
         VPP_ACL_ACTION_API_DENY = 0,
         VPP_ACL_ACTION_API_PERMIT = 1,
         VPP_ACL_ACTION_API_PERMIT_STFULL = 2,
-        VPP_ACL_ACTION_PERMIT_MIRROR = 3,
     } vpp_acl_action_e;
 
 /*
- * Packed mirror action carried on a PERMIT_MIRROR rule: destination
- * sw_if_index in bits 27:0, action flags in bits 31:28.
+ * vpp_acl_rule_t.mirror_flags, the sonic_ext_acl.api sonic_acl_mirror_flags:
+ * take the clone on interface-output (post-rewrite form). Ingress only.
  */
-#define VPP_ACL_MIRROR_SW_IF_INDEX_MASK 0x0fffffffU
-#define VPP_ACL_MIRROR_FLAGS_SHIFT 28
 #define VPP_ACL_MIRROR_F_DEFERRED (1U << 0)
-#define VPP_ACL_MIRROR_FLAGS_MASK 0xfU
-
-#ifdef __cplusplus
-static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
-               (VPP_ACL_MIRROR_FLAGS_MASK << VPP_ACL_MIRROR_FLAGS_SHIFT)) ==
-                  UINT32_MAX,
-              "packed ACL mirror action must cover exactly 32 bits");
-#else
-_Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
-                (VPP_ACL_MIRROR_FLAGS_MASK << VPP_ACL_MIRROR_FLAGS_SHIFT)) ==
-                   UINT32_MAX,
-               "packed ACL mirror action must cover exactly 32 bits");
-#endif
 
     typedef struct  _vpp_acl_rule {
         vpp_acl_action_e action;
@@ -123,7 +107,10 @@ _Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
         /* Masked VLAN membership match; a zero mask matches any VLAN. */
         uint16_t outer_vlan_id;
         uint16_t outer_vlan_id_mask;
-        uint32_t mirror_action;
+        /* Clone matching packets to mirror_sw_if_index; action is PERMIT. */
+        bool mirror;
+        uint32_t mirror_sw_if_index;
+        uint32_t mirror_flags;
         /*
          * Match only packets received on this interface. Empty for any, which
          * is what a rule with no SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS gets. The

@@ -106,6 +106,28 @@ struct VppClassifySession
     std::vector<uint8_t> match;
 };
 
+struct VppL2ClassifyBinding
+{
+    uint32_t swIfIndex;
+    std::array<uint32_t, 3> tables;
+    bool isInput;
+};
+
+struct VppIpv4NeighborCall
+{
+    uint32_t swIfIndex;
+    std::array<uint8_t, 6> mac;
+    bool noFibEntry;
+    bool isAdd;
+};
+
+struct VppVxlanTunnelCall
+{
+    vpp_vxlan_tunnel_t request;
+    uint32_t swIfIndex;
+    bool isAdd;
+};
+
 struct VppAclListResult
 {
     int result;
@@ -123,6 +145,33 @@ struct VppCoppDhcpBindCall
     std::string policerName;
     bool isIpv6;
     bool isBind;
+};
+
+struct VppSpanCall
+{
+    uint32_t from;
+    uint32_t to;
+    uint32_t state;
+    bool is_l2;
+};
+
+struct VppGreTunnelCall
+{
+    bool is_add;
+    uint8_t type;
+    uint32_t instance;
+    uint32_t outer_table_id;
+    std::string src;
+    std::string dst;
+    uint32_t sw_if_index;
+};
+
+struct VppMirrorFixupCall
+{
+    uint32_t sw_if_index;
+    uint16_t gre_protocol;
+    uint8_t ttl;
+    bool enable;
 };
 
 struct VppMacsecPortCall
@@ -217,6 +266,8 @@ struct VppMock
     int mplsResult = 0;
     int adminResult = 0;
     int deleteResult = 0;
+    // ip_vrf_add() result; on failure the table is not created
+    int vrfAddResult = 0;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
@@ -255,6 +306,9 @@ struct VppMock
     std::map<std::string, uint32_t> nodeNexts;
     uint32_t nextClassifyTable = 0;
     std::vector<VppClassifySession> classifySessions;
+    std::vector<VppL2ClassifyBinding> l2ClassifyBindings;
+    std::vector<VppIpv4NeighborCall> ipv4NeighborCalls;
+    std::vector<VppVxlanTunnelCall> vxlanCalls;
 
     // Semantic trap rows supplied by sonic_ext_copp.api.
     int coppNeighborMissBindResult = 0;
@@ -333,6 +387,8 @@ struct VppMock
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+    uint32_t findByIpSwIfIndex = 1;
+    int setUnnumberedResult = 0;
     // Encap TTL of the interfaces that have one, by name
     std::map<std::string, uint8_t> encapTtls;
     // The interfaces VPP fails to set an encap TTL on, with that TTL
@@ -347,6 +403,17 @@ struct VppMock
     std::map<std::string, std::pair<uint32_t, uint8_t>> subnetDecaps;
     // Entries, by the same key, VPP fails to add
     std::set<std::string> subnetDecapFailures;
+
+    // SPAN / ERSPAN. Results are consumed in call order; empty means success.
+    std::vector<int> spanResults;
+    std::vector<VppSpanCall> spanCalls;
+    std::vector<int> greTunnelResults;
+    std::vector<VppGreTunnelCall> greTunnelCalls;
+    // Active GRE tunnels keyed by (src, dst, outer_table_id, type)
+    std::map<std::string, uint32_t> greTunnels;
+    std::vector<int> fixupResults;
+    std::vector<VppMirrorFixupCall> fixupCalls;
+    std::vector<int> interfaceSetStateByIndexResults;
 
     int macsecPortResult = 0;
     int macsecScResult = 0;
