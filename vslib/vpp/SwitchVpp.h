@@ -286,6 +286,12 @@ namespace saivs
             bool isIpInIpTunnel(
                     _In_ const std::string &serializedObjectId);
 
+            sai_status_t programVxlanUdpSourcePortRange(
+                    const std::string &serializedObjectId,
+                    uint32_t attrCount,
+                    const sai_attribute_t *attrs,
+                    bool reset = false);
+
             /* Store a tunnel attribute and apply it to the VPP IPIP tunnels
              * of the tunnel's encap nexthops with apply. If that fails, the
              * previous value is stored again and applied. */

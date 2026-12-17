@@ -541,6 +541,8 @@ typedef enum {
 				      uint16_t gre_protocol, uint8_t ttl, bool enable);
     /* Fixed outer TTL / hop limit of a tunnel's encap (SAI pipe TTL model), 0 = none */
     extern int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl);
+    extern bool vpp_sonic_ext_vxlan_sport_range_supported(void);
+    extern int vpp_sonic_ext_vxlan_sport_range_set(bool enable, uint16_t base, uint8_t mask_bits);
     /* Subnet decap (SAI MP2MP tunnel termination): IP-in-IP packets in vrf_id
      * whose outer dst/src fall in the given prefixes are decapsulated on the
      * decap-only tunnel sw_if_index with its VPP tunnel decap flags. */
