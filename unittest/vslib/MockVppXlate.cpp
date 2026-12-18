@@ -889,6 +889,45 @@ extern "C" int __wrap_vpp_sw_interface_find_by_ip(vpp_ip_addr_t *, uint32_t, uin
     return vppMock().findByIpResult;
 }
 
+extern "C" int __wrap_vpp_my_sid_entry_add_del(vpp_my_sid_entry_t *entry, bool is_del)
+{
+    SWSS_LOG_ENTER();
+    vppMock().mySidCalls.push_back({*entry, is_del});
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sidlist_add(vpp_sidlist_t *sidlist)
+{
+    SWSS_LOG_ENTER();
+    vppMock().sidlistAdds.push_back(*sidlist);
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sidlist_del(vpp_ip_addr_t *bsid)
+{
+    SWSS_LOG_ENTER();
+    vppMock().sidlistDeletes.push_back(*bsid);
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sr_steer_add_del(vpp_sr_steer_t *steer, bool is_del)
+{
+    SWSS_LOG_ENTER();
+    auto& mock = vppMock();
+    mock.srSteerCalls.push_back({*steer, is_del});
+    mock.calls.push_back({"vpp_sr_steer_add_del", "", 0, 0, !is_del});
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sr_set_encap_source(vpp_ip_addr_t *source)
+{
+    SWSS_LOG_ENTER();
+    auto& mock = vppMock();
+    mock.srEncapSources.push_back(*source);
+    mock.calls.push_back({"vpp_sr_set_encap_source", "", 0, 0, false});
+    return mock.srEncapSourceResult;
+}
+
 extern "C" int __wrap_sw_interface_set_unnumbered(uint32_t tunnelIndex, uint32_t ownerIndex, bool is_add)
 {
     SWSS_LOG_ENTER();
@@ -1049,6 +1088,54 @@ extern "C" int __wrap_vpp_bfd_session_dump(vpp_bfd_session_cb_fn cb, void *ctx)
         }
     }
     return vppMock().bfdDumpResult;
+}
+
+static std::string vppAddrStr(const vpp_ip_addr_t *addr)
+{
+    SWSS_LOG_ENTER();
+    char buf[INET6_ADDRSTRLEN] = {};
+    if (addr->sa_family == AF_INET)
+    {
+        inet_ntop(AF_INET, &addr->addr.ip4.sin_addr, buf, sizeof(buf));
+    }
+    else
+    {
+        inet_ntop(AF_INET6, &addr->addr.ip6.sin6_addr, buf, sizeof(buf));
+    }
+    return buf;
+}
+
+/*
+ * bfd_udp_* calls, recorded in bfdCalls and bfdTosCalls, and in calls as
+ * name: interface; id: detect multiplier, or the TOS; flag: multihop.
+ */
+extern "C" int __wrap_bfd_udp_add(bool multihop, const char *hwif_name, vpp_ip_addr_t *local_addr,
+        vpp_ip_addr_t *peer_addr, uint8_t detect_mult, uint32_t desired_min_tx, uint32_t required_min_rx)
+{
+    SWSS_LOG_ENTER();
+    std::string hwif = hwif_name ? hwif_name : "";
+    vppMock().bfdCalls.push_back({true, multihop, hwif, vppAddrStr(local_addr), vppAddrStr(peer_addr),
+            detect_mult, desired_min_tx, required_min_rx});
+    vppMock().calls.push_back({"bfd_udp_add", hwif, detect_mult, 0, multihop});
+    return vppMock().bfdAddResult;
+}
+
+extern "C" int __wrap_bfd_udp_del(bool multihop, const char *hwif_name, vpp_ip_addr_t *local_addr,
+        vpp_ip_addr_t *peer_addr)
+{
+    SWSS_LOG_ENTER();
+    std::string hwif = hwif_name ? hwif_name : "";
+    vppMock().bfdCalls.push_back({false, multihop, hwif, vppAddrStr(local_addr), vppAddrStr(peer_addr), 0, 0, 0});
+    vppMock().calls.push_back({"bfd_udp_del", hwif, 0, 0, multihop});
+    return vppMock().bfdDelResult;
+}
+
+extern "C" int __wrap_bfd_udp_set_tos(uint8_t tos)
+{
+    SWSS_LOG_ENTER();
+    vppMock().bfdTosCalls.push_back(tos);
+    vppMock().calls.push_back({"bfd_udp_set_tos", "", tos, 0, false});
+    return vppMock().bfdTosResult;
 }
 extern "C" int __wrap_vpp_bridge_domain_set_mac_age(uint32_t bd_id, uint8_t mac_age)
 {

@@ -45,6 +45,18 @@ struct VppRouteCall
     std::vector<std::string> nextHops;
 };
 
+struct VppMySidCall
+{
+    vpp_my_sid_entry_t entry;
+    bool isDelete;
+};
+
+struct VppSrSteerCall
+{
+    vpp_sr_steer_t steer;
+    bool isDelete;
+};
+
 /**
  * @brief One vpp_pbh_profile_add_del() call, carrying the field vector exactly
  * as the SAI translation produced it.
@@ -121,6 +133,23 @@ struct VppClassifySession
     uint32_t table_index;
     uint32_t hit_next_index;
     std::vector<uint8_t> match;
+};
+
+/**
+ * @brief One bfd_udp_add() or bfd_udp_del() call. The interface is empty
+ * when none was passed, as for a multihop session; the timers are only set
+ * for an add.
+ */
+struct VppBfdCall
+{
+    bool is_add;
+    bool multihop;
+    std::string hwif;
+    std::string local;
+    std::string peer;
+    uint8_t detect_mult;
+    uint32_t min_tx;
+    uint32_t min_rx;
 };
 
 struct VppL2ClassifyBinding
@@ -259,6 +288,14 @@ struct VppMock
     // Active FIB next hop sw_if_index list per (table, prefix)
     std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
 
+    // Segment routing arguments copied at the call boundary.
+    std::vector<VppMySidCall> mySidCalls;
+    std::vector<vpp_sidlist_t> sidlistAdds;
+    std::vector<vpp_ip_addr_t> sidlistDeletes;
+    std::vector<VppSrSteerCall> srSteerCalls;
+    std::vector<vpp_ip_addr_t> srEncapSources;
+    int srEncapSourceResult = 0;
+
     // sonic-ext features reported as enabled. "iface-loopback" keeps its own
     // flag because the loopback tests predate this set.
     std::set<std::string> enabledFeatures;
@@ -339,6 +376,13 @@ struct VppMock
     int bfdDumpResult = 0;
     unsigned int bfdDumpCalls = 0;
     std::vector<vpp_bfd_state_notif_t> bfdSessions;
+    // Results of bfd_udp_add(), bfd_udp_del() and bfd_udp_set_tos(), and
+    // the calls made, in order
+    int bfdAddResult = 0;
+    int bfdDelResult = 0;
+    int bfdTosResult = 0;
+    std::vector<VppBfdCall> bfdCalls;
+    std::vector<uint8_t> bfdTosCalls;
     bool natSupported = true;
     // NAT sessions VPP reports, by inside address (network order)
     std::map<uint32_t, std::vector<vpp_nat44_session_t>> natSessions;
