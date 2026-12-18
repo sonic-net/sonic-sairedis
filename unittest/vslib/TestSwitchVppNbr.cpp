@@ -6,6 +6,8 @@
 
 #include <cstring>
 #include <string>
+#include <tuple>
+#include <vector>
 
 using namespace saivs;
 using namespace saivs_test;
@@ -92,6 +94,70 @@ namespace
             {
                 SWSS_LOG_ENTER();
                 return m_sw->removeIpNbr(neighborId(ip));
+            }
+
+            // Through create(), remove() and set(), so a failure rolls back the request
+
+            sai_status_t createNeighbor(
+                    const char *ip,
+                    const sai_mac_t mac)
+            {
+                SWSS_LOG_ENTER();
+                sai_attribute_t attr {};
+
+                attr.id = SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS;
+                memcpy(attr.value.mac, mac, sizeof(sai_mac_t));
+
+                return m_sw->create(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, neighborId(ip), m_switchId, 1, &attr);
+            }
+
+            sai_status_t deleteNeighbor(
+                    const char *ip)
+            {
+                SWSS_LOG_ENTER();
+                return m_sw->remove(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, neighborId(ip));
+            }
+
+            sai_status_t setNoHostRoute(
+                    const char *ip,
+                    bool no_host_route)
+            {
+                SWSS_LOG_ENTER();
+                sai_attribute_t attr {};
+
+                attr.id = SAI_NEIGHBOR_ENTRY_ATTR_NO_HOST_ROUTE;
+                attr.value.booldata = no_host_route;
+
+                return m_sw->set(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, neighborId(ip), &attr);
+            }
+
+            bool storedNoHostRoute(
+                    const char *ip)
+            {
+                SWSS_LOG_ENTER();
+                sai_attribute_t attr {};
+
+                attr.id = SAI_NEIGHBOR_ENTRY_ATTR_NO_HOST_ROUTE;
+
+                return m_sw->get(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, neighborId(ip), 1, &attr) == SAI_STATUS_SUCCESS &&
+                    attr.value.booldata;
+            }
+
+            // ip4_nbr_add_del() calls since the last clear, as (add, no-fib-entry, MAC)
+            void expectNeighborCalls(
+                    std::vector<std::tuple<bool, bool, const uint8_t *>> expected) const
+            {
+                SWSS_LOG_ENTER();
+                const auto& calls = vppMock().ipv4NeighborCalls;
+
+                ASSERT_EQ(expected.size(), calls.size());
+
+                for (size_t i = 0; i < expected.size(); i++)
+                {
+                    EXPECT_EQ(std::get<0>(expected[i]), calls[i].isAdd) << "call " << i;
+                    EXPECT_EQ(std::get<1>(expected[i]), calls[i].noFibEntry) << "call " << i;
+                    EXPECT_EQ(0, memcmp(std::get<2>(expected[i]), calls[i].mac.data(), sizeof(sai_mac_t))) << "call " << i;
+                }
             }
 
             bool neighborExists(
@@ -213,4 +279,77 @@ TEST_F(SwitchVppNbrTest, unicastNeighborDoesNotTouchDirectedBroadcast)
     EXPECT_EQ("192.168.1.10/32", routeCalls[1].name);
     EXPECT_EQ(0u, routeCalls[1].id);
     EXPECT_FALSE(routeCalls[1].flag);
+}
+
+TEST_F(SwitchVppNbrTest, failedHostRouteRemovesTheAdjacency)
+{
+    vppMock().ipRouteResults = {-1};
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createNeighbor("192.168.1.10", UNICAST_MAC));
+
+    expectNeighborCalls({
+            {true, false, UNICAST_MAC},
+            {false, false, UNICAST_MAC}});
+    EXPECT_FALSE(neighborExists("192.168.1.10"));
+
+    vppMock().ipv4NeighborCalls.clear();
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, createNeighbor("192.168.1.10", UNICAST_MAC));
+    EXPECT_TRUE(neighborExists("192.168.1.10"));
+}
+
+TEST_F(SwitchVppNbrTest, failedHostRouteRemovalRestoresTheAdjacency)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNeighbor("192.168.1.10", UNICAST_MAC));
+
+    vppMock().ipv4NeighborCalls.clear();
+    vppMock().ipRouteResults = {-1};
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, deleteNeighbor("192.168.1.10"));
+
+    expectNeighborCalls({
+            {false, false, UNICAST_MAC},
+            {true, false, UNICAST_MAC}});
+    EXPECT_TRUE(neighborExists("192.168.1.10"));
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, deleteNeighbor("192.168.1.10"));
+    EXPECT_FALSE(neighborExists("192.168.1.10"));
+}
+
+TEST_F(SwitchVppNbrTest, failedNoFibEntryAdjacencyRestoresTheOldOne)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNeighbor("192.168.1.10", UNICAST_MAC));
+
+    vppMock().ipv4NeighborCalls.clear();
+    vppMock().calls.clear();
+    vppMock().ip4NbrResults = {0, -1};
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setNoHostRoute("192.168.1.10", true));
+
+    expectNeighborCalls({
+            {false, false, UNICAST_MAC},
+            {true, true, UNICAST_MAC},
+            {true, false, UNICAST_MAC}});
+    EXPECT_TRUE(vppCallsTo("ip_route_add_del").empty());
+    EXPECT_FALSE(storedNoHostRoute("192.168.1.10"));
+}
+
+TEST_F(SwitchVppNbrTest, failedHostRouteRetractionRestoresTheAdjacency)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNeighbor("192.168.1.10", UNICAST_MAC));
+
+    vppMock().ipv4NeighborCalls.clear();
+    vppMock().ipRouteResults = {-1};
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setNoHostRoute("192.168.1.10", true));
+
+    expectNeighborCalls({
+            {false, false, UNICAST_MAC},
+            {true, true, UNICAST_MAC},
+            {false, false, UNICAST_MAC},
+            {true, false, UNICAST_MAC}});
+    EXPECT_FALSE(storedNoHostRoute("192.168.1.10"));
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, setNoHostRoute("192.168.1.10", true));
+    EXPECT_TRUE(storedNoHostRoute("192.168.1.10"));
 }

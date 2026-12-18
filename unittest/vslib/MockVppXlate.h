@@ -308,6 +308,8 @@ struct VppMock
     std::vector<VppClassifySession> classifySessions;
     std::vector<VppL2ClassifyBinding> l2ClassifyBindings;
     std::vector<VppIpv4NeighborCall> ipv4NeighborCalls;
+    // Results returned by ip4_nbr_add_del(), consumed in call order.
+    std::vector<int> ip4NbrResults;
     std::vector<VppVxlanTunnelCall> vxlanCalls;
 
     // Semantic trap rows supplied by sonic_ext_copp.api.
