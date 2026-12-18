@@ -154,7 +154,7 @@ jobs:
           export SAIREDIS_CODEQL_OUTPUT_BASE="$base"
           bash bazel/ci/codeql/build.sh prepare
       - name: Initialize traced C++ analysis
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           config-file: ./.github/codeql/codeql-config.yml
           languages: cpp
@@ -164,7 +164,7 @@ jobs:
       - name: Compile the reviewed component source inventory under tracing
         run: bash bazel/ci/codeql/build.sh trace
       - name: Analyze compiled C++
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: /language:cpp/native-bazel
       - name: Require actual extracted compilations and exact source bytes
