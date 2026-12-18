@@ -38,8 +38,6 @@
 #include <string>
 #include <tuple>
 
-#define BFD_MUTEX std::lock_guard<std::mutex> lock(bfdMapMutex);
-
 namespace saivs
 {
     /**
@@ -867,6 +865,14 @@ namespace saivs
 
         private: // VPP // BFD related
 
+            /*
+             * Kernel netdev name that owns ip_addr, looked up with "ip addr
+             * show" through exec().
+             */
+            bool vpp_get_ifname_from_ip_address(
+                    _In_ sai_ip_address_t& ip_addr,
+                    _Out_ std::string& ifname);
+
             typedef struct _vpp_bfd_info_t // TODO to separate file
             {
                 //uint32_t sw_if_index;
@@ -897,8 +903,8 @@ namespace saivs
                 }
             } vpp_bfd_info_t;
 
+            // Under m_apimutex only.
             std::map<vpp_bfd_info_t, sai_object_id_t> m_bfd_info_map;
-            std::mutex bfdMapMutex; // TODO fix naming
 
             void send_bfd_state_change_notification(
                     _In_ sai_object_id_t bfd_oid,

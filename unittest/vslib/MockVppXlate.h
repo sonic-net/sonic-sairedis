@@ -46,6 +46,18 @@ struct VppRouteCall
     std::vector<std::string> nextHops;
 };
 
+struct VppMySidCall
+{
+    vpp_my_sid_entry_t entry;
+    bool isDelete;
+};
+
+struct VppSrSteerCall
+{
+    vpp_sr_steer_t steer;
+    bool isDelete;
+};
+
 /**
  * @brief One vpp_pbh_profile_add_del() call, carrying the field vector exactly
  * as the SAI translation produced it.
@@ -132,6 +144,23 @@ struct VppClassifySession
     std::vector<uint8_t> match;
 };
 
+/**
+ * @brief One bfd_udp_add() or bfd_udp_del() call. The interface is empty
+ * when none was passed, as for a multihop session; the timers are only set
+ * for an add.
+ */
+struct VppBfdCall
+{
+    bool is_add;
+    bool multihop;
+    std::string hwif;
+    std::string local;
+    std::string peer;
+    uint8_t detect_mult;
+    uint32_t min_tx;
+    uint32_t min_rx;
+};
+
 struct VppL2ClassifyBinding
 {
     uint32_t swIfIndex;
@@ -173,6 +202,33 @@ struct VppCoppDhcpBindCall
     bool isBind;
 };
 
+struct VppSpanCall
+{
+    uint32_t from;
+    uint32_t to;
+    uint32_t state;
+    bool is_l2;
+};
+
+struct VppGreTunnelCall
+{
+    bool is_add;
+    uint8_t type;
+    uint32_t instance;
+    uint32_t outer_table_id;
+    std::string src;
+    std::string dst;
+    uint32_t sw_if_index;
+};
+
+struct VppMirrorFixupCall
+{
+    uint32_t sw_if_index;
+    uint16_t gre_protocol;
+    uint8_t ttl;
+    bool enable;
+};
+
 struct VppMock
 {
     bool loopbackEnabled = false;
@@ -211,6 +267,8 @@ struct VppMock
     int mplsResult = 0;
     int adminResult = 0;
     int deleteResult = 0;
+    // ip_vrf_add() result; on failure the table is not created
+    int vrfAddResult = 0;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
@@ -238,6 +296,14 @@ struct VppMock
     std::map<uint32_t, vpp_route_stats_t> routeStats;
     // Active FIB next hop sw_if_index list per (table, prefix)
     std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> fibRoutePaths;
+
+    // Segment routing arguments copied at the call boundary.
+    std::vector<VppMySidCall> mySidCalls;
+    std::vector<vpp_sidlist_t> sidlistAdds;
+    std::vector<vpp_ip_addr_t> sidlistDeletes;
+    std::vector<VppSrSteerCall> srSteerCalls;
+    std::vector<vpp_ip_addr_t> srEncapSources;
+    int srEncapSourceResult = 0;
 
     // sonic-ext features reported as enabled. "iface-loopback" keeps its own
     // flag because the loopback tests predate this set.
@@ -346,6 +412,13 @@ struct VppMock
     int bfdDumpResult = 0;
     unsigned int bfdDumpCalls = 0;
     std::vector<vpp_bfd_state_notif_t> bfdSessions;
+    // Results of bfd_udp_add(), bfd_udp_del() and bfd_udp_set_tos(), and
+    // the calls made, in order
+    int bfdAddResult = 0;
+    int bfdDelResult = 0;
+    int bfdTosResult = 0;
+    std::vector<VppBfdCall> bfdCalls;
+    std::vector<uint8_t> bfdTosCalls;
     bool natSupported = true;
     // NAT sessions VPP reports, by inside address (network order)
     std::map<uint32_t, std::vector<vpp_nat44_session_t>> natSessions;
@@ -379,6 +452,17 @@ struct VppMock
     std::map<std::string, std::pair<uint32_t, uint8_t>> subnetDecaps;
     // Entries, by the same key, VPP fails to add
     std::set<std::string> subnetDecapFailures;
+
+    // SPAN / ERSPAN. Results are consumed in call order; empty means success.
+    std::vector<int> spanResults;
+    std::vector<VppSpanCall> spanCalls;
+    std::vector<int> greTunnelResults;
+    std::vector<VppGreTunnelCall> greTunnelCalls;
+    // Active GRE tunnels keyed by (src, dst, outer_table_id, type)
+    std::map<std::string, uint32_t> greTunnels;
+    std::vector<int> fixupResults;
+    std::vector<VppMirrorFixupCall> fixupCalls;
+    std::vector<int> interfaceSetStateByIndexResults;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;

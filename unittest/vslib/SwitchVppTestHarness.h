@@ -46,6 +46,10 @@ namespace saivs_test
 
             virtual bool useTapDevice() const;
 
+            // TestableSwitchVpp for a fixture that fakes exec()
+            virtual std::shared_ptr<saivs::SwitchVpp> makeSwitch(
+                    const std::shared_ptr<saivs::SwitchConfig>& sc);
+
             sai_status_t setSwitch(
                     const sai_attribute_t& attr);
 
