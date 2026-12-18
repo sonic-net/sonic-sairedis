@@ -91,6 +91,14 @@ SwitchVpp::SwitchVpp(
     loadPortConfig();
 
     vpp_dp_initialize();
+
+    for (const auto &entry : m_objectHash.at(SAI_OBJECT_TYPE_SWITCH_TUNNEL))
+    {
+        if (programVxlanUdpSourcePortRange(entry.first, 0, nullptr) != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to restore the VXLAN UDP source port range for %s", entry.first.c_str());
+        }
+    }
 }
 
 SwitchVpp::~SwitchVpp()
@@ -1220,6 +1228,14 @@ sai_status_t SwitchVpp::getRouteStatsExt(
     return SAI_STATUS_SUCCESS;
 }
 
+static bool isVxlanUdpSourcePortAttr(sai_attr_id_t attrId)
+{
+    return attrId == SAI_SWITCH_TUNNEL_ATTR_TUNNEL_VXLAN_UDP_SPORT_MODE ||
+           attrId == SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT ||
+           attrId == SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT_MASK ||
+           attrId == SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT_SECURITY;
+}
+
 sai_status_t SwitchVpp::queryAttributeCapability(
         _In_ sai_object_id_t switch_id,
         _In_ sai_object_type_t object_type,
@@ -1243,6 +1259,11 @@ sai_status_t SwitchVpp::queryAttributeCapability(
             attr_id == SAI_TUNNEL_ATTR_ENCAP_TTL_VAL)
     {
         CHECK_STATUS(sonicExtFeatureEnabled("tunnel-encap-ttl", implemented));
+    }
+    else if (object_type == SAI_OBJECT_TYPE_SWITCH_TUNNEL && isVxlanUdpSourcePortAttr(attr_id))
+    {
+        implemented = attr_id != SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT_SECURITY &&
+                      vpp_sonic_ext_vxlan_sport_range_supported();
     }
 
     capability->create_implemented = implemented;
@@ -1638,6 +1659,13 @@ sai_status_t SwitchVpp::create_dispatch(
         _In_ const sai_attribute_t *attr_list)
 {
     SWSS_LOG_ENTER();
+
+    if (object_type == SAI_OBJECT_TYPE_SWITCH_TUNNEL)
+    {
+        CHECK_STATUS(check_create_internal(object_type, serializedObjectId));
+        CHECK_STATUS(programVxlanUdpSourcePortRange(serializedObjectId, attr_count, attr_list));
+        return create_internal(object_type, serializedObjectId, switch_id, attr_count, attr_list);
+    }
 
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
     {
@@ -2232,6 +2260,12 @@ sai_status_t SwitchVpp::remove_dispatch(
 {
     SWSS_LOG_ENTER();
 
+    if (object_type == SAI_OBJECT_TYPE_SWITCH_TUNNEL)
+    {
+        CHECK_STATUS(programVxlanUdpSourcePortRange(serializedObjectId, 0, nullptr, true));
+        return remove_internal(object_type, serializedObjectId);
+    }
+
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
     {
         sai_object_id_t objectId;
@@ -2756,6 +2790,16 @@ sai_status_t SwitchVpp::set_dispatch(
 {
     SWSS_LOG_ENTER();
 
+    if (objectType == SAI_OBJECT_TYPE_SWITCH_TUNNEL && isVxlanUdpSourcePortAttr(attr->id))
+    {
+        if (m_objectHash.at(objectType).count(serializedObjectId) == 0)
+        {
+            return SAI_STATUS_ITEM_NOT_FOUND;
+        }
+        CHECK_STATUS(programVxlanUdpSourcePortRange(serializedObjectId, 1, attr));
+        return set_internal(objectType, serializedObjectId, attr);
+    }
+
     if (objectType == SAI_OBJECT_TYPE_PORT)
     {
         sai_object_id_t objectId;
@@ -3186,6 +3230,71 @@ sai_status_t SwitchVpp::setTunnelAttrOfVppTunnels(
     return status;
 }
 
+sai_status_t SwitchVpp::programVxlanUdpSourcePortRange(
+        const std::string &serializedObjectId,
+        uint32_t attrCount,
+        const sai_attribute_t *attrs,
+        bool reset)
+{
+    constexpr auto objectType = SAI_OBJECT_TYPE_SWITCH_TUNNEL;
+    const auto &objects = m_objectHash.at(objectType);
+    auto object = objects.find(serializedObjectId);
+
+    // SWSS sets the base and mask separately. Combine each update with the
+    // stored attributes and publish the complete range in one VPP operation.
+    auto value = [&](sai_attr_id_t id) -> sai_attribute_value_t
+    {
+        if (auto attr = sai_metadata_get_attr_by_id(id, attrCount, attrs))
+        {
+            return attr->value;
+        }
+
+        auto meta = sai_metadata_get_attr_metadata(objectType, id);
+        if (object != objects.end())
+        {
+            auto attr = object->second.find(meta->attridname);
+            if (attr != object->second.end())
+            {
+                return attr->second->getAttr()->value;
+            }
+        }
+        return meta->defaultvalue ? *meta->defaultvalue : sai_attribute_value_t{};
+    };
+
+    if (value(SAI_SWITCH_TUNNEL_ATTR_TUNNEL_TYPE).s32 != SAI_TUNNEL_TYPE_VXLAN)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    if (!reset && value(SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT_SECURITY).booldata)
+    {
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+
+    bool enabled = !reset && value(SAI_SWITCH_TUNNEL_ATTR_TUNNEL_VXLAN_UDP_SPORT_MODE).s32 ==
+                             SAI_TUNNEL_VXLAN_UDP_SPORT_MODE_USER_DEFINED;
+    uint16_t base = enabled ? value(SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT).u16 : 0;
+    uint8_t mask = enabled ? value(SAI_SWITCH_TUNNEL_ATTR_VXLAN_UDP_SPORT_MASK).u8 : 0;
+    if (mask > 16)
+    {
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    int ret = vpp_sonic_ext_vxlan_sport_range_set(enabled, base, mask);
+    if (ret == -ENOTSUP)
+    {
+        return enabled ? SAI_STATUS_NOT_SUPPORTED : SAI_STATUS_SUCCESS;
+    }
+    if (ret != 0)
+    {
+        SWSS_LOG_ERROR("Failed to program VXLAN UDP source port range for %s: %d",
+                serializedObjectId.c_str(), ret);
+        return SAI_STATUS_FAILURE;
+    }
+
+    return SAI_STATUS_SUCCESS;
+}
+
 sai_status_t SwitchVpp::set_internal(
         _In_ sai_object_type_t objectType,
         _In_ const std::string &serializedObjectId,
@@ -3325,6 +3434,13 @@ sai_status_t SwitchVpp::get(
 
         if (ait == attrHash.end())
         {
+            if (objectType == SAI_OBJECT_TYPE_SWITCH_TUNNEL &&
+                    isVxlanUdpSourcePortAttr(id) && meta->defaultvalue)
+            {
+                attr_list[idx].value = *meta->defaultvalue;
+                continue;
+            }
+
             if ((objectType == SAI_OBJECT_TYPE_ROUTER_INTERFACE &&
                     id == SAI_ROUTER_INTERFACE_ATTR_LOOPBACK_PACKET_ACTION) ||
                 (objectType == SAI_OBJECT_TYPE_TUNNEL &&
