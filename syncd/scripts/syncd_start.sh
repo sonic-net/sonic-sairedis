@@ -30,7 +30,7 @@ all_cold=$(
 # Consume readiness on every start, but only wait for SWSS on cold starts.
 deadline=$((SECONDS + SWSS_DB_READY_TIMEOUT))
 while true; do
-    swss_ready=$(sonic-db-cli STATE_DB GETDEL SWSS_DB_READY) || exit 1
+    swss_ready=$(sonic-db-cli STATE_DB GETDEL "DB_READY|swss") || exit 1
     if [[ "$swss_ready" == "1" || "$all_cold" != "true" ]]; then
         break
     fi
