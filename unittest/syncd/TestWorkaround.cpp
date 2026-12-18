@@ -80,9 +80,13 @@ TEST(Workaround, isSetAttributeWorkaroundDuringApplyView) {
     ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, vxlanTunnelOid, SAI_TUNNEL_ATTR_PEER_MODE, SAI_STATUS_FAILURE), false);
     ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, vxlanTunnelOid, SAI_TUNNEL_ATTR_ENCAP_TTL_MODE, SAI_STATUS_SUCCESS), false);
     ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, vxlanTunnelOid, SAI_TUNNEL_ATTR_ENCAP_TTL_MODE, SAI_STATUS_FAILURE), true);
+    ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, vxlanTunnelOid, SAI_TUNNEL_ATTR_DECAP_TTL_MODE, SAI_STATUS_SUCCESS), false);
+    ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, vxlanTunnelOid, SAI_TUNNEL_ATTR_DECAP_TTL_MODE, SAI_STATUS_FAILURE), true);
+    ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, vxlanTunnelOid, SAI_TUNNEL_ATTR_DECAP_TTL_MODE, SAI_STATUS_NOT_IMPLEMENTED), true);
 
     // Non-existent OID
     ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, 0x2a0000deadbeef, SAI_TUNNEL_ATTR_ENCAP_TTL_MODE, SAI_STATUS_FAILURE), false);
+    ASSERT_EQ(Workaround::isSetAttributeWorkaroundDuringApplyView(currentView, 0x2a0000deadbeef, SAI_TUNNEL_ATTR_DECAP_TTL_MODE, SAI_STATUS_FAILURE), false);
 }
 
 TEST(Workaround,convertPortOperStatusNotification)
