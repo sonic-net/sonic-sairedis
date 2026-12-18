@@ -3352,6 +3352,13 @@ sai_status_t SwitchVpp::get(
                 continue;
             }
 
+            if (objectType == SAI_OBJECT_TYPE_ROUTER_INTERFACE &&
+                    id == SAI_ROUTER_INTERFACE_ATTR_MTU)
+            {
+                attr_list[idx].value.u32 = meta->defaultvalue->u32;
+                continue;
+            }
+
             if (getBridgePortProtectionDefault(objectType, attrHash, attr_list[idx]))
             {
                 continue;
