@@ -173,16 +173,20 @@ TEST(SwitchVppAclRules, TableFamilyAndExplicitProtocolRestrictPacketClasses)
     };
     for (const auto &scenario : scenarios) {
         vpp_acl_rule_t rule = {};
-        rule.action = VPP_ACL_ACTION_PERMIT_MIRROR;
-        rule.mirror_action = 17;
+        rule.action = VPP_ACL_ACTION_API_PERMIT;
+        rule.mirror = true;
+        rule.mirror_sw_if_index = 17;
+        rule.mirror_flags = VPP_ACL_MIRROR_F_DEFERRED;
         rule.proto = scenario.proto;
         std::vector<vpp_acl_rule_t> variants;
         ASSERT_EQ(SAI_STATUS_SUCCESS, expandAclRuleVariants(rule, AF_UNSPEC, scenario.table_v4,
                                                           scenario.table_v6, scenario.has_ports, variants));
         EXPECT_EQ(scenario.expected, packetClasses(variants));
         for (const auto &variant : variants) {
-            EXPECT_EQ(17u, variant.mirror_action);
-            EXPECT_EQ(VPP_ACL_ACTION_PERMIT_MIRROR, variant.action);
+            EXPECT_TRUE(variant.mirror);
+            EXPECT_EQ(17u, variant.mirror_sw_if_index);
+            EXPECT_EQ(VPP_ACL_MIRROR_F_DEFERRED, variant.mirror_flags);
+            EXPECT_EQ(VPP_ACL_ACTION_API_PERMIT, variant.action);
         }
     }
 }

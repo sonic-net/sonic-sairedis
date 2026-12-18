@@ -66,13 +66,14 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
-				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp \
+				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp TestSwitchVppMirror.cpp \
 				TestSwitchVppBfd.cpp
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
 				vpp_sonic_ext_subnet_decap_supported vpp_sonic_ext_subnet_decap_add_del \
 				vpp_ipip_tunnel_add vpp_ipip_tunnel_del vpp_get_swif_name vpp_sw_interface_find_by_ip \
+				sw_interface_set_unnumbered \
 				ip_route_add_del_get_stats vpp_route_stats_query vpp_route_stats_dump_all \
 				vpp_intf_stats_query create_bvi_interface delete_bvi_interface \
 				create_sub_interface create_vlan_sub_interface delete_sub_interface configure_lcp_interface \
@@ -92,6 +93,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				sw_interface_ip6_enable_disable sw_interface_set_mac \
 				bridge_domain_get_member_count vpp_bridge_domain_add_del vpp_bridge_domain_set_mac_age \
 				vpp_get_swif_idx_by_name vpp_add_node_next vpp_classify_set_interface_l2_tables \
+				vpp_classify_set_interface_l2_tables_by_index \
 				vpp_classify_table_create vpp_classify_table_delete \
 				vpp_classify_session_add vpp_classify_session_del \
 				ip_route_add_del ip6_mroute_local_add_del vpp_sonic_ext_copp_ip2me_addr_add_del \
@@ -106,7 +108,10 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_nat44_forwarding_enable_disable vpp_nat44_ed_output_interface_add_del \
 				vpp_nat44_static_mapping_add_del vpp_nat44_user_sessions_dump \
 				vpp_sflow_drop_monitoring_set vpp_sflow_drop_policer_set vpp_drop_reason_stats_dump \
-				sw_interface_feature_enable_disable
+				sw_interface_feature_enable_disable \
+				vpp_span_enable_disable vpp_gre_tunnel_add_del \
+				vpp_sonic_ext_mirror_encap_fixup_enable_disable \
+				interface_set_state_by_index get_sw_if_idx
 tests_LDFLAGS = $(foreach symbol,$(VPP_TEST_WRAPS),-Wl,--wrap=$(symbol))
 
 check_PROGRAMS = sai_vpp_xlate_tests

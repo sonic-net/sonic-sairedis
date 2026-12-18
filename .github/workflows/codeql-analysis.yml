@@ -86,7 +86,7 @@ jobs:
         dpkg-deb -x libswsscommon-dev_${SWSSCOMMON_VER}_amd64.deb $(dirname $GITHUB_WORKSPACE)
       env:
         SWSSCOMMON_VER: "1.0.0"
-        SWSSCOMMON_REVISION: "1c90cc404aa1e75320771fc4984486bf3acfe5f5"
+        SWSSCOMMON_REVISION: "3caa533cb5c66366cf63949204dcdb0b1edfcf96"
 
     - if: matrix.language == 'cpp'
       name: Build repository
