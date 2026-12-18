@@ -73,6 +73,31 @@ sai_status_t saivs::acl_rule_set_outer_vlan(
     return SAI_STATUS_SUCCESS;
 }
 
+sai_status_t saivs::acl_rule_set_dscp(
+    const sai_attribute_value_t *value,
+    vpp_acl_rule_t *rule)
+{
+    SWSS_LOG_ENTER();
+
+    if (!value || !rule) {
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    if (!value->aclfield.enable) {
+        rule->dscp = 0;
+        rule->dscp_mask = 0;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    if (value->aclfield.data.u8 > 0x3f || value->aclfield.mask.u8 > 0x3f) {
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    rule->dscp_mask = value->aclfield.mask.u8;
+    rule->dscp = value->aclfield.data.u8 & rule->dscp_mask;
+    return SAI_STATUS_SUCCESS;
+}
+
 /*
  * Resolve entry constraints before translating fields so their order cannot
  * hide conflicting prefixes, IP_TYPE, EtherType or protocol-specific matches.

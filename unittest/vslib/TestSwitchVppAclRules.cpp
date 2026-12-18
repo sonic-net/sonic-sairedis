@@ -436,3 +436,102 @@ TEST(SwitchVppAclRules, OuterVlanMasksAndDisabledMatch)
     value.aclfield.mask.u16 = 0x1000;
     EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, acl_rule_set_outer_vlan(&value, &rule));
 }
+
+TEST(SwitchVppAclRules, DscpMasksAndDisabledMatch)
+{
+    sai_attribute_value_t value = {};
+    value.aclfield.enable = true;
+    vpp_acl_rule_t rule = {};
+
+    value.aclfield.data.u8 = 51;
+    value.aclfield.mask.u8 = 0x3f;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+    EXPECT_EQ(51, rule.dscp);
+    EXPECT_EQ(0x3f, rule.dscp_mask);
+
+    value.aclfield.data.u8 = 9;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+    EXPECT_EQ(9, rule.dscp);
+    EXPECT_EQ(0x3f, rule.dscp_mask);
+
+    value.aclfield.data.u8 = 0x33;
+    value.aclfield.mask.u8 = 0x30;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+    EXPECT_EQ(0x30, rule.dscp);
+    EXPECT_EQ(0x30, rule.dscp_mask);
+
+    value.aclfield.enable = false;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+    EXPECT_EQ(0, rule.dscp);
+    EXPECT_EQ(0, rule.dscp_mask);
+
+    value.aclfield.enable = true;
+    value.aclfield.data.u8 = 0;
+    value.aclfield.mask.u8 = 0x3f;
+    EXPECT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+    EXPECT_EQ(0, rule.dscp);
+    EXPECT_EQ(0x3f, rule.dscp_mask);
+
+    value.aclfield.data.u8 = 0x40;
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, acl_rule_set_dscp(&value, &rule));
+    value.aclfield.data.u8 = 51;
+    value.aclfield.mask.u8 = 0x40;
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, acl_rule_set_dscp(&value, &rule));
+    value.aclfield.mask.u8 = 0xff;
+    EXPECT_EQ(SAI_STATUS_INVALID_PARAMETER, acl_rule_set_dscp(&value, &rule));
+}
+
+TEST(SwitchVppAclRules, FamilyNeutralDscpRuleMatchesBothIpVersions)
+{
+    vpp_acl_rule_t rule = {};
+    sai_attribute_value_t value = {};
+    value.aclfield.enable = true;
+    value.aclfield.data.u8 = 10;
+    value.aclfield.mask.u8 = 0x3f;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+    std::vector<vpp_acl_rule_t> variants;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, expandAclRuleVariants(rule, AF_UNSPEC, false, false, false, variants));
+    EXPECT_EQ((PacketClasses{{AF_INET, 0}, {AF_INET6, 0}}), packetClasses(variants));
+    for (const auto &variant : variants) {
+        EXPECT_EQ(10, variant.dscp);
+        EXPECT_EQ(0x3f, variant.dscp_mask);
+        EXPECT_EQ(VPP_ACL_ACTION_API_DENY, variant.action);
+    }
+}
+
+TEST(SwitchVppAclRules, DscpOnlyPermitMirrorKeepsQualifier)
+{
+    sai_attribute_value_t value = {};
+    value.aclfield.enable = true;
+    value.aclfield.data.u8 = 51;
+    value.aclfield.mask.u8 = 0x3f;
+
+    struct Scenario {
+        bool table_v4;
+        bool table_v6;
+        PacketClasses expected;
+    };
+    const Scenario scenarios[] = {
+        {true, false, {{AF_INET, 0}}},
+        {false, true, {{AF_INET6, 0}}},
+    };
+    for (const auto &scenario : scenarios) {
+        vpp_acl_rule_t rule = {};
+        ASSERT_EQ(SAI_STATUS_SUCCESS, acl_rule_set_dscp(&value, &rule));
+        rule.action = VPP_ACL_ACTION_API_PERMIT;
+        rule.mirror = true;
+        rule.mirror_sw_if_index = 17;
+        std::vector<vpp_acl_rule_t> variants;
+        ASSERT_EQ(SAI_STATUS_SUCCESS, expandAclRuleVariants(rule, AF_UNSPEC, scenario.table_v4,
+                                                          scenario.table_v6, false, variants));
+        EXPECT_EQ(scenario.expected, packetClasses(variants));
+        for (const auto &variant : variants) {
+            EXPECT_EQ(51, variant.dscp);
+            EXPECT_EQ(0x3f, variant.dscp_mask);
+            EXPECT_EQ(0, variant.proto);
+            EXPECT_TRUE(variant.mirror);
+            EXPECT_EQ(17u, variant.mirror_sw_if_index);
+            EXPECT_EQ(VPP_ACL_ACTION_API_PERMIT, variant.action);
+        }
+    }
+}
