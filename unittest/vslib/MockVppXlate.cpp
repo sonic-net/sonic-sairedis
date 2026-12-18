@@ -894,7 +894,7 @@ extern "C" int __wrap_vpp_sr_steer_add_del(vpp_sr_steer_t *steer, bool is_del)
     auto& mock = vppMock();
     mock.srSteerCalls.push_back({*steer, is_del});
     mock.calls.push_back({"vpp_sr_steer_add_del", "", 0, 0, !is_del});
-    return 0;
+    return mock.srSteerResult;
 }
 
 extern "C" int __wrap_vpp_sr_set_encap_source(vpp_ip_addr_t *source)

@@ -681,3 +681,23 @@ TEST_F(SwitchVppBfdTest, SessionIsRemovedFromVppWhenItsSaiObjectCannotBeCreated)
     EXPECT_EQ(SAI_NULL_OBJECT_ID, trackedSession("10.0.0.3", "10.0.0.4", false));
     EXPECT_EQ(session, trackedSession("10.0.0.1", "10.0.0.2", false));
 }
+
+TEST_F(SwitchVppBfdTest, SessionVppFailsToRemoveIsKept)
+{
+    auto session = createWithTos(192);
+
+    vppMock().bfdDelResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, remove(session));
+
+    EXPECT_TRUE(exists(session));
+    EXPECT_EQ(session, trackedSession("10.0.0.1", "10.0.0.2", false));
+
+    // orchagent removes it again
+    vppMock().bfdDelResult = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, remove(session));
+
+    EXPECT_FALSE(exists(session));
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, trackedSession("10.0.0.1", "10.0.0.2", false));
+}

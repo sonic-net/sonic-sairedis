@@ -1044,7 +1044,8 @@ sai_status_t SwitchVpp::removeIpRoute(
             }
 
             if (isSRv6Nh) {
-                m_tunnel_mgr_srv6.remove_sidlist_route_entry(serializedObjectId, nh_oid);
+                // No undo: remove_internal, the only step after the delete, can't fail
+                CHECK_STATUS(m_tunnel_mgr_srv6.remove_sidlist_route_entry(serializedObjectId, nh_oid));
             } else {
                 CHECK_STATUS(IpRouteAddRemove(route_obj.get(), false));
 
