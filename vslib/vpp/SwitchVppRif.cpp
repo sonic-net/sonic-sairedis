@@ -743,8 +743,6 @@ sai_status_t SwitchVpp::asyncBfdStateUpdate(vpp_bfd_state_notif_t *bfd_notif)
     vpp_ip_addr_t_to_sai_ip_address_t(bfd_notif->local_addr, bfd_info.local_addr);
     vpp_ip_addr_t_to_sai_ip_address_t(bfd_notif->peer_addr, bfd_info.peer_addr);
 
-    BFD_MUTEX;
-
     // Find the BFD session
     auto it = m_bfd_info_map.find(bfd_info);
 
@@ -808,20 +806,14 @@ bool SwitchVpp::bfdSessionStateChanged(
     vpp_ip_addr_t_to_sai_ip_address_t(session.local_addr, bfd_info.local_addr);
     vpp_ip_addr_t_to_sai_ip_address_t(session.peer_addr, bfd_info.peer_addr);
 
-    sai_object_id_t bfd_oid;
+    auto it = m_bfd_info_map.find(bfd_info);
 
+    if (it == m_bfd_info_map.end())
     {
-        BFD_MUTEX;
-
-        auto it = m_bfd_info_map.find(bfd_info);
-
-        if (it == m_bfd_info_map.end())
-        {
-            return false;
-        }
-
-        bfd_oid = it->second;
+        return false;
     }
+
+    sai_object_id_t bfd_oid = it->second;
 
     // A session without a state change yet has no cached state: SONiC takes it to be DOWN
     sai_attribute_t attr;

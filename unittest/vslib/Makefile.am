@@ -58,6 +58,7 @@ if USE_VPP
 tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry.cpp \
 				TestVppTransaction.cpp \
 				TestSwitchVppRoute.cpp \
+				TestSwitchVppSRv6.cpp \
 				TestSwitchVppPbh.cpp \
 				TestSwitchVppTrim.cpp \
 				TestSwitchVppSflow.cpp \
@@ -66,12 +67,15 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
-				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp
+				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp TestSwitchVppMirror.cpp \
+				TestSwitchVppBfd.cpp
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
 				vpp_sonic_ext_subnet_decap_supported vpp_sonic_ext_subnet_decap_add_del \
 				vpp_ipip_tunnel_add vpp_ipip_tunnel_del vpp_get_swif_name vpp_sw_interface_find_by_ip \
+				vpp_my_sid_entry_add_del vpp_sidlist_add vpp_sidlist_del \
+				vpp_sr_steer_add_del vpp_sr_set_encap_source \
 				sw_interface_set_unnumbered \
 				ip_route_add_del_get_stats vpp_route_stats_query vpp_route_stats_dump_all \
 				vpp_intf_stats_query create_bvi_interface delete_bvi_interface \
@@ -84,6 +88,7 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				ip6_nbr_add_del \
 				set_sw_interface_l2_bridge interface_set_state refresh_interfaces_list \
 				vpp_set_mac_event_cb vpp_l2fib_dump vpp_bfd_session_dump vpp_ip_flow_hash_set set_interface_vrf \
+				bfd_udp_add bfd_udp_del bfd_udp_set_tos \
 				get_interface_vrf ip_vrf_add ip_vrf_del interface_ip_address_del_all \
 				init_vpp_client vpp_wait_for_events vpp_drain_events vpp_sync_for_events vpp_ev_dequeue \
 				interface_set_promiscuous set_l2_interface_vlan_tag_rewrite set_bridge_domain_flags \
@@ -106,7 +111,10 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_nat44_forwarding_enable_disable vpp_nat44_ed_output_interface_add_del \
 				vpp_nat44_static_mapping_add_del vpp_nat44_user_sessions_dump \
 				vpp_sflow_drop_monitoring_set vpp_sflow_drop_policer_set vpp_drop_reason_stats_dump \
-				sw_interface_feature_enable_disable
+				sw_interface_feature_enable_disable \
+				vpp_span_enable_disable vpp_gre_tunnel_add_del \
+				vpp_sonic_ext_mirror_encap_fixup_enable_disable \
+				interface_set_state_by_index get_sw_if_idx
 tests_LDFLAGS = $(foreach symbol,$(VPP_TEST_WRAPS),-Wl,--wrap=$(symbol))
 
 check_PROGRAMS = sai_vpp_xlate_tests
