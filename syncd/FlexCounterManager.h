@@ -17,7 +17,8 @@ namespace syncd
                     _In_ std::shared_ptr<sairedis::SaiInterface> vendorSai,
                     _In_ const std::string& dbCounters,
                     _In_ const std::string& supportingBulkInstances,
-                    _In_ const std::shared_ptr<VirtualOidTranslator>& translator = nullptr);
+                    _In_ const std::shared_ptr<VirtualOidTranslator>& translator = nullptr,
+                    _In_ bool authenticate = false);
 
             virtual ~FlexCounterManager() = default;
 
@@ -76,6 +77,8 @@ namespace syncd
                 std::shared_ptr<VirtualOidTranslator> m_translator;
 
                 std::string m_supportingBulkGroups;
+
+                bool m_authenticate;
     };
 }
 
