@@ -371,6 +371,10 @@ sai_status_t SwitchVpp::acl_rule_field_update(
         status = acl_rule_set_outer_vlan(value, rule);
         break;
 
+    case SAI_ACL_ENTRY_ATTR_FIELD_DSCP:
+        status = acl_rule_set_dscp(value, rule);
+        break;
+
     case SAI_ACL_ENTRY_ATTR_FIELD_ICMP_CODE:
     case SAI_ACL_ENTRY_ATTR_FIELD_ICMP_TYPE:
         if (rule->proto != 0 && rule->proto != IPPROTO_ICMP) {
