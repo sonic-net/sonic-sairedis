@@ -19,6 +19,23 @@ filegroup(
 )
 
 cc_binary(
+    name = "libMdioTest.so",
+    testonly = True,
+    srcs = ["MdioTestLib.c"],
+    linkshared = True,
+    tags = ["manual"],
+    deps = ["//:sai_headers"],
+)
+
+cc_binary(
+    name = "libMdioTestMissingSymbols.so",
+    testonly = True,
+    srcs = ["MdioTestLibMissingSymbols.c"],
+    linkshared = True,
+    tags = ["manual"],
+)
+
+cc_binary(
     name = "tests_binary",
     testonly = True,
     srcs = [
@@ -33,6 +50,7 @@ cc_binary(
         "TestConcurrentQueue.cpp",
         "TestFlexCounter.cpp",
         "TestFlowDump.cpp",
+        "TestGearboxMdioAccess.cpp",
         "TestImplicitDependency.cpp",
         "TestMdioIpcServer.cpp",
         "TestMySidWarmboot.cpp",
@@ -52,6 +70,10 @@ cc_binary(
         "//syncd:Asan.cpp",
     ] + glob(["*.h"]),
     copts = TEST_COPTS + ["-fno-access-control"],
+    data = [
+        ":libMdioTest.so",
+        ":libMdioTestMissingSymbols.so",
+    ],
     includes = ["."],
     linkopts = ["-pthread"] + CODE_COVERAGE_LINKOPTS,
     tags = ["manual"],

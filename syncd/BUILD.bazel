@@ -89,6 +89,7 @@ cc_library(
         "FlexCounter.cpp",
         "FlexCounterManager.cpp",
         "FlowDump.cpp",
+        "GearboxMdioAccess.cpp",
         "GlobalSwitchId.cpp",
         "HardReiniter.cpp",
         "ImplicitDependency.cpp",

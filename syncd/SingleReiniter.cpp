@@ -21,6 +21,7 @@ SingleReiniter::SingleReiniter(
         _In_ std::shared_ptr<VirtualOidTranslator> translator,
         _In_ std::shared_ptr<sairedis::SaiInterface> sai,
         _In_ std::shared_ptr<NotificationHandler> handler,
+        _In_ std::shared_ptr<GearboxMdioAccess> gearboxMdioAccess,
         _In_ const ObjectIdMap& vidToRidMap,
         _In_ const ObjectIdMap& ridToVidMap,
         _In_ const std::vector<std::string>& asicKeys):
@@ -30,7 +31,8 @@ SingleReiniter::SingleReiniter(
     m_asicKeys(asicKeys),
     m_translator(translator),
     m_client(client),
-    m_handler(handler)
+    m_handler(handler),
+    m_gearboxMdioAccess(gearboxMdioAccess)
 {
     SWSS_LOG_ENTER();
 
@@ -262,6 +264,8 @@ void SingleReiniter::processSwitches()
          */
 
         m_handler->updateNotificationsPointers(attrCount, attrList); // TODO need per switch template static
+
+        m_gearboxMdioAccess->updateMdioPointers(attrCount, attrList);
 
         /*
          * Now we need to select only attributes MANDATORY_ON_CREATE and
