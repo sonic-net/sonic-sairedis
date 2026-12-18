@@ -111,6 +111,11 @@ typedef struct vpp_ip_addr_ {
         bool mirror;
         uint32_t mirror_sw_if_index;
         uint32_t mirror_flags;
+        /* Match VXLAN inner IP prefixes and VNI and replace the inner source MAC. */
+        bool rewrite_inner_src_mac;
+        uint32_t tunnel_vni;
+        uint32_t tunnel_vni_mask;
+        uint8_t inner_src_mac[6];
         /*
          * Match only packets received on this interface. Empty for any, which
          * is what a rule with no SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS gets. The
