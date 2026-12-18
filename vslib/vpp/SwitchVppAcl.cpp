@@ -1566,7 +1566,14 @@ sai_status_t SwitchVpp::AclTblConfig(
     CHECK_STATUS_ACLTBLCONFIG(get_sorted_aces(tbl_oid, n_total_entries, aces,
                                               ordered_aces));
 
-    SWSS_LOG_INFO("Total ACL entries: %ld", n_total_entries);
+    // Marks the tunnel-terminated entries, which fill_acl_rules() compiles
+    // into the tunnel termination ACL instead of the regular one.
+    size_t n_entries = 0;
+    size_t n_tunterm_entries = 0;
+    count_tunterm_acl_rules(aces, ordered_aces, n_entries, n_tunterm_entries);
+
+    SWSS_LOG_INFO("Tunterm acl count: %zu, regular acl count: %zu, total: %zu",
+                  n_tunterm_entries, n_entries, n_total_entries);
 
     // Determine the table's IP family so address-less rules (e.g. an Everflow
     // mirror rule matching only on L4 protocol) get emitted with the correct
@@ -1660,9 +1667,12 @@ sai_status_t SwitchVpp::AclTblConfig(
                        sai_serialize_object_id(tbl_oid).c_str(), deferred_mirror_count);
     }
 
-    if (status == SAI_STATUS_SUCCESS && tunterm_acl != NULL) {
+    // tunterm_acl is NULL when the table has no tunnel-terminated entry left,
+    // and tunterm_acl_add_replace() then deletes the table's tunnel
+    // termination ACL, if it has one.
+    if (status == SAI_STATUS_SUCCESS) {
         status = tunterm_acl_add_replace(tunterm_acl, tbl_oid);
-    } else if (status != SAI_STATUS_SUCCESS) {
+    } else {
         SWSS_LOG_ERROR("ACL plugin operation failed, skipping tunterm "
                        "configuration. status %d", status);
     }

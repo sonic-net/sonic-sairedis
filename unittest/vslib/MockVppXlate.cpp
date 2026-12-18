@@ -212,6 +212,178 @@ extern "C" int __wrap_vpp_acl_interface_get_acl_list(const char *name,
     return 0;
 }
 
+/*
+ * vpp_acl_add_replace() and vpp_acl_del(), recorded in aclCalls and aclDels,
+ * and in calls as name: ACL name, empty for a delete; id: ACL index;
+ * flag: replace. A new ACL gets nextAclIndex.
+ */
+extern "C" int __wrap_vpp_acl_add_replace(vpp_acl_t *acl, uint32_t *acl_index, bool is_replace)
+{
+    SWSS_LOG_ENTER();
+
+    int result = vppMock().aclAddReplaceResult;
+
+    if (!vppMock().aclAddReplaceResults.empty())
+    {
+        result = vppMock().aclAddReplaceResults.front();
+        vppMock().aclAddReplaceResults.erase(vppMock().aclAddReplaceResults.begin());
+    }
+
+    VppAclCall call{is_replace, *acl_index, acl->acl_name ? acl->acl_name : "",
+        std::vector<vpp_acl_rule_t>(acl->rules, acl->rules + acl->count)};
+
+    if (result == 0 && !is_replace)
+    {
+        call.index = vppMock().nextAclIndex++;
+        *acl_index = call.index;
+    }
+
+    if (result == 0)
+    {
+        vppMock().acls[call.index] = call.rules;
+    }
+
+    vppMock().calls.push_back({"vpp_acl_add_replace", call.name, call.index, 0, is_replace});
+    vppMock().aclCalls.push_back(std::move(call));
+
+    return result;
+}
+
+extern "C" int __wrap_vpp_acl_del(uint32_t acl_index)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().aclDels.push_back(acl_index);
+    vppMock().calls.push_back({"vpp_acl_del", "", acl_index, 0, false});
+
+    if (vppMock().aclDelResult == 0)
+    {
+        vppMock().acls.erase(acl_index);
+    }
+
+    return vppMock().aclDelResult;
+}
+
+/*
+ * vpp_tunterm_acl_add_replace(), vpp_tunterm_acl_del() and
+ * vpp_tunterm_acl_interface_add_del(), recorded in tuntermCalls, tuntermDels and
+ * tuntermBinds, and in calls as name: ACL name, empty for a delete, interface for
+ * a bind; id: tunnel termination ACL index; flag: replace, or bind. An index of
+ * ~0 asks for a new ACL, which gets nextTuntermIndex.
+ */
+extern "C" int __wrap_vpp_tunterm_acl_add_replace(uint32_t *tunterm_index, uint32_t count,
+        vpp_tunterm_acl_t *acl)
+{
+    SWSS_LOG_ENTER();
+
+    int result = vppMock().tuntermAddReplaceResult;
+    bool is_replace = *tunterm_index != ~0u;
+
+    VppTuntermAclCall call{is_replace, *tunterm_index, acl->acl_name ? acl->acl_name : "",
+        std::vector<vpp_tunterm_acl_rule_t>(acl->rules, acl->rules + count)};
+
+    if (result == 0 && !is_replace)
+    {
+        call.index = vppMock().nextTuntermIndex++;
+        *tunterm_index = call.index;
+    }
+
+    if (result == 0)
+    {
+        vppMock().tuntermAcls[call.index] = call.rules;
+    }
+
+    vppMock().calls.push_back({"vpp_tunterm_acl_add_replace", call.name, call.index, 0, is_replace});
+    vppMock().tuntermCalls.push_back(std::move(call));
+
+    return result;
+}
+
+extern "C" int __wrap_vpp_tunterm_acl_del(uint32_t tunterm_index)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().tuntermDels.push_back(tunterm_index);
+    vppMock().calls.push_back({"vpp_tunterm_acl_del", "", tunterm_index, 0, false});
+
+    if (vppMock().tuntermDelResult == 0)
+    {
+        vppMock().tuntermAcls.erase(tunterm_index);
+        vppMock().tuntermBinds.erase(tunterm_index);
+    }
+
+    return vppMock().tuntermDelResult;
+}
+
+extern "C" int __wrap_vpp_tunterm_acl_interface_add_del(uint32_t tunterm_index, bool is_bind,
+        const char *hwif_name)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back({"vpp_tunterm_acl_interface_add_del", hwif_name, tunterm_index, 0, is_bind});
+
+    if (vppMock().tuntermBindFailures.count(std::make_tuple(tunterm_index, std::string(hwif_name), is_bind)))
+    {
+        return -1;
+    }
+
+    if (is_bind)
+    {
+        vppMock().tuntermBinds[tunterm_index].insert(hwif_name);
+    }
+    else
+    {
+        vppMock().tuntermBinds[tunterm_index].erase(hwif_name);
+    }
+
+    return 0;
+}
+
+/*
+ * vpp_sonic_ext_ip2me_enable_disable(), recorded in the set of enabled
+ * interfaces and in calls as name: interface; flag: enable.
+ */
+extern "C" int __wrap_vpp_sonic_ext_ip2me_enable_disable(const char *hwif_name, bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back({"vpp_sonic_ext_ip2me_enable_disable", hwif_name, 0, 0, enable});
+
+    if (vppMock().ip2meFailures.count({hwif_name, enable}))
+    {
+        return -1;
+    }
+
+    if (enable)
+    {
+        vppMock().ip2meEnabled.insert(hwif_name);
+    }
+    else
+    {
+        vppMock().ip2meEnabled.erase(hwif_name);
+    }
+
+    return 0;
+}
+
+/*
+ * vpp_sonic_ext_egress_mirror_enable_disable(), recorded in egressMirrorEnabled
+ * and in calls as flag: enable.
+ */
+extern "C" int __wrap_vpp_sonic_ext_egress_mirror_enable_disable(bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back({"vpp_sonic_ext_egress_mirror_enable_disable", "", 0, 0, enable});
+
+    if (vppMock().egressMirrorResult == 0)
+    {
+        vppMock().egressMirrorEnabled = enable;
+    }
+
+    return vppMock().egressMirrorResult;
+}
+
 bool VppMock::isAdminUp(const std::string& hwif) const
 {
     SWSS_LOG_ENTER();
@@ -583,6 +755,23 @@ extern "C" int __wrap_vpp_rule_stats_query(vpp_rule_stats_type_t type, uint32_t 
     SWSS_LOG_ENTER();
 
     vppMock().ruleStatsCalls.push_back({type, table_index, rule_index});
+
+    const auto rule = std::make_pair(table_index, rule_index);
+
+    if (vppMock().ruleStatsFailures.count(rule))
+    {
+        return -1;
+    }
+
+    auto it = vppMock().ruleStats.find(rule);
+
+    if (it != vppMock().ruleStats.end())
+    {
+        *stats = it->second;
+        stats->ace_index = rule_index;
+
+        return 0;
+    }
 
     if (vppMock().pbhStatsResult != 0)
     {

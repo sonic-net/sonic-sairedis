@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 struct VppCall
@@ -105,6 +106,31 @@ struct VppAclListCall
     std::string hwif_name;
     std::vector<uint32_t> ingress;
     std::vector<uint32_t> egress;
+};
+
+/**
+ * @brief One vpp_acl_add_replace() call: the index of the ACL it replaced, or
+ * the index VPP gave a new one, and the rules, copied as the caller frees them.
+ */
+struct VppAclCall
+{
+    bool is_replace;
+    uint32_t index;
+    std::string name;
+    std::vector<vpp_acl_rule_t> rules;
+};
+
+/**
+ * @brief One vpp_tunterm_acl_add_replace() call: the index of the tunnel
+ * termination ACL it replaced, or the index VPP gave a new one, and the rules,
+ * copied as the caller frees them.
+ */
+struct VppTuntermAclCall
+{
+    bool is_replace;
+    uint32_t index;
+    std::string name;
+    std::vector<vpp_tunterm_acl_rule_t> rules;
 };
 
 /**
@@ -315,6 +341,39 @@ struct VppMock
     std::vector<uint32_t> pbhTableDels;
     std::vector<VppPbhAttachCall> pbhAttachCalls;
     std::vector<VppRuleStatsCall> ruleStatsCalls;
+    // Counters vpp_rule_stats_query() returns by (table index, rule index), and
+    // the rules it fails for; any other rule gets pbhStats
+    std::map<std::pair<uint32_t, uint32_t>, vpp_ace_stats_t> ruleStats;
+    std::set<std::pair<uint32_t, uint32_t>> ruleStatsFailures;
+    // ACL plugin ACLs: the results of vpp_acl_add_replace(), consumed in call
+    // order before aclAddReplaceResult applies, and of vpp_acl_del(); the index
+    // the next new ACL gets; the calls made; and the rules of each ACL VPP holds.
+    std::vector<int> aclAddReplaceResults;
+    int aclAddReplaceResult = 0;
+    int aclDelResult = 0;
+    uint32_t nextAclIndex = 1000;
+    std::vector<VppAclCall> aclCalls;
+    std::vector<uint32_t> aclDels;
+    std::map<uint32_t, std::vector<vpp_acl_rule_t>> acls;
+    // Tunnel termination ACLs: the results of vpp_tunterm_acl_add_replace() and
+    // vpp_tunterm_acl_del(); the index the next new one gets; the calls made; the
+    // rules of each one VPP holds; the interfaces each is bound to; and the
+    // (index, interface, bind) calls of vpp_tunterm_acl_interface_add_del() that fail.
+    int tuntermAddReplaceResult = 0;
+    int tuntermDelResult = 0;
+    uint32_t nextTuntermIndex = 3000;
+    std::vector<VppTuntermAclCall> tuntermCalls;
+    std::vector<uint32_t> tuntermDels;
+    std::map<uint32_t, std::vector<vpp_tunterm_acl_rule_t>> tuntermAcls;
+    std::map<uint32_t, std::set<std::string>> tuntermBinds;
+    std::set<std::tuple<uint32_t, std::string, bool>> tuntermBindFailures;
+    // sonic_ext ip2me: the interfaces it is enabled on, and the (interface,
+    // enable) calls that fail
+    std::set<std::string> ip2meEnabled;
+    std::set<std::pair<std::string, bool>> ip2meFailures;
+    // sonic_ext egress mirror: whether it is enabled, and the toggle's result
+    bool egressMirrorEnabled = false;
+    int egressMirrorResult = 0;
     int aclListResult = 0;
     int aclListReadResult = 0;
     std::vector<VppAclListResult> aclListResults;
