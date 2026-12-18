@@ -443,8 +443,25 @@ sai_status_t SwitchVpp::acl_rule_field_update(
         // the rule a mirrored permit, do not let PACKET_ACTION clobber it (attribute
         // order is not guaranteed). The mirror-action path forwards the original
         // packet regardless, so the combination behaves as "forward + clone".
-        if (!rule->mirror) {
+        if (!rule->mirror && !rule->rewrite_inner_src_mac && value->aclaction.enable) {
             acl_rule_set_action(value, rule);
+        }
+        break;
+
+    case SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI:
+        if (value->aclfield.data.u32 > 0xffffffU) {
+            return SAI_STATUS_INVALID_PARAMETER;
+        }
+        rule->tunnel_vni = value->aclfield.data.u32;
+        rule->tunnel_vni_mask = value->aclfield.mask.u32 & 0xffffffU;
+        break;
+
+    case SAI_ACL_ENTRY_ATTR_ACTION_SET_INNER_SRC_MAC:
+        if (value->aclaction.enable) {
+            rule->action = VPP_ACL_ACTION_API_PERMIT;
+            rule->rewrite_inner_src_mac = true;
+            memcpy(rule->inner_src_mac, value->aclaction.parameter.mac,
+                   sizeof(rule->inner_src_mac));
         }
         break;
 
@@ -967,11 +984,7 @@ sai_status_t SwitchVpp::fill_acl_rules(
     // An egress table therefore drops its IN_PORTS entries, and a deferred
     // mirror becomes an immediate one, so its other entries still program.
     //
-    // Resolved lazily, and only for an entry that needs it, so a table with no
-    // such entry keeps behaving exactly as it did before this feature.  An unreadable stage is treated as not-egress: the attribute is
-    // MANDATORY_ON_CREATE on a table we are in the middle of programming, so
-    // this should be unreachable, and failing here would take the whole table
-    // down for a check that is only a guard.
+    // Resolve the stage only for entries that need a direction check.
     enum { STAGE_UNKNOWN, STAGE_EGRESS, STAGE_NOT_EGRESS } tbl_stage = STAGE_UNKNOWN;
 
     auto table_is_egress = [&]() -> bool {
@@ -980,8 +993,7 @@ sai_status_t SwitchVpp::fill_acl_rules(
 
             attr.id = SAI_ACL_TABLE_ATTR_ACL_STAGE;
             if (get(SAI_OBJECT_TYPE_ACL_TABLE, tbl_oid, 1, &attr) != SAI_STATUS_SUCCESS) {
-                SWSS_LOG_ERROR("Failed to get stage of ACL table %s carrying an IN_PORTS entry, "
-                               "assuming ingress",
+                SWSS_LOG_ERROR("Failed to get stage of ACL table %s",
                                sai_serialize_object_id(tbl_oid).c_str());
                 tbl_stage = STAGE_NOT_EGRESS;
             } else {
@@ -1041,6 +1053,19 @@ sai_status_t SwitchVpp::fill_acl_rules(
                 return status;
             }
 
+            // A rewrite rule uses the VXLAN inner tuple. Reject attributes
+            // that would otherwise be interpreted as part of that tuple.
+            const auto *attrs_begin = p_ace->attrs;
+            const auto *attrs_end = attrs_begin + p_ace->attrs_count;
+            const bool is_vxlan_rewrite = std::any_of(attrs_begin, attrs_end,
+                [](const sai_attribute_t &entry_attr) {
+                    return entry_attr.id == SAI_ACL_ENTRY_ATTR_ACTION_SET_INNER_SRC_MAC &&
+                           entry_attr.value.aclaction.enable;
+                });
+            if (is_vxlan_rewrite && !table_is_egress()) {
+                return SAI_STATUS_NOT_SUPPORTED;
+            }
+
             // Record the base index for this ACE
             ace.vpp_rule_base_index = acl_rule_index;
             uint32_t rules_added = 0;
@@ -1053,6 +1078,40 @@ sai_status_t SwitchVpp::fill_acl_rules(
                     SWSS_LOG_INFO("Type %s attrib id %s",
                         sai_serialize_object_type(SAI_OBJECT_TYPE_ACL_ENTRY).c_str(),
                         meta->attridname);
+                }
+
+                if (is_vxlan_rewrite) {
+                    switch (attr->id) {
+                    case SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_IP:
+                    case SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_IPV6:
+                    case SAI_ACL_ENTRY_ATTR_FIELD_INNER_DST_IP:
+                    case SAI_ACL_ENTRY_ATTR_FIELD_INNER_DST_IPV6:
+                    case SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI:
+                    case SAI_ACL_ENTRY_ATTR_ACTION_SET_INNER_SRC_MAC:
+                    case SAI_ACL_ENTRY_ATTR_ACTION_COUNTER:
+                    case SAI_ACL_ENTRY_ATTR_PRIORITY:
+                    case SAI_ACL_ENTRY_ATTR_TABLE_ID:
+                    case SAI_ACL_ENTRY_ATTR_ADMIN_STATE:
+                        break;
+                    case SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION:
+                        if (attr->value.aclaction.enable &&
+                            attr->value.aclaction.parameter.s32 != SAI_PACKET_ACTION_FORWARD) {
+                            return SAI_STATUS_NOT_SUPPORTED;
+                        }
+                        break;
+                    default:
+                        if (!meta ||
+                            (meta->isaclfield && attr->value.aclfield.enable) ||
+                            (meta->isaclaction && attr->value.aclaction.enable)) {
+                            SWSS_LOG_ERROR("Unsupported VXLAN inner rewrite ACL attribute %d",
+                                           attr->id);
+                            return SAI_STATUS_NOT_SUPPORTED;
+                        }
+                        continue;
+                    }
+                } else if (attr->id == SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI &&
+                           attr->value.aclfield.enable) {
+                    return SAI_STATUS_NOT_SUPPORTED;
                 }
 
                 if (attr->id == SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE) {
@@ -1368,7 +1427,7 @@ sai_status_t SwitchVpp::acl_add_replace(
 
     status = vpp_acl_add_replace(acl, &acl_swindex, acl_replace);
     if (status == -ENOTSUP) {
-        // An entry needs the sonic_ext ACL API (in-port, outer VLAN, mirror).
+        // An entry needs the sonic_ext ACL API for its qualifier or action.
         SWSS_LOG_ERROR("ACL table %s needs the sonic_ext ACL API, which VPP does not provide",
                        tbl_sid.c_str());
         return SAI_STATUS_NOT_SUPPORTED;

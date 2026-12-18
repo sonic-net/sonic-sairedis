@@ -304,7 +304,8 @@ sai_status_t SwitchVpp::IpRouteAddRemove(
                 m_tunnel_mgr.get_tunnel_if(nxt_grp_member->tunnel_nh_oid,
                                            route_entry.vr_id,
                                            nxt_grp_member->sw_if_index,
-                                           is_add) != SAI_STATUS_SUCCESS) {
+                                           is_add,
+                                           &nxt_grp_member->addr) != SAI_STATUS_SUCCESS) {
                 SWSS_LOG_ERROR("No tunnel interface for route %s next hop %s",
                                serializedObjectId.c_str(),
                                sai_serialize_object_id(nxt_grp_member->tunnel_nh_oid).c_str());
@@ -504,7 +505,8 @@ sai_status_t SwitchVpp::IpRoutePathAddRemove(
 
     if (member->tunnel_nh_oid != SAI_NULL_OBJECT_ID &&
         m_tunnel_mgr.get_tunnel_if(member->tunnel_nh_oid, route_entry.vr_id,
-                                   member->sw_if_index, is_add) != SAI_STATUS_SUCCESS) {
+                                   member->sw_if_index, is_add,
+                                   &member->addr) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("No tunnel interface for route %s next hop %s",
                        serializedObjectId.c_str(),
                        sai_serialize_object_id(member->tunnel_nh_oid).c_str());
@@ -866,9 +868,10 @@ sai_status_t SwitchVpp::updateIpRoute(
             has_old_counter_stats = true;
         }
 
-        // Whether IpRouteAddRemove() programs a FORWARD route through this next
-        // hop or next hop group as VPP paths.
-        auto has_paths = [this](sai_object_id_t next_hop) {
+        // VPP can replace a set of paths in place only when it fits in one
+        // ip_route_add_del request. Check both sets so rollback can replace
+        // the route in one request too.
+        auto can_replace_paths = [this](sai_object_id_t next_hop) {
             nexthop_grp_config_t *nxthop_group = NULL;
             sai_status_t status = SAI_STATUS_FAILURE;
             switch (RealObjectIdManager::objectTypeQuery(next_hop))
@@ -882,17 +885,18 @@ sai_status_t SwitchVpp::updateIpRoute(
                 default:
                     break;
             }
+            const bool fits = status == SAI_STATUS_SUCCESS && nxthop_group &&
+                nxthop_group->nmembers <= UINT8_MAX;
             free(nxthop_group);
-            return status == SAI_STATUS_SUCCESS;
+            return fits;
         };
 
         // A FORWARD route moving to another next hop or ECMP group gets its VPP
-        // paths swapped in one step. Withdrawing the route first leaves the
-        // prefix without paths until the add, and its packets fall through to
-        // the covering route, or are dropped for the default route.
+        // paths swapped in one step when both sets fit. Larger groups use the
+        // delete/add path, which can program their paths in multiple batches.
         const bool replace = old_action == SAI_PACKET_ACTION_FORWARD &&
             new_action == SAI_PACKET_ACTION_FORWARD &&
-            has_paths(old_next_hop) && has_paths(new_next_hop);
+            can_replace_paths(old_next_hop) && can_replace_paths(new_next_hop);
 
         // The undos that put the old route back read route_db_obj. set_internal
         // is the last step, so the stored route still has its old attributes

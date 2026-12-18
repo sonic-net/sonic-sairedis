@@ -1540,11 +1540,10 @@ vl_api_ip_route_add_del_reply_t_handler (vl_api_ip_route_add_del_reply_t *msg)
         if (!stats_index) {
             return;
         }
-        set_reply_status(retval);
-        if (stats_index && retval == 0) {
+        if (retval == 0) {
             *stats_index = ntohl(msg->stats_index);
         }
-        release_index(msg->context);
+        complete_tagged_reply(msg->context, retval);
     } else {
         set_reply_status(retval);
     }
@@ -1607,15 +1606,21 @@ vl_api_l2_interface_vlan_tag_rewrite_reply_t_handler (vl_api_l2_interface_vlan_t
 static void
 vl_api_bvi_create_reply_t_handler (vl_api_bvi_create_reply_t *msg)
 {
+    u32 *sw_if_index = (u32 *) get_index_ptr(msg->context);
+    if (!sw_if_index) {
+        return;
+    }
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    if (retval == 0) {
+        *sw_if_index = ntohl(msg->sw_if_index);
+    }
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
 vl_api_bvi_delete_reply_t_handler (vl_api_bvi_delete_reply_t *msg)
 {
-    int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, (int)ntohl((uint32_t)msg->retval));
 }
 
 static void
@@ -3138,7 +3143,7 @@ static void get_base_msg_id()
     msg_base_lookup_name = format (0, "sonic_ext_acl_%08x%c", sonic_ext_acl_api_version, 0);
     sonic_ext_acl_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     if (sonic_ext_acl_msg_id_base == (u16) ~0) {
-        SAIVPP_WARN("VPP has no sonic_ext_acl API: ACL in-port, outer-VLAN and mirror are not supported");
+        SAIVPP_WARN("VPP has no sonic_ext_acl API: extended ACL matches and actions are not supported");
     }
 }
 
@@ -3441,19 +3446,15 @@ dump_interface_table (vat_main_t *vam)
 
 static u32 get_swif_idx (vat_main_t *vam, const char *ifname)
 {
-    hash_pair_t *p;
-    u8 *name;
-    u32 value;
-    u32 found = (u32) -1;
+    if (!ifname) {
+        return UINT32_MAX;
+    }
 
     INTF_TABLE_LOCK();
-    hash_foreach_pair (p, vam->sw_if_index_by_interface_name, ({
-                name = (u8 *) (p->key);
-                value = (u32) p->value[0];
-                if (strcmp((char *) name, ifname) == 0) { found = value; }
-            }));
+    uword *value = hash_get_mem(vam->sw_if_index_by_interface_name, ifname);
+    u32 idx = value ? (u32) *value : UINT32_MAX;
     INTF_TABLE_UNLOCK();
-    return found;
+    return idx;
 }
 
 static const char * get_swif_name (vat_main_t *vam, const u32 swif_idx)
@@ -4192,45 +4193,24 @@ int mpls_route_add_del (vpp_mpls_route_t *route, bool is_add)
     return ret;
 }
 
-int ip_route_add_del_get_stats (vpp_ip_route_t *prefix, bool is_add, uint32_t *stats_index)
+/* Called with VPP_LOCK held so all batches use the same command connection. */
+static int ip_route_send_path_batch(const vpp_ip_route_t *prefix,
+        unsigned int offset, unsigned int path_count, bool is_add, uint32_t *stats_index)
 {
-    u32 idx, path_count = 1;
     vat_main_t *vam = &vat_main;
-    vpp_ip_addr_t *addr;
+    const vpp_ip_addr_t *addr;
     vl_api_ip_route_t *ip_route;
     vl_api_address_t *api_addr;
     vl_api_ip_route_add_del_t *mp;
     int ret;
 
-    VPP_LOCK();
-
-    if (stats_index) {
-        *stats_index = UINT32_MAX;
-    }
-
-    path_count = prefix->nexthop_cnt;
-
-    if (prefix->prefix_addr.sa_family != AF_INET &&
-        prefix->prefix_addr.sa_family != AF_INET6) {
-        VPP_UNLOCK();
+    if (path_count > UINT8_MAX) {
         return -EINVAL;
     }
 
-    for (unsigned int i = 0; i < path_count; i++) {
-        if (prefix->nexthop[i].addr.sa_family != AF_INET &&
-            prefix->nexthop[i].addr.sa_family != AF_INET6) {
-            VPP_UNLOCK();
-            return -EINVAL;
-        }
-    }
-
-    uint32_t context = VPP_INVALID_CTX_INDEX;
-    if (stats_index) {
-        context = store_ptr(stats_index);
-        if (context == VPP_INVALID_CTX_INDEX) {
-            VPP_UNLOCK();
-            return -ENOMEM;
-        }
+    uint32_t context = store_ptr(stats_index);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        return -ENOMEM;
     }
 
     __plugin_msg_base = ip_msg_id_base;
@@ -4242,19 +4222,19 @@ int ip_route_add_del_get_stats (vpp_ip_route_t *prefix, bool is_add, uint32_t *s
     addr = &prefix->prefix_addr;
 
     if (addr->sa_family == AF_INET) {
-        struct sockaddr_in *ip4 = &addr->addr.ip4;
+        const struct sockaddr_in *ip4 = &addr->addr.ip4;
         api_addr->af = ADDRESS_IP4;
         memcpy(api_addr->un.ip4, &ip4->sin_addr.s_addr, sizeof(api_addr->un.ip4));
     } else if (addr->sa_family == AF_INET6) {
-        struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
+        const struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
         api_addr->af = ADDRESS_IP6;
         memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
     }
     ip_route->prefix.len = (u8)prefix->prefix_len;
-    ip_route->n_paths = (u8)path_count;
+    ip_route->n_paths = (uint8_t)path_count;
 
     for (unsigned int i = 0; i < path_count; i++) {
-        vpp_ip_nexthop_t *nexthop = &prefix->nexthop[i];
+        const vpp_ip_nexthop_t *nexthop = &prefix->nexthop[offset + i];
         vl_api_fib_path_t *fib_path = &ip_route->paths[i];
         vl_api_address_union_t *nh_addr = &fib_path->nh.address;
         memset (fib_path, 0, sizeof (*fib_path));
@@ -4262,7 +4242,7 @@ int ip_route_add_del_get_stats (vpp_ip_route_t *prefix, bool is_add, uint32_t *s
            fib_path->sw_if_index = htonl(nexthop->sw_if_index);
         }
         else if (nexthop->hwif_name) {
-            idx = get_swif_idx(vam, nexthop->hwif_name);
+            u32 idx = get_swif_idx(vam, nexthop->hwif_name);
             if (idx != (u32) -1) {
                 fib_path->sw_if_index = htonl(idx);
             } else {
@@ -4275,11 +4255,11 @@ int ip_route_add_del_get_stats (vpp_ip_route_t *prefix, bool is_add, uint32_t *s
         addr = &nexthop->addr;
 
         if (addr->sa_family == AF_INET) {
-            struct sockaddr_in *ip4 = &addr->addr.ip4;
+            const struct sockaddr_in *ip4 = &addr->addr.ip4;
             memcpy(nh_addr->ip4, &ip4->sin_addr.s_addr, sizeof(nh_addr->ip4));
             fib_path->proto = htonl(FIB_API_PATH_NH_PROTO_IP4);
         } else if (addr->sa_family == AF_INET6) {
-            struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
+            const struct sockaddr_in6 *ip6 =  &addr->addr.ip6;
             memcpy(nh_addr->ip6, &ip6->sin6_addr.s6_addr, sizeof(nh_addr->ip6));
             fib_path->proto = htonl(FIB_API_PATH_NH_PROTO_IP6);
         }
@@ -4313,25 +4293,78 @@ int ip_route_add_del_get_stats (vpp_ip_route_t *prefix, bool is_add, uint32_t *s
 
     mp->is_add = is_add;
     mp->is_multipath = prefix->is_multipath;
-    if (context) {
-        mp->context = context;
-    }
+    mp->context = context;
 
     S (mp);
 
     WR (ret);
 
-    if (context && get_index_ptr(context) != (uintptr_t) NULL) {
-        release_index(context);
+    if (get_index_ptr(context)) {
+        ret = -ETIMEDOUT;
+    }
+    return vpp_normalize_ret(finish_tagged_request(context, ret), !is_add, __func__);
+}
+
+int ip_route_add_del_get_stats(vpp_ip_route_t *prefix, bool is_add, uint32_t *stats_index)
+{
+    if (stats_index) {
+        *stats_index = UINT32_MAX;
+    }
+    if (prefix->prefix_addr.sa_family != AF_INET && prefix->prefix_addr.sa_family != AF_INET6) {
+        return -EINVAL;
     }
 
-    ret = vpp_normalize_ret(ret, !is_add, __func__);
+    unsigned int path_count = prefix->nexthop_cnt;
+    if (path_count > UINT8_MAX && !prefix->is_multipath) {
+        return -EINVAL;
+    }
+    for (unsigned int i = 0; i < path_count; i++) {
+        if (prefix->nexthop[i].addr.sa_family != AF_INET &&
+            prefix->nexthop[i].addr.sa_family != AF_INET6) {
+            return -EINVAL;
+        }
+    }
 
-    if (ret) { SAIVPP_ERROR("%s failed(%d) vrf %u prefix_len %u is_add %d", __func__, ret, prefix->vrf_id, prefix->prefix_len, is_add); }
-    else { SAIVPP_INFO("%s vrf %u prefix_len %u is_add %d", __func__, prefix->vrf_id, prefix->prefix_len, is_add); }
-
+    VPP_LOCK();
+    unsigned int offset = 0;
+    const unsigned int max_batch_paths = UINT8_MAX;
+    uint32_t batch_stats = UINT32_MAX;
+    int ret;
+    do {
+        unsigned int count = clib_min(path_count - offset, max_batch_paths);
+        ret = ip_route_send_path_batch(prefix, offset, count, is_add, &batch_stats);
+        if (ret) {
+            unsigned int rollback = offset;
+            if (path_count > UINT8_MAX && ret == -ETIMEDOUT) {
+                /* A timed-out request may have already changed the FIB. */
+                rollback += count;
+            }
+            while (rollback) {
+                unsigned int start = ((rollback - 1) / max_batch_paths) * max_batch_paths;
+                int status = ip_route_send_path_batch(prefix, start, rollback - start,
+                                                      !is_add, &batch_stats);
+                if (status) {
+                    SAIVPP_ERROR("IP route rollback failed (%d) vrf %u paths %u-%u",
+                                 status, prefix->vrf_id, start, rollback - 1);
+                }
+                rollback = start;
+            }
+            break;
+        }
+        offset += count;
+    } while (offset < path_count);
     VPP_UNLOCK();
 
+    if (ret) {
+        SAIVPP_ERROR("%s failed (%d) vrf %u prefix_len %u is_add %d at path %u of %u",
+                     __func__, ret, prefix->vrf_id, prefix->prefix_len, is_add, offset, path_count);
+    } else {
+        if (stats_index) {
+            *stats_index = batch_stats;
+        }
+        SAIVPP_INFO("%s vrf %u prefix_len %u is_add %d paths %u",
+                    __func__, prefix->vrf_id, prefix->prefix_len, is_add, path_count);
+    }
     return ret;
 }
 
@@ -4459,7 +4492,7 @@ static void vpp_acl_prefix_encode (const vpp_ip_addr_t *addr, const vpp_ip_addr_
 static bool vpp_acl_rule_has_ext (const vpp_acl_rule_t *in_rule)
 {
     return in_rule->in_hwif_name[0] != '\0' || in_rule->outer_vlan_id_mask != 0 ||
-           in_rule->mirror;
+           in_rule->mirror || in_rule->rewrite_inner_src_mac;
 }
 
 /*
@@ -4529,6 +4562,12 @@ static int vpp_acl_rule_encode (vat_main_t *vam, uint32_t idx, const vpp_acl_rul
             vpp_ext->mirror_flags =
                 (vl_api_sonic_acl_mirror_flags_t) htonl(in_rule->mirror_flags);
         }
+        if (in_rule->rewrite_inner_src_mac) {
+            ext_flags |= SONIC_ACL_EXT_SET_INNER_SRC_MAC;
+            vpp_ext->tunnel_vni = htonl(in_rule->tunnel_vni);
+            vpp_ext->tunnel_vni_mask = htonl(in_rule->tunnel_vni_mask);
+            memcpy(vpp_ext->inner_src_mac, in_rule->inner_src_mac, sizeof(vpp_ext->inner_src_mac));
+        }
         vpp_ext->flags = (vl_api_sonic_acl_ext_flags_t) htonl(ext_flags);
     }
 
@@ -4565,9 +4604,11 @@ int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace
     vl_api_sonic_acl_add_replace_t *ext_mp = NULL;
     vl_api_acl_add_replace_t *mp = NULL;
     void *msg;
-    bool use_ext = sonic_ext_acl_msg_id_base != (u16) ~0;
     int ret;
 
+    init_vpp_client();
+
+    bool use_ext = sonic_ext_acl_msg_id_base != (u16) ~0;
     acl_count = in_acl->count;
 
     if (!use_ext) {
@@ -4579,8 +4620,6 @@ int vpp_acl_add_replace (vpp_acl_t *in_acl, uint32_t *acl_index, bool is_replace
             }
         }
     }
-
-    init_vpp_client();
 
     VPP_LOCK();
 
@@ -7481,74 +7520,102 @@ int create_bvi_interface(uint8_t *mac_address, u32 instance)
 {
     vat_main_t *vam = &vat_main;
     vl_api_bvi_create_t *mp;
+    u32 sw_if_index = UINT32_MAX;
     int ret;
 
-    VPP_LOCK();
-
-    __plugin_msg_base = l2_msg_id_base;
-
-    M (BVI_CREATE, mp);
-
-    if (mac_address == NULL) {
-        SAIVPP_ERROR("Invalid mac address \n");
-        VPP_UNLOCK();
+    if (!mac_address) {
         return -EINVAL;
     }
+    VPP_LOCK();
+    uint32_t context = store_ptr(&sw_if_index);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
+    __plugin_msg_base = l2_msg_id_base;
+    M (BVI_CREATE, mp);
+    mp->context = context;
     mp->user_instance = htonl(instance);
     memcpy(mp->mac, mac_address, sizeof(mp->mac));
-
     S (mp);
-
     WR (ret);
+    ret = finish_tagged_request(context, ret);
+
+    // The reply identifies the newly created BVI. Update the name cache
+    // directly so callers can configure it without dumping every interface.
+    if (ret == 0 && instance != UINT32_MAX) {
+        char bvi_name[32];
+        snprintf(bvi_name, sizeof(bvi_name), "bvi%u", instance);
+
+        INTF_TABLE_LOCK();
+        hash_pair_t *entry = hash_get_pair_mem(vam->sw_if_index_by_interface_name, bvi_name);
+        u8 *name;
+        if (entry) {
+            name = (u8 *) entry->key;
+            if (entry->value[0] != sw_if_index) {
+                hash_unset(interface_name_by_sw_index, entry->value[0]);
+                entry->value[0] = sw_if_index;
+            }
+        } else {
+            name = format(0, "%s%c", bvi_name, 0);
+            hash_set_mem(vam->sw_if_index_by_interface_name, name, sw_if_index);
+        }
+        hash_set(interface_name_by_sw_index, sw_if_index, name);
+        INTF_TABLE_UNLOCK();
+    }
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) instance %u", __func__, ret, instance); }
     else { SAIVPP_INFO("%s instance %u", __func__, instance); }
 
     VPP_UNLOCK();
-
     return ret;
 }
 
 int delete_bvi_interface(const char *hwif_name)
 {
     vat_main_t *vam = &vat_main;
-    vl_api_bvi_delete_t * mp;
+    vl_api_bvi_delete_t *mp;
     int ret;
 
     VPP_LOCK();
-
-    __plugin_msg_base = l2_msg_id_base;
-
-    M (BVI_DELETE, mp);
-
-    if (hwif_name) {
-        u32 idx;
-
-        idx = get_swif_idx(vam, hwif_name);
-        if (idx != (u32) -1) {
-            mp->sw_if_index = htonl(idx);
-        } else {
-            SAIVPP_ERROR("Unable to get sw_index for %s\n", hwif_name);
-            VPP_UNLOCK();
-            return -EINVAL;
-        }
-    } else {
+    u32 idx = get_swif_idx(vam, hwif_name);
+    if (idx == UINT32_MAX) {
+        SAIVPP_ERROR("Unable to get sw_index for BVI %s", hwif_name ? hwif_name : "");
         VPP_UNLOCK();
         return -EINVAL;
     }
+    uint32_t context = store_ptr(&idx);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
+    __plugin_msg_base = l2_msg_id_base;
+    M (BVI_DELETE, mp);
+    mp->context = context;
+    mp->sw_if_index = htonl(idx);
     S (mp);
-
     WR (ret);
+    ret = vpp_normalize_ret(finish_tagged_request(context, ret), true, __func__);
 
-    ret = vpp_normalize_ret(ret, true, __func__);
+    if (ret == 0) {
+        INTF_TABLE_LOCK();
+        hash_pair_t *entry = hash_get_pair_mem(vam->sw_if_index_by_interface_name, hwif_name);
+        if (entry) {
+            u8 *name = (u8 *) entry->key;
+            hash_unset_mem(vam->sw_if_index_by_interface_name, name);
+            hash_unset(interface_name_by_sw_index, idx);
+            hash_unset(link_speed_by_sw_index, idx);
+            vec_free(name);
+        }
+        INTF_TABLE_UNLOCK();
+    }
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) %s", __func__, ret, hwif_name); }
     else { SAIVPP_INFO("%s %s", __func__, hwif_name); }
 
     VPP_UNLOCK();
-
     return ret;
 }
 

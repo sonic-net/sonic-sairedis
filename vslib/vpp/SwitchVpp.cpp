@@ -1953,21 +1953,8 @@ sai_status_t SwitchVpp::create_dispatch(
                 {
                     return remove_internal(object_type, sid);
                 });
-        bool is_l2_vni_to_vlan = false;
-        for (uint32_t i = 0; i < attr_count; ++i) {
-            if (attr_list[i].id == SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE &&
-                attr_list[i].value.s32 == SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID) {
-                is_l2_vni_to_vlan = true;
-                break;
-            }
-        }
-
-        sai_status_t status = m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry(
+        return m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry(
             serializedObjectId, attr_count, attr_list);
-        if (!is_l2_vni_to_vlan) {
-            return SAI_STATUS_SUCCESS;
-        }
-        return status;
     }
 
     if (object_type == SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY)
@@ -2839,7 +2826,7 @@ sai_status_t SwitchVpp::set_dispatch(
                 }
             case SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT:
                 {
-                    m_tunnel_mgr.set_vxlan_port(attr);
+                    CHECK_STATUS(m_tunnel_mgr.set_vxlan_port(attr));
                     break;
                 }
             case SAI_SWITCH_ATTR_NAT_ENABLE:
@@ -3869,7 +3856,8 @@ sai_status_t SwitchVpp::set_acl_capabilities()
     m_egress_acl_action_list = {
         SAI_ACL_ACTION_TYPE_PACKET_ACTION,
         SAI_ACL_ACTION_TYPE_COUNTER,
-        SAI_ACL_ACTION_TYPE_MIRROR_EGRESS
+        SAI_ACL_ACTION_TYPE_MIRROR_EGRESS,
+        SAI_ACL_ACTION_TYPE_SET_INNER_SRC_MAC
     };
 
     sai_attribute_t attr;

@@ -4,6 +4,13 @@
 
 static void *request_message;
 static int reply_status;
+static int fail_route_batch;
+static unsigned int n_route_batches;
+static struct {
+    u8 n_paths;
+    bool is_add;
+    u32 first_path;
+} route_batches[3];
 static int check_cache_locks;
 static unsigned int cache_updates;
 static unsigned int unlocked_cache_updates;
@@ -83,11 +90,41 @@ int __wrap_vl_socket_client_read(int wait)
         reply.retval = htonl((uint32_t)reply_status);
         reply.sw_if_index = htonl(139);
         vl_api_create_subif_reply_t_handler(&reply);
-    } else {
-        assert(ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF);
+    } else if (ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF) {
         vl_api_delete_subif_reply_t reply = {0};
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_delete_subif_reply_t_handler(&reply);
+    } else if (ntohs(request->_vl_msg_id) == l2_msg_id_base + VL_API_BVI_CREATE) {
+        vl_api_bvi_create_t *create = request_message;
+        vl_api_bvi_create_reply_t reply = {0};
+        reply.context = create->context;
+        reply.retval = (i32) htonl((uint32_t)reply_status);
+        reply.sw_if_index = htonl(149);
+        vl_api_bvi_create_reply_t_handler(&reply);
+    } else if (ntohs(request->_vl_msg_id) == ip_msg_id_base + VL_API_IP_ROUTE_ADD_DEL) {
+        vl_api_ip_route_add_del_t *route = request_message;
+        assert(route->is_multipath);
+        assert(n_route_batches < ARRAY_LEN(route_batches));
+        route_batches[n_route_batches].n_paths = route->route.n_paths;
+        route_batches[n_route_batches].is_add = route->is_add;
+        u32 first;
+        memcpy(&first, route->route.paths[0].nh.address.ip4, sizeof(first));
+        route_batches[n_route_batches].first_path = ntohl(first);
+        vl_api_ip_route_add_del_reply_t reply = {0};
+        reply.context = route->context;
+        reply.stats_index = htonl(57);
+        if (++n_route_batches == 2 && fail_route_batch) {
+            reply.retval = htonl((uint32_t)-EINVAL);
+        }
+        vl_api_ip_route_add_del_reply_t_handler(&reply);
+    } else {
+        assert(ntohs(request->_vl_msg_id) == l2_msg_id_base + VL_API_BVI_DELETE);
+        vl_api_bvi_delete_t *del = request_message;
+        assert(ntohl(del->sw_if_index) == 149);
+        vl_api_bvi_delete_reply_t reply = {0};
+        reply.context = del->context;
+        reply.retval = (i32) htonl((uint32_t)reply_status);
+        vl_api_bvi_delete_reply_t_handler(&reply);
     }
     free(request_message);
     request_message = NULL;
@@ -108,7 +145,61 @@ void saivpp_log_error(const char *func, const char *fmt, ...)
     va_end(args);
 }
 
-static int test_subinterface_cache(void)
+static void test_route_path_batches(void)
+{
+    const unsigned int path_count = UINT8_MAX + 5;
+    vpp_ip_route_t *route = calloc(1, sizeof(*route) + path_count * sizeof(route->nexthop[0]));
+    assert(route != NULL);
+    route->prefix_addr.sa_family = AF_INET;
+    route->prefix_len = 24;
+    route->nexthop_cnt = path_count;
+    route->is_multipath = true;
+    for (unsigned int i = 0; i < path_count; ++i) {
+        route->nexthop[i].addr.sa_family = AF_INET;
+        route->nexthop[i].addr.addr.ip4.sin_addr.s_addr = htonl(i + 1);
+        route->nexthop[i].weight = 1;
+    }
+
+    uint32_t stats_index;
+    ip_msg_id_base = 2000;
+    assert(ip_route_add_del_get_stats(route, true, &stats_index) == 0);
+    assert(stats_index == 57 && n_route_batches == 2);
+    assert(route_batches[0].n_paths == UINT8_MAX && route_batches[0].first_path == 1);
+    assert(route_batches[1].n_paths == 5 && route_batches[1].first_path == UINT8_MAX + 1);
+    assert(route_batches[0].is_add && route_batches[1].is_add);
+
+    fail_route_batch = 1;
+    n_route_batches = 0;
+    assert(ip_route_add_del_get_stats(route, true, &stats_index) == -EINVAL);
+    assert(stats_index == UINT32_MAX && n_route_batches == 3);
+    assert(route_batches[2].n_paths == UINT8_MAX && route_batches[2].first_path == 1);
+    assert(!route_batches[2].is_add);
+
+    free(route);
+}
+
+static void test_inner_src_mac_rule_encoding(void)
+{
+    vpp_acl_rule_t input = {
+        .action = VPP_ACL_ACTION_API_PERMIT,
+        .rewrite_inner_src_mac = true,
+        .tunnel_vni = 0x12345,
+        .tunnel_vni_mask = 0xfffff0,
+        .inner_src_mac = {0x02, 0, 0, 0, 0, 1},
+    };
+    vl_api_acl_rule_t base = {0};
+    vl_api_sonic_acl_ext_t ext = {0};
+
+    assert(vpp_acl_rule_has_ext(&input));
+    assert(vpp_acl_rule_encode(&vat_main, 0, &input, &base, &ext) == 0);
+    assert(base.is_permit == ACL_ACTION_API_PERMIT);
+    assert(ntohl(ext.flags) == SONIC_ACL_EXT_SET_INNER_SRC_MAC);
+    assert(ntohl(ext.tunnel_vni) == input.tunnel_vni);
+    assert(ntohl(ext.tunnel_vni_mask) == input.tunnel_vni_mask);
+    assert(memcmp(ext.inner_src_mac, input.inner_src_mac, sizeof(ext.inner_src_mac)) == 0);
+}
+
+static int test_interface_cache(void)
 {
     socket_client_main_t socket = {0};
     socket.socket_enable = 1;
@@ -150,12 +241,34 @@ static int test_subinterface_cache(void)
     assert(get_swif_idx(&vat_main, "bobm16.50") == (u32)~0);
     assert(count_unlocked_cache_locks() == 2);
 
+    l2_msg_id_base = 1000;
+    uint8_t mac[6] = {0x02, 0, 0, 0, 0, 1};
+    assert(create_bvi_interface(mac, 4096) == -5);
+    assert(get_swif_idx(&vat_main, "bvi4096") == UINT32_MAX);
+
+    reply_status = 0;
+    assert(create_bvi_interface(mac, 4096) == 0);
+    assert(get_swif_idx(&vat_main, "bvi4096") == 149);
+    assert(strcmp((char *)hash_get(interface_name_by_sw_index, 149)[0], "bvi4096") == 0);
+
+    reply_status = -5;
+    assert(delete_bvi_interface("bvi4096") == -5);
+    assert(get_swif_idx(&vat_main, "bvi4096") == 149);
+
+    reply_status = 0;
+    assert(delete_bvi_interface("bvi4096") == 0);
+    assert(get_swif_idx(&vat_main, "bvi4096") == UINT32_MAX);
+    assert(hash_get(interface_name_by_sw_index, 149) == NULL);
+    assert(count_unlocked_cache_locks() == 2);
+
     check_cache_locks = 0;
+    test_route_path_batches();
+    test_inner_src_mac_rule_encoding();
     hash_free(vat_main.sw_if_index_by_interface_name);
     hash_free(interface_name_by_sw_index);
     vec_free(parent);
     if (unlocked_cache_updates) {
-        fprintf(stderr, "%u of %u subinterface cache updates were not protected by both locks\n",
+        fprintf(stderr, "%u of %u interface cache updates were not protected by both locks\n",
                 unlocked_cache_updates, cache_updates);
         return 10;
     }
@@ -301,5 +414,5 @@ int main(void)
     if (!vat_main.result_ready || vat_main.retval)
         return 15;
 
-    return test_subinterface_cache();
+    return test_interface_cache();
 }
