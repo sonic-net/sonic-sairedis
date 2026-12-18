@@ -8,6 +8,9 @@ CMD_DSSERVE_ARGS="$CMD_SYNCD --diag"
 
 ENABLE_SAITHRIFT=0
 
+SWSS_DB_READY_TIMEOUT=120
+SWSS_DB_READY_POLL_INTERVAL=1
+
 TEMPLATES_DIR=/usr/share/sonic/templates
 PLATFORM_DIR=/usr/share/sonic/platform
 HWSKU_DIR=/usr/share/sonic/hwsku
