@@ -3,6 +3,7 @@
 #include "swss/logger.h"
 #include "swss/json.h"
 
+#include <cerrno>
 #include <zmq.h>
 #include <unistd.h>
 
@@ -107,9 +108,22 @@ void ZeroMQSelectableChannel::zmqPollThread()
             break;
         }
 
-        if (rc <= 0 && zmq_errno() == ETERM)
+        if (rc < 0)
         {
-            SWSS_LOG_NOTICE("zmq_poll ETERM");
+            const int pollError = zmq_errno();
+            if (pollError == EINTR)
+            {
+                SWSS_LOG_INFO("zmq_poll interrupted by signal, retrying");
+                continue;
+            }
+
+            if (pollError == ETERM)
+            {
+                SWSS_LOG_NOTICE("zmq_poll: context terminated");
+                break;
+            }
+
+            SWSS_LOG_ERROR("zmq_poll failed, zmq_errno: %d", pollError);
             break;
         }
 

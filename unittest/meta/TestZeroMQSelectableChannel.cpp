@@ -3,11 +3,115 @@
 
 #include "swss/select.h"
 
+#include <cerrno>
+#include <chrono>
+#include <dlfcn.h>
+#include <future>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <poll.h>
 #include <unistd.h>
+#include <zmq.h>
 
 using namespace sairedis;
+
+namespace
+{
+
+struct ScopedPollInterruption;
+
+std::mutex pollInterruptionMutex;
+ScopedPollInterruption* activePollInterruption = nullptr;
+
+struct ScopedPollInterruption
+{
+    explicit ScopedPollInterruption(const std::string& serverEndpoint, int pollError = EINTR)
+        : endpoint(serverEndpoint),
+          error(pollError)
+    {
+        SWSS_LOG_ENTER();
+
+        std::lock_guard<std::mutex> lock(pollInterruptionMutex);
+        activePollInterruption = this;
+    }
+
+    ~ScopedPollInterruption()
+    {
+        std::lock_guard<std::mutex> lock(pollInterruptionMutex);
+        activePollInterruption = nullptr;
+    }
+
+    const std::string endpoint;
+    const int error;
+    std::promise<void> repoll;
+    std::promise<void> workerExit;
+    int polls = 0;
+};
+
+int injectServerPollError(zmq_pollitem_t* items, int count)
+{
+    // SWSS_LOG_ENTER omitted to keep the poll wrapper free of logging.
+    std::lock_guard<std::mutex> lock(pollInterruptionMutex);
+    auto* interruption = activePollInterruption;
+    if (!interruption || interruption->polls >= 2 ||
+            !items || count != 1 || !items[0].socket)
+    {
+        return 0;
+    }
+
+    int socketType = 0;
+    size_t socketTypeSize = sizeof(socketType);
+    char endpoint[128] = {};
+    size_t endpointSize = sizeof(endpoint);
+    void* socket = items[0].socket;
+
+    if (zmq_getsockopt(socket, ZMQ_TYPE, &socketType, &socketTypeSize) != 0 ||
+            socketType != ZMQ_REP ||
+            zmq_getsockopt(socket, ZMQ_LAST_ENDPOINT, endpoint, &endpointSize) != 0 ||
+            interruption->endpoint != endpoint)
+    {
+        return 0;
+    }
+
+    if (++interruption->polls == 2)
+    {
+        interruption->repoll.set_value();
+        return 0;
+    }
+
+    if (interruption->error == ETERM)
+    {
+        interruption->workerExit.set_value_at_thread_exit();
+    }
+    items[0].revents = 0;
+    return interruption->error;
+}
+
+} // namespace
+
+// Interpose in the test executable so the channel uses its production poll path.
+extern "C" int zmq_poll(zmq_pollitem_t* items, int count, long timeout)
+{
+    // SWSS_LOG_ENTER omitted to keep the poll wrapper free of logging.
+    const int savedErrno = errno;
+    static const auto realPoll =
+            reinterpret_cast<decltype(&zmq_poll)>(dlsym(RTLD_NEXT, "zmq_poll"));
+    if (!realPoll)
+    {
+        errno = ENOSYS;
+        return -1;
+    }
+
+    const int injectedError = injectServerPollError(items, count);
+    if (injectedError != 0)
+    {
+        errno = injectedError;
+        return -1;
+    }
+
+    errno = savedErrno;
+    return realPoll(items, count, timeout);
+}
 
 TEST(ZeroMQSelectableChannel, ctr)
 {
@@ -62,6 +166,55 @@ static void cb(
     SWSS_LOG_ENTER();
 
     // notification callback
+}
+
+TEST(ZeroMQSelectableChannel, retriesAfterEintr)
+{
+    constexpr int timeoutMs = 5000;
+    const std::string endpoint =
+            "ipc://@sairedis-poll-eintr-" + std::to_string(getpid());
+
+    ScopedPollInterruption interruption(endpoint);
+    auto repollObserved = interruption.repoll.get_future();
+    ZeroMQSelectableChannel channel(endpoint);
+
+    ASSERT_EQ(repollObserved.wait_for(std::chrono::milliseconds(timeoutMs)),
+              std::future_status::ready)
+            << "Server did not poll again after EINTR";
+
+    ZeroMQChannel peer(endpoint, endpoint + "-notifications", cb);
+    peer.setResponseTimeout(timeoutMs);
+
+    swss::Select select;
+    select.addSelectable(&channel);
+    peer.set("test-key", {}, "request");
+
+    swss::Selectable* selected = nullptr;
+    ASSERT_EQ(select.select(&selected, timeoutMs), swss::Select::OBJECT);
+    ASSERT_EQ(selected, &channel);
+
+    swss::KeyOpFieldsValuesTuple message;
+    channel.pop(message, false);
+    EXPECT_EQ(kfvKey(message), "test-key");
+
+    channel.set("SAI_STATUS_SUCCESS", {}, "reply");
+    EXPECT_EQ(peer.wait("reply", message), SAI_STATUS_SUCCESS);
+}
+
+TEST(ZeroMQSelectableChannel, stopsAfterEterm)
+{
+    constexpr int timeoutMs = 5000;
+    const std::string endpoint =
+            "ipc://@sairedis-poll-eterm-" + std::to_string(getpid());
+
+    ScopedPollInterruption interruption(endpoint, ETERM);
+    auto workerExited = interruption.workerExit.get_future();
+    ZeroMQSelectableChannel channel(endpoint);
+
+    ASSERT_EQ(workerExited.wait_for(std::chrono::milliseconds(timeoutMs)),
+              std::future_status::ready)
+            << "Server did not exit after context termination";
+    EXPECT_EQ(interruption.polls, 1);
 }
 
 TEST(ZeroMQSelectableChannel, readData)
