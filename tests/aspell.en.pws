@@ -2,6 +2,8 @@ personal_ws-1.1 en 0
 acl
 ACL
 ACLs
+AE
+AEbn
 AES
 AIED
 API
@@ -251,6 +253,7 @@ linux
 loadMACsecAttr
 logrotate
 lookup
+lookups
 lua
 macsec
 MACsec

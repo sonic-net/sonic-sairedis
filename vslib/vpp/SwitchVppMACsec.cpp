@@ -17,12 +17,16 @@ namespace
 {
     bool isXpnCipher(int cipher)
     {
+        SWSS_LOG_ENTER();
+
         return cipher == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_128
             || cipher == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_256;
     }
 
     bool is256Cipher(int cipher)
     {
+        SWSS_LOG_ENTER();
+
         return cipher == SAI_MACSEC_CIPHER_SUITE_GCM_AES_256
             || cipher == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_256;
     }
