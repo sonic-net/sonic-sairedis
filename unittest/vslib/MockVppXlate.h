@@ -358,6 +358,13 @@ struct VppMock
     std::vector<VppAclCall> aclCalls;
     std::vector<uint32_t> aclDels;
     std::map<uint32_t, std::vector<vpp_acl_rule_t>> acls;
+    // sonic_ext ip2me: the interfaces it is enabled on, and the (interface,
+    // enable) calls that fail
+    std::set<std::string> ip2meEnabled;
+    std::set<std::pair<std::string, bool>> ip2meFailures;
+    // sonic_ext egress mirror: whether it is enabled, and the toggle's result
+    bool egressMirrorEnabled = false;
+    int egressMirrorResult = 0;
     int aclListResult = 0;
     int aclListReadResult = 0;
     std::vector<VppAclListResult> aclListResults;

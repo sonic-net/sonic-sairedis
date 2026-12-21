@@ -264,6 +264,51 @@ extern "C" int __wrap_vpp_acl_del(uint32_t acl_index)
     return vppMock().aclDelResult;
 }
 
+/*
+ * vpp_sonic_ext_ip2me_enable_disable(), recorded in the set of enabled
+ * interfaces and in calls as name: interface; flag: enable.
+ */
+extern "C" int __wrap_vpp_sonic_ext_ip2me_enable_disable(const char *hwif_name, bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back({"vpp_sonic_ext_ip2me_enable_disable", hwif_name, 0, 0, enable});
+
+    if (vppMock().ip2meFailures.count({hwif_name, enable}))
+    {
+        return -1;
+    }
+
+    if (enable)
+    {
+        vppMock().ip2meEnabled.insert(hwif_name);
+    }
+    else
+    {
+        vppMock().ip2meEnabled.erase(hwif_name);
+    }
+
+    return 0;
+}
+
+/*
+ * vpp_sonic_ext_egress_mirror_enable_disable(), recorded in egressMirrorEnabled
+ * and in calls as flag: enable.
+ */
+extern "C" int __wrap_vpp_sonic_ext_egress_mirror_enable_disable(bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    vppMock().calls.push_back({"vpp_sonic_ext_egress_mirror_enable_disable", "", 0, 0, enable});
+
+    if (vppMock().egressMirrorResult == 0)
+    {
+        vppMock().egressMirrorEnabled = enable;
+    }
+
+    return vppMock().egressMirrorResult;
+}
+
 bool VppMock::isAdminUp(const std::string& hwif) const
 {
     SWSS_LOG_ENTER();
