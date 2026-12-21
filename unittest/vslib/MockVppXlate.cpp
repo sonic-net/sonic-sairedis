@@ -81,7 +81,9 @@ std::string macStr(const uint8_t *mac)
             return it->second;
         }
 
-        return vppMock().nextSwIfIndex++;
+        uint32_t idx = vppMock().nextSwIfIndex++;
+        vppMock().swIfIndexByName[hwif_name] = idx;
+        return idx;
     }
 
     std::string vppIpToString(const vpp_ip_addr_t& addr)
@@ -1530,34 +1532,6 @@ int __wrap_vpp_nat44_user_sessions_dump(struct in_addr inside_addr, uint32_t vrf
     }
 
     return 0;
-}
-
-int __wrap_get_sw_if_idx(const char *ifname)
-{
-    SWSS_LOG_ENTER();
-
-    if (ifname == nullptr)
-    {
-        return -1;
-    }
-
-    ++vppMock().interfaceLookups;
-
-    if (vppMock().missingInterfaces.count(ifname))
-    {
-        return -1;
-    }
-
-    auto it = vppMock().swIfIndexByName.find(ifname);
-
-    if (it != vppMock().swIfIndexByName.end())
-    {
-        return static_cast<int>(it->second);
-    }
-
-    uint32_t idx = vppMock().nextSwIfIndex++;
-    vppMock().swIfIndexByName[ifname] = idx;
-    return static_cast<int>(idx);
 }
 
 int __wrap_vpp_macsec_port_add_del(uint32_t sw_if_index, uint8_t direction,
