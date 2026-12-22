@@ -3785,9 +3785,6 @@ int init_vpp_client()
          */
         vpp_l2fib_set_scan_delay(5);
 
-        /* Enable EAPOL in linux-cp */
-        vpp_lcp_ethertype_enable(0x888e);
-
         /*
          * Bring up the dedicated event connection before subscribing to any
          * VPP event source. The want_*_events registrations below are issued
