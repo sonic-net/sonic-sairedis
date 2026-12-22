@@ -307,6 +307,7 @@ struct VppMock
     std::vector<VppSrSteerCall> srSteerCalls;
     std::vector<vpp_ip_addr_t> srEncapSources;
     int srEncapSourceResult = 0;
+    int srSteerResult = 0;
 
     // sonic-ext features reported as enabled. "iface-loopback" keeps its own
     // flag because the loopback tests predate this set.
@@ -320,6 +321,8 @@ struct VppMock
     std::vector<VppClassifySession> classifySessions;
     std::vector<VppL2ClassifyBinding> l2ClassifyBindings;
     std::vector<VppIpv4NeighborCall> ipv4NeighborCalls;
+    // Results returned by ip4_nbr_add_del(), consumed in call order.
+    std::vector<int> ip4NbrResults;
     std::vector<VppVxlanTunnelCall> vxlanCalls;
 
     // Semantic trap rows supplied by sonic_ext_copp.api.

@@ -1151,6 +1151,8 @@ namespace saivs
             std::shared_ptr<IpVrfInfo> vpp_get_ip_vrf(
                     _In_ sai_object_id_t objectId);
 
+            // attr_list describes the neighbor; a remove without it reads the
+            // stored neighbor
             sai_status_t addRemoveIpNbr(
                     _In_ const std::string &serializedObjectId,
                     _In_ uint32_t attr_count,
@@ -1158,6 +1160,15 @@ namespace saivs
                     _In_ bool is_add,
                     _In_ bool program_adjacency = true,
                     _In_ bool program_host_route = false);
+
+            // Records an undo that runs addRemoveIpNbr() with a copy of attrs
+            void recordIpNbrUndo(
+                    _In_ const std::string &desc,
+                    _In_ const std::string &serializedObjectId,
+                    _In_ const std::vector<sai_attribute_t> &attrs,
+                    _In_ bool is_add,
+                    _In_ bool program_adjacency,
+                    _In_ bool program_host_route);
 
             // hwif name -> number of subnet broadcast neighbors on it, refcounts the
             // per-interface ip4 directed-broadcast flag.
