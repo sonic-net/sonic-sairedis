@@ -1,5 +1,6 @@
 #include "SwitchVppAclTest.h"
 
+#include <cerrno>
 #include <functional>
 
 using namespace saivs;
@@ -7,7 +8,9 @@ using namespace saivs_test;
 
 /*
  * The VPP features ACL changes drive besides the ACL plugin: the sonic_ext ip2me
- * feature, turned on for the interfaces a dropping ingress table is bound to.
+ * feature, turned on for the interfaces a dropping ingress table is bound to,
+ * and the sonic_ext egress mirror feature, turned on while any rule mirrors at
+ * egress.
  */
 class SwitchVppAclFeaturesTest : public SwitchVppAclTest
 {
@@ -50,6 +53,34 @@ class SwitchVppAclFeaturesTest : public SwitchVppAclTest
             return newEntry(table, priority, {
                     ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.2"),
                     packetAction(SAI_PACKET_ACTION_FORWARD) });
+        }
+
+        // A mirror session on the VPP interface sw_if_index, seeded without the
+        // GRE tunnel a real one is built on
+        sai_object_id_t mirrorSession(
+                uint32_t sw_if_index)
+        {
+            SWSS_LOG_ENTER();
+
+            auto session = allocate(SAI_OBJECT_TYPE_MIRROR_SESSION);
+
+            m_sw->m_mirror_sessions[session] = {};
+            m_sw->m_mirror_sessions[session].sw_if_index = sw_if_index;
+
+            return session;
+        }
+
+        sai_object_id_t mirrorEntry(
+                sai_object_id_t table,
+                sai_acl_entry_attr_t action,
+                sai_object_id_t session,
+                uint32_t priority = 10)
+        {
+            SWSS_LOG_ENTER();
+
+            return newEntry(table, priority, {
+                    ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+                    oidListAction(action, { session }) });
         }
 
         // The calls of the API named api, for name
@@ -300,4 +331,225 @@ TEST_F(SwitchVppAclIp2meTest, EnableVppRejectsIsRetriedOnTheNextPolicyApply)
         EXPECT_TRUE(ip2meOn());
         EXPECT_EQ(1u, m_sw->m_ip2me_enabled_ports.count(ACL_PORT_HWIF));
     });
+}
+
+//
+// Egress mirror.
+//
+
+static const uint32_t MIRROR_SW_IF_INDEX = 7;
+
+class SwitchVppAclMirrorTest : public SwitchVppAclFeaturesTest
+{
+    protected:
+
+        static size_t toggles()
+        {
+            SWSS_LOG_ENTER();
+
+            return callCount("vpp_sonic_ext_egress_mirror_enable_disable");
+        }
+
+        // rule permits and mirrors to sw_if_index with flags
+        static void expectMirror(
+                const vpp_acl_rule_t& rule,
+                uint32_t sw_if_index,
+                uint32_t flags)
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_EQ(VPP_ACL_ACTION_API_PERMIT, rule.action);
+            EXPECT_TRUE(rule.mirror);
+            EXPECT_EQ(sw_if_index, rule.mirror_sw_if_index);
+            EXPECT_EQ(flags, rule.mirror_flags);
+        }
+
+        // Creating entry in table fails before any VPP ACL call
+        void expectRejected(
+                sai_object_id_t table,
+                const std::vector<sai_attribute_t>& attrs)
+        {
+            SWSS_LOG_ENTER();
+
+            auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+            auto aclCalls = vppMock().aclCalls.size();
+
+            EXPECT_NE(SAI_STATUS_SUCCESS, createEntry(entry, table, 10, attrs));
+
+            EXPECT_EQ(aclCalls, vppMock().aclCalls.size());
+            EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+            EXPECT_TRUE(entriesOf(table).empty());
+            EXPECT_TRUE(isPlaceholder(aclRules(table)));
+        }
+};
+
+TEST_F(SwitchVppAclMirrorTest, MirrorIngressMirrorsWithoutDeferring)
+{
+    auto table = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    mirrorEntry(table, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, session);
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, 0);
+    EXPECT_EQ(0u, toggles());
+    EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count);
+}
+
+TEST_F(SwitchVppAclMirrorTest, MirrorEgressDefersAndEnablesTheFeature)
+{
+    auto table = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    mirrorEntry(table, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, session);
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, VPP_ACL_MIRROR_F_DEFERRED);
+    EXPECT_EQ(1u, toggles());
+    EXPECT_TRUE(vppMock().egressMirrorEnabled);
+    EXPECT_EQ(1u, m_sw->m_acl_deferred_mirror_count);
+    EXPECT_EQ(1u, m_sw->m_acl_deferred_mirror_count_map[table]);
+}
+
+TEST_F(SwitchVppAclMirrorTest, MirrorEgressInEgressTableMirrorsWithoutDeferring)
+{
+    auto table = createTable(SAI_ACL_STAGE_EGRESS);
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    mirrorEntry(table, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, session);
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, 0);
+    EXPECT_EQ(0u, toggles());
+    EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count);
+}
+
+TEST_F(SwitchVppAclMirrorTest, FeatureStaysOnUntilTheLastEgressMirrorGoes)
+{
+    auto first = createTable();
+    auto second = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    auto entry = mirrorEntry(first, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, session);
+    mirrorEntry(second, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, session);
+
+    EXPECT_EQ(1u, toggles());
+    EXPECT_EQ(2u, m_sw->m_acl_deferred_mirror_count);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    EXPECT_EQ(1u, toggles());
+    EXPECT_TRUE(vppMock().egressMirrorEnabled);
+    EXPECT_EQ(1u, m_sw->m_acl_deferred_mirror_count);
+    EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count_map.count(first));
+
+    // the last one goes with its table
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_TABLE, second));
+
+    EXPECT_EQ(2u, toggles());
+    EXPECT_FALSE(vppMock().egressMirrorEnabled);
+    EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count);
+    EXPECT_TRUE(m_sw->m_acl_deferred_mirror_count_map.empty());
+}
+
+TEST_F(SwitchVppAclMirrorTest, RemovingTheLastEgressMirrorEntryDisablesTheFeature)
+{
+    auto table = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    auto entry = mirrorEntry(table, SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, session);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, remove(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+
+    EXPECT_EQ(2u, toggles());
+    EXPECT_FALSE(vppMock().egressMirrorEnabled);
+    EXPECT_EQ(0u, m_sw->m_acl_deferred_mirror_count);
+    EXPECT_TRUE(isPlaceholder(aclRules(table)));
+}
+
+TEST_F(SwitchVppAclMirrorTest, PacketActionDoesNotOverrideTheMirror)
+{
+    auto table = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+
+    newEntry(table, 10, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+            packetAction(SAI_PACKET_ACTION_DROP),
+            oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, { session }) });
+
+    auto rules = aclRules(table);
+
+    ASSERT_EQ(1u, rules.size());
+    expectMirror(rules[0], MIRROR_SW_IF_INDEX, 0);
+}
+
+TEST_F(SwitchVppAclMirrorTest, UnknownSessionRejectsTheEntry)
+{
+    auto table = createTable();
+    auto unknown = allocate(SAI_OBJECT_TYPE_MIRROR_SESSION);
+
+    expectRejected(table, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+            oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, { unknown }) });
+
+    EXPECT_EQ(0u, toggles());
+}
+
+TEST_F(SwitchVppAclMirrorTest, EmptySessionListRejectsTheEntry)
+{
+    auto table = createTable();
+
+    expectRejected(table, {
+            ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+            oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, {}) });
+}
+
+TEST_F(SwitchVppAclMirrorTest, NoSonicExtAclApiFailsTheEntryAsNotSupported)
+{
+    auto table = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+    auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    vppMock().aclAddReplaceResult = -ENOTSUP;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, createEntry(entry, table, 10, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+                oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_INGRESS, { session }) }));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+    EXPECT_TRUE(entriesOf(table).empty());
+    EXPECT_TRUE(isPlaceholder(aclRules(table)));
+}
+
+TEST_F(SwitchVppAclMirrorTest, ToggleVppRejectsFailsTheCreateAndIsRetried)
+{
+    auto table = createTable();
+    auto other = createTable();
+    auto session = mirrorSession(MIRROR_SW_IF_INDEX);
+    auto entry = allocate(SAI_OBJECT_TYPE_ACL_ENTRY);
+
+    vppMock().egressMirrorResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createEntry(entry, table, 10, {
+                ipv4Field(SAI_ACL_ENTRY_ATTR_FIELD_DST_IP, "20.0.0.3"),
+                oidListAction(SAI_ACL_ENTRY_ATTR_ACTION_MIRROR_EGRESS, { session }) }));
+
+    EXPECT_FALSE(inStore(SAI_OBJECT_TYPE_ACL_ENTRY, entry));
+    EXPECT_EQ(1u, toggles());
+    EXPECT_FALSE(m_sw->m_acl_egress_mirror_feature_enabled);
+
+    // the next change to any table tries again
+    vppMock().egressMirrorResult = 0;
+
+    permitEntry(other);
+
+    EXPECT_EQ(2u, toggles());
+    EXPECT_TRUE(vppMock().egressMirrorEnabled);
+    EXPECT_TRUE(m_sw->m_acl_egress_mirror_feature_enabled);
 }
