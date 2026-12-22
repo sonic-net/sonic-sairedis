@@ -77,6 +77,9 @@
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_types.h>
 
+#include <vpp_plugins/sonic_ext/sonic_ext_vxlan.api_enum.h>
+#include <vpp_plugins/sonic_ext/sonic_ext_vxlan.api_types.h>
+
 #include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_subnet_decap.api_types.h>
 
@@ -268,6 +271,20 @@
 
 #define vl_api_version(n, v) static u32 sonic_ext_tunnel_api_version = v;
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api.h>
+#undef vl_api_version
+
+/* sonic_ext VXLAN range API inclusion */
+#define vl_typedefs
+#include <vpp_plugins/sonic_ext/sonic_ext_vxlan.api.h>
+#undef vl_typedefs
+#define vl_endianfun
+#include <vpp_plugins/sonic_ext/sonic_ext_vxlan.api.h>
+#undef vl_endianfun
+#define vl_calcsizefun
+#include <vpp_plugins/sonic_ext/sonic_ext_vxlan.api.h>
+#undef vl_calcsizefun
+#define vl_api_version(n, v) static u32 sonic_ext_vxlan_api_version = v;
+#include <vpp_plugins/sonic_ext/sonic_ext_vxlan.api.h>
 #undef vl_api_version
 
 /* sonic_ext subnet decap API inclusion (optional, see sonic_ext_subnet_decap_msg_id_base) */
@@ -1916,6 +1933,13 @@ vl_api_sonic_ext_tunnel_encap_ttl_set_reply_t_handler(vl_api_sonic_ext_tunnel_en
 }
 
 static void
+vl_api_sonic_ext_vxlan_udp_src_port_range_set_reply_t_handler(
+    vl_api_sonic_ext_vxlan_udp_src_port_range_set_reply_t *msg)
+{
+    set_reply_status((int)ntohl((uint32_t)msg->retval));
+}
+
+static void
 vl_api_sonic_ext_subnet_decap_add_del_reply_t_handler(vl_api_sonic_ext_subnet_decap_add_del_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
@@ -2467,6 +2491,7 @@ static u16 l2_msg_id_base, vxlan_msg_id_base, ipip_msg_id_base;
 static u16 tunterm_msg_id_base;
 static u16 sonic_ext_trim_msg_id_base;
 static u16 sonic_ext_tunnel_msg_id_base;
+static u16 sonic_ext_vxlan_msg_id_base = (u16) ~0;
 static u16 bfd_msg_id_base;
 static u16 sr_msg_id_base;
 static u16 mpls_msg_id_base;
@@ -2977,6 +3002,23 @@ static void vpp_nat44_ed_vpe_init(void)
 #undef _
 }
 
+static void vpp_sonic_ext_vxlan_vpe_init(void)
+{
+    if (sonic_ext_vxlan_msg_id_base == (u16) ~0)
+        return;
+
+    vl_msg_api_set_handlers(
+        sonic_ext_vxlan_msg_id_base + VL_API_SONIC_EXT_VXLAN_UDP_SRC_PORT_RANGE_SET_REPLY,
+        "sonic_ext_vxlan_udp_src_port_range_set_reply",
+        vl_api_sonic_ext_vxlan_udp_src_port_range_set_reply_t_handler,
+        vl_noop_handler,
+        vl_api_sonic_ext_vxlan_udp_src_port_range_set_reply_t_endian,
+        sizeof(vl_api_sonic_ext_vxlan_udp_src_port_range_set_reply_t), 1,
+        vl_noop_handler,
+        vl_noop_handler,
+        vl_api_sonic_ext_vxlan_udp_src_port_range_set_reply_t_calc_size);
+}
+
 static void vpp_sonic_ext_subnet_decap_vpe_init(void)
 {
     if (sonic_ext_subnet_decap_msg_id_base == (u16) ~0)
@@ -3101,6 +3143,9 @@ static void get_base_msg_id()
     msg_base_lookup_name = format (0, "sonic_ext_tunnel_%08x%c", sonic_ext_tunnel_api_version, 0);
     sonic_ext_tunnel_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     assert(sonic_ext_tunnel_msg_id_base != (u16) ~0);
+
+    msg_base_lookup_name = format (0, "sonic_ext_vxlan_%08x%c", sonic_ext_vxlan_api_version, 0);
+    sonic_ext_vxlan_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
 
     msg_base_lookup_name = format (0, "classify_%08x%c", classify_api_version, 0);
     classify_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
@@ -3661,6 +3706,7 @@ int init_vpp_client()
         vpp_ext_vpe_init();
         vpp_plugin_vpe_init();
         vpp_nat44_ed_vpe_init();
+        vpp_sonic_ext_vxlan_vpe_init();
         vpp_sonic_ext_subnet_decap_vpe_init();
         vpp_sonic_ext_acl_vpe_init();
 
@@ -4749,6 +4795,34 @@ int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl)
     VPP_UNLOCK();
 
     return ret;
+}
+
+bool vpp_sonic_ext_vxlan_sport_range_supported(void)
+{
+    init_vpp_client();
+    return sonic_ext_vxlan_msg_id_base != (u16) ~0;
+}
+
+int vpp_sonic_ext_vxlan_sport_range_set(bool enable, uint16_t base, uint8_t mask_bits)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_vxlan_udp_src_port_range_set_t *mp;
+    int ret;
+
+    if (!vpp_sonic_ext_vxlan_sport_range_supported())
+        return -ENOTSUP;
+
+    VPP_LOCK();
+    __plugin_msg_base = sonic_ext_vxlan_msg_id_base;
+    M (SONIC_EXT_VXLAN_UDP_SRC_PORT_RANGE_SET, mp);
+    mp->enable = enable;
+    mp->base = htons(base);
+    mp->mask_bits = mask_bits;
+    S (mp);
+    WR (ret);
+    VPP_UNLOCK();
+
+    return ret == VNET_API_ERROR_UNIMPLEMENTED ? -ENOTSUP : ret;
 }
 
 bool vpp_sonic_ext_subnet_decap_supported(void)
