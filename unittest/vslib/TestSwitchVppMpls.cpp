@@ -543,6 +543,29 @@ TEST_F(SwitchVppMplsTest, failedAddUndoesEntriesAlreadyProgrammed)
     EXPECT_EQ(0u, mplsRouteCalls()[2].eos);
 }
 
+TEST_F(SwitchVppMplsTest, failedRemoveRestoresEntriesAlreadyRemoved)
+{
+    std::vector<uint32_t> labels = {200};
+    auto nh = addNextHop(SAI_NEXT_HOP_TYPE_MPLS, "10.0.0.1", &labels);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createInseg(100, nh));
+    vppMock().mplsRouteCalls.clear();
+
+    // eos=0 is removed, eos=1 fails, so eos=0 is added back
+    vppMock().mplsRouteResults = {0, -1};
+    EXPECT_EQ(SAI_STATUS_FAILURE, removeInseg(100));
+    EXPECT_TRUE(insegExists(100));
+
+    ASSERT_EQ(3u, mplsRouteCalls().size());
+    EXPECT_FALSE(mplsRouteCalls()[0].isAdd);
+    EXPECT_EQ(0u, mplsRouteCalls()[0].eos);
+    EXPECT_FALSE(mplsRouteCalls()[1].isAdd);
+    EXPECT_EQ(1u, mplsRouteCalls()[1].eos);
+    EXPECT_TRUE(mplsRouteCalls()[2].isAdd);
+    EXPECT_EQ(0u, mplsRouteCalls()[2].eos);
+    EXPECT_EQ("bobm0", mplsRouteCalls()[2].hwifName);
+    EXPECT_EQ(200u, mplsRouteCalls()[2].labels.at(0).label);
+}
+
 TEST_F(SwitchVppMplsTest, firstFailedAddLeavesNothingToUndo)
 {
     std::vector<uint32_t> labels = {200};
@@ -566,13 +589,14 @@ TEST_F(SwitchVppMplsTest, entryNotStoredUndoesVppProgramming)
     EXPECT_EQ(SAI_STATUS_INSUFFICIENT_RESOURCES, createInseg(100, nh));
     EXPECT_FALSE(insegExists(100));
 
+    // Undone newest first
     ASSERT_EQ(4u, mplsRouteCalls().size());
     EXPECT_TRUE(mplsRouteCalls()[0].isAdd);
     EXPECT_TRUE(mplsRouteCalls()[1].isAdd);
     EXPECT_FALSE(mplsRouteCalls()[2].isAdd);
-    EXPECT_EQ(0u, mplsRouteCalls()[2].eos);
+    EXPECT_EQ(1u, mplsRouteCalls()[2].eos);
     EXPECT_FALSE(mplsRouteCalls()[3].isAdd);
-    EXPECT_EQ(1u, mplsRouteCalls()[3].eos);
+    EXPECT_EQ(0u, mplsRouteCalls()[3].eos);
 
     m_sw->m_switchConfig->m_resourceLimiter.reset();
 }

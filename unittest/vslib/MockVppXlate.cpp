@@ -1379,7 +1379,7 @@ int __wrap_ip4_nbr_add_del(const char *hwif_name, uint32_t sw_if_index, struct s
     }
     vppMock().ipv4NeighborCalls.push_back(call);
 
-    return 0;
+    return consumeResult(vppMock().ip4NbrResults);
 }
 
 int __wrap_set_l2_interface_vlan_tag_rewrite(const char *hwif_name, uint32_t tag1, uint32_t tag2, uint32_t push_dot1q, uint32_t vtr_op) {

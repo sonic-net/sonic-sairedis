@@ -60,7 +60,7 @@ static bool neighbor_no_host_route(
     sai_attribute_t attr;
     attr.id = SAI_NEIGHBOR_ENTRY_ATTR_NO_HOST_ROUTE;
 
-    if (is_add && attr_count > 0)
+    if (attr_count > 0)
     {
         SaiCachedObject nbr_obj(switch_db, SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, attr_count, attr_list);
 
@@ -94,7 +94,7 @@ static bool neighbor_dst_mac_is_broadcast(
     sai_attribute_t attr;
     attr.id = SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS;
 
-    if (is_add)
+    if (is_add || attr_count > 0)
     {
         SaiCachedObject nbr_obj(switch_db, SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, attr_count, attr_list);
 
@@ -122,6 +122,28 @@ static bool neighbor_dst_mac_is_broadcast(
     }
 
     return true;
+}
+
+// The stored attributes the neighbor's adjacency is programmed from
+static sai_status_t get_neighbor_adjacency_attrs(
+        SwitchVpp *switch_db,
+        _In_ const std::string &serializedObjectId,
+        _Out_ std::vector<sai_attribute_t> &attrs)
+{
+    SWSS_LOG_ENTER();
+
+    attrs.assign(2, sai_attribute_t());
+
+    attrs[0].id = SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS;
+    CHECK_STATUS(switch_db->get(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, 1, &attrs[0]));
+
+    attrs[1].id = SAI_NEIGHBOR_ENTRY_ATTR_NO_HOST_ROUTE;
+    if (switch_db->get(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, 1, &attrs[1]) != SAI_STATUS_SUCCESS)
+    {
+        attrs[1].value.booldata = false;
+    }
+
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t SwitchVpp::updateDirectedBroadcast(
@@ -378,23 +400,21 @@ sai_status_t SwitchVpp::addRemoveIpNbr(
         sai_mac_t nbr_mac;
         bool no_mac = true;
 
-        if (is_add)
+        for (uint32_t i = 0; i < attr_count; i++)
         {
-            for (uint32_t i = 0; i < attr_count; i++)
+            switch (attr_list[i].id)
             {
-                switch (attr_list[i].id)
-                {
-                case SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS:
-                    memcpy(nbr_mac, attr_list[i].value.mac, sizeof(sai_mac_t));
-                    no_mac = false;
-                    break;
+            case SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS:
+                memcpy(nbr_mac, attr_list[i].value.mac, sizeof(sai_mac_t));
+                no_mac = false;
+                break;
 
-                default:
-                    break;
-                }
+            default:
+                break;
             }
         }
-        else
+
+        if (no_mac && !is_add)
         {
             attr.id = SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS;
 
@@ -409,29 +429,6 @@ sai_status_t SwitchVpp::addRemoveIpNbr(
         {
             SWSS_LOG_ERROR("No mac address passed for neighbor %s", serializedObjectId.c_str());
             return SAI_STATUS_FAILURE;
-        }
-
-        // Index used to resolve an ERSPAN monitor port's nexthop IP from its DST_MAC.
-        // Only PORT/LAG RIFs carry a port oid, and only those can be a monitor port.
-        if (port_oid != SAI_NULL_OBJECT_ID)
-        {
-            auto nbrIpStr = sai_serialize_ip_address(nbr_entry.ip_address);
-            if (is_add)
-            {
-                m_port_neighbor_mac[port_oid][nbrIpStr] = sai_serialize_mac(nbr_mac);
-            }
-            else
-            {
-                auto pit = m_port_neighbor_mac.find(port_oid);
-                if (pit != m_port_neighbor_mac.end())
-                {
-                    pit->second.erase(nbrIpStr);
-                    if (pit->second.empty())
-                    {
-                        m_port_neighbor_mac.erase(pit);
-                    }
-                }
-            }
         }
 
         const char *vpp_ifname = hwif_name.c_str();
@@ -472,9 +469,51 @@ sai_status_t SwitchVpp::addRemoveIpNbr(
                            (is_add ? "Add" : "Remove"), serializedObjectId.c_str(), vpp_ifname, ret);
             return SAI_STATUS_FAILURE;
         }
+
+        // Index used to resolve an ERSPAN monitor port's nexthop IP from its DST_MAC.
+        // Only PORT/LAG RIFs carry a port oid, and only those can be a monitor port.
+        if (port_oid != SAI_NULL_OBJECT_ID)
+        {
+            auto nbrIpStr = sai_serialize_ip_address(nbr_entry.ip_address);
+            if (is_add)
+            {
+                m_port_neighbor_mac[port_oid][nbrIpStr] = sai_serialize_mac(nbr_mac);
+            }
+            else
+            {
+                auto pit = m_port_neighbor_mac.find(port_oid);
+                if (pit != m_port_neighbor_mac.end())
+                {
+                    pit->second.erase(nbrIpStr);
+                    if (pit->second.empty())
+                    {
+                        m_port_neighbor_mac.erase(pit);
+                    }
+                }
+            }
+        }
     }
 
     return SAI_STATUS_SUCCESS;
+}
+
+void SwitchVpp::recordIpNbrUndo(
+        _In_ const std::string &desc,
+        _In_ const std::string &serializedObjectId,
+        _In_ const std::vector<sai_attribute_t> &attrs,
+        _In_ bool is_add,
+        _In_ bool program_adjacency,
+        _In_ bool program_host_route)
+{
+    SWSS_LOG_ENTER();
+
+    VppTransaction::current().onRollback(desc + " of neighbor " + serializedObjectId,
+            [this, id = serializedObjectId, attrs, is_add, program_adjacency, program_host_route]()
+            {
+                sai_status_t status = addRemoveIpNbr(id, static_cast<uint32_t>(attrs.size()), attrs.data(),
+                        is_add, program_adjacency, program_host_route);
+                return status == SAI_STATUS_SUCCESS ? 0 : -1;
+            });
 }
 
 bool SwitchVpp::is_ip_nbr_active()
@@ -504,32 +543,18 @@ sai_status_t SwitchVpp::addIpNbr(
 
     if (is_ip_nbr_active() == true) {
         SWSS_LOG_NOTICE("Add neighbor in VS %s", serializedObjectId.c_str());
+
+        // The undos get the neighbor's attributes, as it is not stored yet
+        std::vector<sai_attribute_t> nbr_attrs(attr_list, attr_list + attr_count);
+
         CHECK_STATUS(addRemoveIpNbr(serializedObjectId, attr_count, attr_list, true, true, false));
+        recordIpNbrUndo("adjacency", serializedObjectId, nbr_attrs, false, true, false);
+
+        CHECK_STATUS(addRemoveIpNbr(serializedObjectId, attr_count, attr_list, true, false, true));
+        recordIpNbrUndo("host route", serializedObjectId, nbr_attrs, false, false, true);
     }
 
-    CHECK_STATUS(create_internal(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, switch_id, attr_count, attr_list));
-
-    if (is_ip_nbr_active() == true) {
-        sai_status_t status = addRemoveIpNbr(serializedObjectId, attr_count, attr_list, true, false, true);
-
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("Host route programming failed for neighbor %s, rolling back",
-                           serializedObjectId.c_str());
-
-            // create_internal() has already published the neighbor, so orchagent
-            // would retry this create and fail with "object already exists".
-            // Undo the adjacency first: its remove pass reads the MAC back from
-            // the object that remove_internal() then drops.
-            addRemoveIpNbr(serializedObjectId, 0, NULL, false, true, false);
-
-            remove_internal(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId);
-
-            return status;
-        }
-    }
-
-    return SAI_STATUS_SUCCESS;
+    return create_internal(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, switch_id, attr_count, attr_list);
 }
 
 sai_status_t SwitchVpp::removeIpNbr(
@@ -539,8 +564,17 @@ sai_status_t SwitchVpp::removeIpNbr(
 
     if (is_ip_nbr_active() == true) {
         SWSS_LOG_NOTICE("Remove neighbor in VS %s", serializedObjectId.c_str());
-        CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 0, NULL, false, false, true));
+
+        std::vector<sai_attribute_t> nbr_attrs;
+        CHECK_STATUS(get_neighbor_adjacency_attrs(this, serializedObjectId, nbr_attrs));
+
         CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 0, NULL, false, true, false));
+        recordIpNbrUndo("removal of adjacency", serializedObjectId, nbr_attrs, true, true, false);
+
+        // No undo, so it goes last: when a tunnel route has replaced the
+        // neighbor's path, this removal does nothing, and adding the path back
+        // would replace that route.
+        CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 0, NULL, false, false, true));
     }
 
     CHECK_STATUS(remove_internal(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId));
@@ -559,15 +593,11 @@ sai_status_t SwitchVpp::setIpNbr(
         return set_internal(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, attr);
     }
 
-    sai_attribute_t cur_attr;
-    cur_attr.id = SAI_NEIGHBOR_ENTRY_ATTR_NO_HOST_ROUTE;
+    // MAC and NO_HOST_ROUTE as stored, for the undos
+    std::vector<sai_attribute_t> cur_attrs;
+    CHECK_STATUS(get_neighbor_adjacency_attrs(this, serializedObjectId, cur_attrs));
 
-    bool cur_no_host_route = false;
-
-    if (get(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, 1, &cur_attr) == SAI_STATUS_SUCCESS)
-    {
-        cur_no_host_route = cur_attr.value.booldata;
-    }
+    bool cur_no_host_route = cur_attrs[1].value.booldata;
 
     if (attr->id == SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS)
     {
@@ -589,6 +619,7 @@ sai_status_t SwitchVpp::setIpNbr(
         attrs[1].value.booldata = cur_no_host_route;
 
         CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 2, attrs, true, true, false));
+        recordIpNbrUndo("MAC", serializedObjectId, cur_attrs, true, true, false);
     }
     else if (attr->id == SAI_NEIGHBOR_ENTRY_ATTR_NO_HOST_ROUTE &&
              attr->value.booldata != cur_no_host_route)
@@ -598,26 +629,30 @@ sai_status_t SwitchVpp::setIpNbr(
 
         if (attr->value.booldata)
         {
-            // Retracts only the neighbor's own path, so a dual-ToR prefix or
-            // tunnel route sharing the prefix is kept.
-            CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 0, NULL, false, false, true));
-
             // VPP does not change the flags of an existing neighbor, so recreate it
             // with no-fib-entry to drop its adjacency-sourced host prefix too. Routes
             // to the address are programmed separately and are kept.
-            sai_attribute_t attrs[2];
-            attrs[0].id = SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS;
-            CHECK_STATUS(get(SAI_OBJECT_TYPE_NEIGHBOR_ENTRY, serializedObjectId, 1, &attrs[0]));
-            attrs[1] = *attr;
+            std::vector<sai_attribute_t> new_attrs = { cur_attrs[0], *attr };
 
             CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 0, NULL, false, true, false));
-            CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 2, attrs, true, true, false));
+            recordIpNbrUndo("removal of adjacency", serializedObjectId, cur_attrs, true, true, false);
+
+            CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 2, new_attrs.data(), true, true, false));
+            // runs before the undo above, which then adds the adjacency back
+            // with its old flags
+            recordIpNbrUndo("no-fib-entry adjacency", serializedObjectId, new_attrs, false, true, false);
+
+            // Retracts only the neighbor's own path, so a dual-ToR prefix or
+            // tunnel route sharing the prefix is kept. No undo, as in
+            // removeIpNbr(), so it goes last.
+            CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 0, NULL, false, false, true));
         }
         else
         {
             // The explicit host route is enough to reach the address, so the
             // adjacency keeps the no-fib-entry flag it was created with.
             CHECK_STATUS(addRemoveIpNbr(serializedObjectId, 1, attr, true, false, true));
+            recordIpNbrUndo("host route", serializedObjectId, { *attr }, false, false, true);
         }
     }
 
