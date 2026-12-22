@@ -918,7 +918,7 @@ extern "C" int __wrap_vpp_sr_steer_add_del(vpp_sr_steer_t *steer, bool is_del)
     auto& mock = vppMock();
     mock.srSteerCalls.push_back({*steer, is_del});
     mock.calls.push_back({"vpp_sr_steer_add_del", "", 0, 0, !is_del});
-    return 0;
+    return mock.srSteerResult;
 }
 
 extern "C" int __wrap_vpp_sr_set_encap_source(vpp_ip_addr_t *source)
@@ -1381,7 +1381,7 @@ int __wrap_ip4_nbr_add_del(const char *hwif_name, uint32_t sw_if_index, struct s
     }
     vppMock().ipv4NeighborCalls.push_back(call);
 
-    return 0;
+    return consumeResult(vppMock().ip4NbrResults);
 }
 
 int __wrap_set_l2_interface_vlan_tag_rewrite(const char *hwif_name, uint32_t tag1, uint32_t tag2, uint32_t push_dot1q, uint32_t vtr_op) {
@@ -1453,6 +1453,19 @@ int __wrap_vpp_drop_reason_stats_dump(vpp_drop_reason_stats_cb cb, void *data)
     }
 
     return 0;
+}
+
+int __wrap_vpp_sonic_ext_copp_ifout_bind(uint16_t ethertype, const char *policer_name,
+        bool is_bind, bool match_ip4_ttl_expiring) {
+    SWSS_LOG_ENTER();
+    vppMock().coppIfoutBindCalls.push_back({ethertype, is_bind});
+    return 0;
+}
+
+int __wrap_vpp_lcp_ethertype_enable(uint16_t ethertype) {
+    SWSS_LOG_ENTER();
+    vppMock().lcpEthertypes.push_back(ethertype);
+    return vppMock().lcpEthertypeResult;
 }
 
 // Adds only the nodes in vppMock().nodeNexts
