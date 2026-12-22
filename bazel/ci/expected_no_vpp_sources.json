@@ -892,7 +892,7 @@
       "unittest/saisdkdump/Makefile.am": "cd389c61c35b266ee8b2fc9d5e026c895585ce738103ef904b8d2fa85d04ce3a",
       "unittest/syncd/Makefile.am": "a0eff6ccef5df9b8a855ce1a128b85479a308b6f74b60366332e26326b867dd6",
       "unittest/vslib/Makefile.am": "400669649bc60f59bf2618f38ff37cdf735a6dfdeea4e10688e16ff477472c69",
-      "vslib/Makefile.am": "45802dc1ca6c8283c8358b4056ac250c81096ad6bb95fbadaeb4193becf3d3a8"
+      "vslib/Makefile.am": "a6a2e31a35d8eb8081e448343b942d83bb384768e1a86cf0598b593325fa4e92"
     }
   },
   "ownership_review": {
