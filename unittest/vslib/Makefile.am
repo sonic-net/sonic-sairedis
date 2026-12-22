@@ -70,7 +70,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				SwitchVppAclTest.h TestSwitchVppAcl.cpp TestSwitchVppAclFeatures.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
 				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp TestSwitchVppMirror.cpp \
-				TestSwitchVppBfd.cpp
+				TestSwitchVppBfd.cpp TestSwitchVppMACsec.cpp
 VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind \
 				vpp_sonic_ext_copp_dhcp_bind vpp_iface_loopback_set_action \
 				vpp_sonic_ext_tunnel_encap_ttl_set \
@@ -120,7 +120,10 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				sw_interface_feature_enable_disable \
 				vpp_span_enable_disable vpp_gre_tunnel_add_del \
 				vpp_sonic_ext_mirror_encap_fixup_enable_disable \
-				interface_set_state_by_index get_sw_if_idx
+				interface_set_state_by_index get_sw_if_idx \
+				vpp_macsec_port_add_del vpp_macsec_sc_add_del \
+				vpp_macsec_sc_set_encoding_an vpp_macsec_sa_add_del \
+				vpp_macsec_sa_set_xpn vpp_macsec_sa_get_stats vpp_macsec_sa_clear_stats
 tests_LDFLAGS = $(foreach symbol,$(VPP_TEST_WRAPS),-Wl,--wrap=$(symbol))
 
 check_PROGRAMS = sai_vpp_xlate_tests

@@ -301,5 +301,33 @@ int main(void)
     if (!vat_main.result_ready || vat_main.retval)
         return 15;
 
+    /*
+     * SA add WR() times out: finish_tagged_request drops the stack pointer so
+     * a delayed reply cannot write sa_index after the caller has returned.
+     */
+    uint32_t sa_index = 0xdeadbeef;
+    vl_api_sonic_ext_macsec_sa_add_del_reply_t sa_add = {0};
+
+    old_context = store_ptr(&sa_index);
+    if (finish_tagged_request(old_context, -99) != -99 || get_index_ptr(old_context))
+        return 16;
+
+    sa_add.context = old_context;
+    sa_add.retval = 0;
+    sa_add.sa_index = htonl(7);
+    vat_main.retval = 123;
+    vat_main.result_ready = 0;
+    vl_api_sonic_ext_macsec_sa_add_del_reply_t_handler(&sa_add);
+    if (vat_main.result_ready || vat_main.retval != 123 || sa_index != 0xdeadbeef)
+        return 17;
+
+    current_context = store_ptr(&sa_index);
+    sa_add.context = current_context;
+    vl_api_sonic_ext_macsec_sa_add_del_reply_t_handler(&sa_add);
+    if (!vat_main.result_ready || vat_main.retval || sa_index != 7 ||
+        get_index_ptr(current_context) ||
+        finish_tagged_request(current_context, vat_main.retval) != 0)
+        return 18;
+
     return test_subinterface_cache();
 }
