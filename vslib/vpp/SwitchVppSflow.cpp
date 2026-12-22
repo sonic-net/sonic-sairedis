@@ -9,6 +9,48 @@
 
 using namespace saivs;
 
+/*
+ * The VPP sflow plugin state of a port with the samplepackets port_obj binds.
+ * VPP has a single per-interface sampling rate, so one samplepacket has to
+ * supply it: the one bound to the direction being updated, or if there is
+ * none, the one bound to the opposite direction.
+ */
+static sai_status_t sflow_port_state(
+    _In_ const SaiObject &port_obj,
+    _In_ bool updating_ingress,
+    _Out_ vpp_sflow_port_state_t &state)
+{
+    SWSS_LOG_ENTER();
+
+    constexpr uint32_t SFLOW_DIRECTION_INGRESS = 1U;
+    constexpr uint32_t SFLOW_DIRECTION_EGRESS = 2U;
+
+    auto ingress_sp = port_obj.get_linked_object(SAI_OBJECT_TYPE_SAMPLEPACKET, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE);
+    auto egress_sp  = port_obj.get_linked_object(SAI_OBJECT_TYPE_SAMPLEPACKET, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE);
+
+    state.direction = (ingress_sp ? SFLOW_DIRECTION_INGRESS : 0) | (egress_sp ? SFLOW_DIRECTION_EGRESS : 0);
+    state.enable = state.direction != 0;
+    state.rate = 0;
+
+    if (!state.enable)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    const auto& updated_sp = updating_ingress ? ingress_sp : egress_sp;
+    const auto& other_sp   = updating_ingress ? egress_sp  : ingress_sp;
+    const auto& sp_obj     = updated_sp ? updated_sp : other_sp;
+
+    sai_attribute_t rate_attr{};
+    rate_attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+
+    CHECK_STATUS_QUIET(sp_obj->get_mandatory_attr(rate_attr));
+
+    state.rate = rate_attr.value.u32;
+
+    return SAI_STATUS_SUCCESS;
+}
+
 sai_status_t SwitchVpp::samplePacketCreate(
     _In_ sai_object_id_t object_id,
     _In_ sai_object_id_t switch_id,
@@ -380,69 +422,96 @@ sai_status_t SwitchVpp::sflowHostifTableEntryRemove(
 
 sai_status_t SwitchVpp::sflowPortSamplePacketSet(
     _In_ sai_object_id_t portId,
-    _In_ const sai_attribute_t *attr)
+    _In_ uint32_t attr_count,
+    _In_ const sai_attribute_t *attr_list)
 {
     SWSS_LOG_ENTER();
 
    /*
     * SAI updates ingress and egress sampling independently, while VPP
     * expects one combined per-port direction mask. Use the incoming
-    * attribute for the direction being updated, retrieve the stored
-    * attribute for the opposite direction, and combine both before
+    * attributes for the directions being updated, retrieve the stored
+    * attribute for any other direction, and combine both before
     * programming the exact sampling rate and direction into VPP.
     */
 
-    if(attr->id != SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE && attr->id != SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE)
+    bool updating_ingress = sai_metadata_get_attr_by_id(SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE, attr_count, attr_list) != NULL;
+
+    if (!updating_ingress &&
+            sai_metadata_get_attr_by_id(SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE, attr_count, attr_list) == NULL)
     {
-        SWSS_LOG_ERROR("Unexpected sFlow port attribute ID %u", attr->id);
-        return SAI_STATUS_INVALID_PARAMETER;
+        return SAI_STATUS_SUCCESS;
     }
 
-    bool updating_ingress = attr->id == SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE;
+    auto sid = sai_serialize_object_id(portId);
 
-    SaiModDBObject port_obj(this, SAI_OBJECT_TYPE_PORT, sai_serialize_object_id(portId), 1, attr);
+    // On port create the port is not in the DB yet, so the old state is off
+    vpp_sflow_port_state_t old_state{};
+    auto old_port_obj = get_sai_object(SAI_OBJECT_TYPE_PORT, sid);
 
-    auto ingress_sp = port_obj.get_linked_object(SAI_OBJECT_TYPE_SAMPLEPACKET, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE);
-    auto egress_sp  = port_obj.get_linked_object(SAI_OBJECT_TYPE_SAMPLEPACKET, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE);
-
-    constexpr uint32_t SFLOW_DIRECTION_INGRESS = 1U;
-    constexpr uint32_t SFLOW_DIRECTION_EGRESS = 2U;
-    uint32_t direction = 0;
-
-    if(ingress_sp)
+    if (old_port_obj)
     {
-        direction |= SFLOW_DIRECTION_INGRESS;
+        CHECK_STATUS_QUIET(sflow_port_state(*old_port_obj, updating_ingress, old_state));
     }
 
-    if(egress_sp)
+    SaiModDBObject port_obj(this, SAI_OBJECT_TYPE_PORT, sid, attr_count, attr_list);
+    vpp_sflow_port_state_t state;
+    CHECK_STATUS_QUIET(sflow_port_state(port_obj, updating_ingress, state));
+
+    auto& txn = VppTransaction::current();
+
+    // VPP rejects a redundant enable or disable, so only a change is applied
+    if (!state.enable)
     {
-        direction |= SFLOW_DIRECTION_EGRESS;
+        if (old_state.enable)
+        {
+            CHECK_STATUS(sflowEnableDisable(portId, false));
+            txn.onRollback("sFlow disable of port " + sid,
+                    [this, portId]()
+                    {
+                        return sflowEnableDisable(portId, true) == SAI_STATUS_SUCCESS ? 0 : -1;
+                    });
+        }
+
+        return SAI_STATUS_SUCCESS;
     }
 
-    if (direction == 0)
+    // The rate and direction of a disabled port are unused and set again
+    // before it is enabled, so they need no undo
+    CHECK_STATUS(sflowInterfaceSamplingRateSet(portId, state.rate));
+
+    if (old_state.enable)
     {
-        return sflowEnableDisable(portId, false);
+        uint32_t old_rate = old_state.rate;
+        txn.onRollback("sFlow rate of port " + sid,
+                [this, portId, old_rate]()
+                {
+                    return sflowInterfaceSamplingRateSet(portId, old_rate) == SAI_STATUS_SUCCESS ? 0 : -1;
+                });
     }
 
-    /*
-    * VPP has a single per-interface sampling rate, so one samplepacket has to
-    * supply it: the one named by this update, or if the update cleared this
-    * direction, the one still bound to the opposite direction.
-    */
-    const auto& updated_sp = updating_ingress ? ingress_sp : egress_sp;
-    const auto& other_sp   = updating_ingress ? egress_sp  : ingress_sp;
-    const auto& sp_obj     = updated_sp ? updated_sp : other_sp;
+    CHECK_STATUS(sflowInterfaceDirectionSet(portId, state.direction));
 
-    sai_attribute_t rate_attr{};
-    rate_attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+    if (old_state.enable)
+    {
+        uint32_t old_direction = old_state.direction;
+        txn.onRollback("sFlow direction of port " + sid,
+                [this, portId, old_direction]()
+                {
+                    return sflowInterfaceDirectionSet(portId, old_direction) == SAI_STATUS_SUCCESS ? 0 : -1;
+                });
 
-    CHECK_STATUS_QUIET(sp_obj->get_mandatory_attr(rate_attr));
+        return SAI_STATUS_SUCCESS;
+    }
 
-    uint32_t rate = rate_attr.value.u32;
+    CHECK_STATUS(sflowEnableDisable(portId, true));
+    txn.onRollback("sFlow enable of port " + sid,
+            [this, portId]()
+            {
+                return sflowEnableDisable(portId, false) == SAI_STATUS_SUCCESS ? 0 : -1;
+            });
 
-    CHECK_STATUS(sflowInterfaceSamplingRateSet(portId, rate));
-    CHECK_STATUS(sflowInterfaceDirectionSet(portId, direction));
-    return sflowEnableDisable(portId, true);
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t SwitchVpp::sflowInterfaceSamplingRateSet(

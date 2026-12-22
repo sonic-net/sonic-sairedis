@@ -2901,17 +2901,35 @@ sai_status_t SwitchVpp::set_dispatch(
                         }
                     }
 
+                    auto& txn = VppTransaction::current();
+
                     if (drop_tam != SAI_NULL_OBJECT_ID)
                     {
-                        m_sflow_drop_tam = drop_tam;
-                        CHECK_STATUS(sflowDropPolicerApply(sflowDropMonitorPolicer(m_sflow_drop_tam)));
+                        sai_object_id_t old_policer = m_sflow_drop_policer;
+
+                        CHECK_STATUS(sflowDropPolicerApply(sflowDropMonitorPolicer(drop_tam)));
+                        txn.onRollback("sFlow drop policer",
+                                [this, old_policer]()
+                                {
+                                    return sflowDropPolicerApply(old_policer) == SAI_STATUS_SUCCESS ? 0 : -1;
+                                });
+
+                        // No undo: set_internal, the only step after it, can't fail
                         CHECK_STATUS(sflowDropMonitoringSet(true));
+                        m_sflow_drop_tam = drop_tam;
                     }
                     else if (m_sflow_drop_tam != SAI_NULL_OBJECT_ID)
                     {
                         CHECK_STATUS(sflowDropMonitoringSet(false));
-                        m_sflow_drop_tam = SAI_NULL_OBJECT_ID;
+                        txn.onRollback("sFlow drop monitoring",
+                                [this]()
+                                {
+                                    return sflowDropMonitoringSet(true) == SAI_STATUS_SUCCESS ? 0 : -1;
+                                });
+
+                        // No undo: set_internal, the only step after it, can't fail
                         CHECK_STATUS(sflowDropPolicerApply(SAI_NULL_OBJECT_ID));
+                        m_sflow_drop_tam = SAI_NULL_OBJECT_ID;
                     }
                     break;
                 }

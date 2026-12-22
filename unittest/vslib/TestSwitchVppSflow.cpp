@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,23 @@ namespace
 
     // Return codes handed to successive calls; empty means success.
     std::deque<int> drop_policer_results;
+
+    // One per-port sFlow plugin call: "enable", "rate" or "direction".
+    struct PortSflowCall
+    {
+        std::string api;
+        std::string hwif;
+        uint32_t value;
+    };
+
+    std::vector<PortSflowCall> port_sflow_calls;
+
+    // Return codes handed to successive per-port calls; empty means success.
+    std::deque<int> port_sflow_results;
+
+    // Interfaces sFlow is enabled on, which the plugin tracks to reject a
+    // redundant enable or disable.
+    std::set<std::string> port_sflow_enabled;
 
     int nextResult(std::deque<int>& results)
     {
@@ -84,6 +102,52 @@ extern "C" int __wrap_vpp_sflow_drop_policer_set(const char *name)
     return nextResult(drop_policer_results);
 }
 
+extern "C" int __wrap_vpp_sflow_enable_disable(const char *hwif_name, bool enable)
+{
+    SWSS_LOG_ENTER();
+
+    port_sflow_calls.push_back({"enable", hwif_name, enable});
+
+    int ret = nextResult(port_sflow_results);
+
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    if (enable == (port_sflow_enabled.count(hwif_name) != 0))
+    {
+        return -1; // VNET_API_ERROR_VALUE_EXIST
+    }
+
+    if (enable)
+    {
+        port_sflow_enabled.insert(hwif_name);
+    }
+    else
+    {
+        port_sflow_enabled.erase(hwif_name);
+    }
+
+    return 0;
+}
+
+extern "C" int __wrap_vpp_sflow_interface_sampling_rate_set(const char *hwif_name, uint32_t sampling_n)
+{
+    SWSS_LOG_ENTER();
+
+    port_sflow_calls.push_back({"rate", hwif_name, sampling_n});
+    return nextResult(port_sflow_results);
+}
+
+extern "C" int __wrap_vpp_sflow_interface_direction_set(const char *hwif_name, uint32_t direction)
+{
+    SWSS_LOG_ENTER();
+
+    port_sflow_calls.push_back({"direction", hwif_name, direction});
+    return nextResult(port_sflow_results);
+}
+
 namespace
 {
     class SwitchVppSflowTest : public SwitchVppTest
@@ -98,6 +162,72 @@ namespace
                 drop_monitoring_results.clear();
                 drop_policer_calls.clear();
                 drop_policer_results.clear();
+                port_sflow_calls.clear();
+                port_sflow_results.clear();
+                port_sflow_enabled.clear();
+            }
+
+            sai_object_id_t createSflowPort(
+                    const char *hwif)
+            {
+                SWSS_LOG_ENTER();
+
+                auto port = createObject(SAI_OBJECT_TYPE_PORT, {});
+
+                EXPECT_NE(nullptr, m_sw->m_ifaceRegistry.addPhysicalPort(hwif, std::string("os_") + hwif, port));
+
+                return port;
+            }
+
+            sai_object_id_t createSamplePacket(
+                    uint32_t rate)
+            {
+                SWSS_LOG_ENTER();
+
+                sai_attribute_t attr;
+                attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+                attr.value.u32 = rate;
+                return createObject(SAI_OBJECT_TYPE_SAMPLEPACKET, {attr});
+            }
+
+            sai_status_t setPortSample(
+                    sai_object_id_t port,
+                    sai_attr_id_t attr_id,
+                    sai_object_id_t samplepacket)
+            {
+                SWSS_LOG_ENTER();
+
+                sai_attribute_t attr;
+                attr.id = attr_id;
+                attr.value.oid = samplepacket;
+                return m_sw->set(SAI_OBJECT_TYPE_PORT, sai_serialize_object_id(port), &attr);
+            }
+
+            sai_object_id_t portSample(
+                    sai_object_id_t port,
+                    sai_attr_id_t attr_id)
+            {
+                SWSS_LOG_ENTER();
+
+                sai_attribute_t attr;
+                attr.id = attr_id;
+                attr.value.oid = SAI_NULL_OBJECT_ID;
+                m_sw->get(SAI_OBJECT_TYPE_PORT, port, 1, &attr);
+                return attr.value.oid;
+            }
+
+            static std::vector<std::string> portSflowCalls()
+            {
+                SWSS_LOG_ENTER();
+
+                std::vector<std::string> calls;
+
+                for (auto& call: port_sflow_calls)
+                {
+                    calls.push_back(call.api + " " + std::to_string(call.value));
+                }
+
+                return calls;
             }
 
             sai_object_id_t createObject(
@@ -660,4 +790,140 @@ TEST_F(SwitchVppSflowTest, tamObjectIdFindsDropTamInList)
     ASSERT_EQ(3u, drop_monitoring_calls.size());
     EXPECT_TRUE(drop_monitoring_calls[2]);
     EXPECT_EQ(drop, m_sw->m_sflow_drop_tam);
+}
+
+/*
+ * If arming fails after the drop policer was bound, the policer bound before
+ * is restored and the drop monitor TAM is not recorded.
+ */
+TEST_F(SwitchVppSflowTest, tamObjectIdArmFailureRestoresPolicer)
+{
+    sai_object_id_t policer;
+    sai_object_id_t tam = createDropMonitorChain(500, policer);
+
+    drop_monitoring_results.push_back(-1);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, bindTams({tam}));
+
+    ASSERT_EQ(2u, drop_policer_calls.size());
+    EXPECT_EQ(vppPolicerName(policer), drop_policer_calls[0].name);
+    EXPECT_EQ("", drop_policer_calls[1].name);
+    EXPECT_EQ((sai_object_id_t)SAI_NULL_OBJECT_ID, m_sw->m_sflow_drop_policer);
+    EXPECT_EQ((sai_object_id_t)SAI_NULL_OBJECT_ID, m_sw->m_sflow_drop_tam);
+
+    // A retry arms it.
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindTams({tam}));
+    EXPECT_EQ(tam, m_sw->m_sflow_drop_tam);
+    EXPECT_EQ(policer, m_sw->m_sflow_drop_policer);
+}
+
+/*
+ * If disarming fails after drop monitoring was turned off, it is turned back
+ * on and the drop monitor TAM stays recorded.
+ */
+TEST_F(SwitchVppSflowTest, tamObjectIdDisarmFailureRestoresMonitoring)
+{
+    sai_object_id_t policer;
+    sai_object_id_t tam = createDropMonitorChain(500, policer);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, bindTams({tam}));
+
+    drop_policer_results.push_back(-1);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, bindTams({}));
+
+    EXPECT_EQ((std::vector<bool>{true, false, true}), drop_monitoring_calls);
+    EXPECT_EQ(tam, m_sw->m_sflow_drop_tam);
+    EXPECT_EQ(policer, m_sw->m_sflow_drop_policer);
+}
+
+/*
+ * VPP takes one rate and a direction mask per port, and rejects a redundant
+ * enable or disable, so sFlow is only enabled on the first direction and
+ * disabled on the last.
+ */
+TEST_F(SwitchVppSflowTest, portSampleDirectionsShareOneEnable)
+{
+    auto port = createSflowPort("bobm0");
+    auto sp = createSamplePacket(1000);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setPortSample(port, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE, sp));
+    EXPECT_EQ((std::vector<std::string>{"rate 1000", "direction 1", "enable 1"}), portSflowCalls());
+    EXPECT_EQ("bobm0", port_sflow_calls[0].hwif);
+
+    port_sflow_calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setPortSample(port, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE, sp));
+    EXPECT_EQ((std::vector<std::string>{"rate 1000", "direction 3"}), portSflowCalls());
+
+    port_sflow_calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setPortSample(port, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE, SAI_NULL_OBJECT_ID));
+    EXPECT_EQ((std::vector<std::string>{"rate 1000", "direction 2"}), portSflowCalls());
+
+    port_sflow_calls.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setPortSample(port, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE, SAI_NULL_OBJECT_ID));
+    EXPECT_EQ((std::vector<std::string>{"enable 0"}), portSflowCalls());
+    EXPECT_TRUE(port_sflow_enabled.empty());
+}
+
+/*
+ * A failed update of a sampled port puts back the rate it had, and the set
+ * is not cached.
+ */
+TEST_F(SwitchVppSflowTest, portSampleFailureRestoresRate)
+{
+    auto port = createSflowPort("bobm0");
+    auto ingress = createSamplePacket(1000);
+    auto egress = createSamplePacket(2000);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setPortSample(port, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE, ingress));
+
+    port_sflow_calls.clear();
+    port_sflow_results = {0, -1};
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setPortSample(port, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE, egress));
+
+    EXPECT_EQ((std::vector<std::string>{"rate 2000", "direction 3", "rate 1000"}), portSflowCalls());
+    EXPECT_EQ(1u, port_sflow_enabled.count("bobm0"));
+    EXPECT_EQ((sai_object_id_t)SAI_NULL_OBJECT_ID, portSample(port, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE));
+}
+
+/*
+ * If VPP refuses to enable sFlow on a port, the port stays off and the set is
+ * not cached.
+ */
+TEST_F(SwitchVppSflowTest, portSampleFailedEnableLeavesPortOff)
+{
+    auto port = createSflowPort("bobm0");
+    auto sp = createSamplePacket(1000);
+
+    port_sflow_results = {0, 0, -1};
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setPortSample(port, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE, sp));
+
+    // The rate and direction of a port with sFlow off are not restored.
+    EXPECT_EQ((std::vector<std::string>{"rate 1000", "direction 1", "enable 1"}), portSflowCalls());
+    EXPECT_TRUE(port_sflow_enabled.empty());
+    EXPECT_EQ((sai_object_id_t)SAI_NULL_OBJECT_ID, portSample(port, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE));
+}
+
+/*
+ * A port created with both directions bound is enabled once, with both
+ * directions in the mask.
+ */
+TEST_F(SwitchVppSflowTest, portCreateWithBothDirections)
+{
+    auto sp = createSamplePacket(1000);
+    auto port = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_PORT, m_switchId);
+
+    ASSERT_NE(nullptr, m_sw->m_ifaceRegistry.addPhysicalPort("bobm0", "os_bobm0", port));
+
+    sai_attribute_t attrs[2];
+    attrs[0].id = SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE;
+    attrs[0].value.oid = sp;
+    attrs[1].id = SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+    attrs[1].value.oid = sp;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->UpdatePort(port, 2, attrs));
+
+    EXPECT_EQ((std::vector<std::string>{"rate 1000", "direction 3", "enable 1"}), portSflowCalls());
 }

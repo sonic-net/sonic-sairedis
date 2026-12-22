@@ -62,6 +62,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				TestSwitchVppPbh.cpp \
 				TestSwitchVppTrim.cpp \
 				TestSwitchVppSflow.cpp \
+				TestSwitchVppPolicer.cpp \
 				TestSwitchVppFdb.cpp \
 				TestSwitchVppIpIp.cpp \
 				TestSwitchVppMpls.cpp \
@@ -114,6 +115,8 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_nat44_forwarding_enable_disable vpp_nat44_ed_output_interface_add_del \
 				vpp_nat44_static_mapping_add_del vpp_nat44_user_sessions_dump \
 				vpp_sflow_drop_monitoring_set vpp_sflow_drop_policer_set vpp_drop_reason_stats_dump \
+				vpp_sflow_enable_disable vpp_sflow_interface_sampling_rate_set \
+				vpp_sflow_interface_direction_set vpp_policer_add_replace vpp_policer_del \
 				sw_interface_feature_enable_disable \
 				vpp_span_enable_disable vpp_gre_tunnel_add_del \
 				vpp_sonic_ext_mirror_encap_fixup_enable_disable \
