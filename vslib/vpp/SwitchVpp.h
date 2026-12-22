@@ -1980,7 +1980,8 @@ namespace saivs
 
             sai_status_t sflowPortSamplePacketSet(
                     _In_ sai_object_id_t portId,
-                    _In_ const sai_attribute_t *attr);
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
 
             sai_status_t sflowHostifTrapSamplePacketRemove(
                      _In_ const std::string &serializedObjectId);

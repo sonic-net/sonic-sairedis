@@ -13,6 +13,12 @@ typedef struct sflow_samplepacket_obj_{
     sai_samplepacket_mode_t mode;
 } sflow_samplepacket_obj_t;
 
+typedef struct vpp_sflow_port_state_ {
+    bool     enable;
+    uint32_t rate;
+    uint32_t direction;
+} vpp_sflow_port_state_t;
+
 #ifdef __cplusplus
 }
 #endif

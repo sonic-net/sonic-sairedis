@@ -123,7 +123,14 @@ sai_status_t SwitchStateBase::createDebugCounter(
 
     auto sid = sai_serialize_object_id(object_id);
 
-    CHECK_STATUS(create_internal(SAI_OBJECT_TYPE_DEBUG_COUNTER, sid, switch_id, attr_count, attr_list));
+    sai_status_t status = create_internal(SAI_OBJECT_TYPE_DEBUG_COUNTER, sid, switch_id, attr_count, attr_list);
+
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        releaseDebugCounterIndex(index);
+
+        return status;
+    }
 
     sai_attribute_t attr;
 

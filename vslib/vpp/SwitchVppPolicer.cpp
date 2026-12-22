@@ -76,9 +76,27 @@ sai_status_t SwitchVpp::createPolicer(
 
     auto sid = sai_serialize_object_id(object_id);
 
-    CHECK_STATUS(create_internal(SAI_OBJECT_TYPE_POLICER, sid, switch_id, attr_count, attr_list));
+    CHECK_STATUS(programPolicer(object_id, attr_count, attr_list, false /* is_replace */));
 
-    return programPolicer(object_id, attr_count, attr_list, false /* is_replace */);
+    uint32_t vpp_policer_index;
+    {
+        std::lock_guard<std::mutex> lock(m_copp_state_mutex);
+        vpp_policer_index = m_policer_map.at(object_id).vpp_policer_index;
+    }
+
+    VppTransaction::current().onRollback("policer " + sid,
+            [this, object_id, vpp_policer_index]()
+            {
+                int ret = vpp_policer_del(vpp_policer_index);
+                if (ret == 0)
+                {
+                    std::lock_guard<std::mutex> lock(m_copp_state_mutex);
+                    m_policer_map.erase(object_id);
+                }
+                return ret;
+            });
+
+    return create_internal(SAI_OBJECT_TYPE_POLICER, sid, switch_id, attr_count, attr_list);
 }
 
 // Shared VPP-side programming for createPolicer() and setPolicer()
@@ -299,6 +317,7 @@ sai_status_t SwitchVpp::removePolicer(
 
     if (vpp_policer_index != (uint32_t)~0)
     {
+        // No undo: remove_internal, the only step after the delete, can't fail
         int ret = vpp_policer_del(vpp_policer_index);
 
         if (ret != 0)
@@ -324,25 +343,32 @@ sai_status_t SwitchVpp::setPolicer(
     sai_object_id_t object_id;
     sai_deserialize_object_id(serializedObjectId, object_id);
 
-    CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_POLICER, serializedObjectId, attr));
-
-    // VPP's policer_add has no true in-place update
+    // VPP's policer_add has no true in-place update: replace it with the
+    // stored attributes, the one being set taking the place of its old value
     auto ait = m_objectHash.at(SAI_OBJECT_TYPE_POLICER).find(serializedObjectId);
 
     if (ait == m_objectHash.at(SAI_OBJECT_TYPE_POLICER).end())
     {
-        SWSS_LOG_ERROR("policer %s not found in object hash after set_internal", serializedObjectId.c_str());
-        return SAI_STATUS_SUCCESS;
+        SWSS_LOG_ERROR("policer %s not found", serializedObjectId.c_str());
+        return SAI_STATUS_ITEM_NOT_FOUND;
     }
 
     std::vector<sai_attribute_t> all_attrs;
 
     for (auto &kv : ait->second)
     {
-        all_attrs.push_back(*kv.second->getAttr());
+        if (kv.second->getAttr()->id != attr->id)
+        {
+            all_attrs.push_back(*kv.second->getAttr());
+        }
     }
 
-    return programPolicer(object_id, (uint32_t)all_attrs.size(), all_attrs.data(), true /* is_replace */);
+    all_attrs.push_back(*attr);
+
+    // No undo: set_internal, the only step after the replace, can't fail
+    CHECK_STATUS(programPolicer(object_id, (uint32_t)all_attrs.size(), all_attrs.data(), true /* is_replace */));
+
+    return set_internal(SAI_OBJECT_TYPE_POLICER, serializedObjectId, attr);
 }
 
 sai_status_t SwitchVpp::getPolicerStats(

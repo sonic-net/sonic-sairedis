@@ -246,9 +246,11 @@ sai_status_t SwitchVpp::debugCounterRemove(
 {
     SWSS_LOG_ENTER();
 
+    CHECK_STATUS(removeDebugCounter(object_id));
+
     m_debugCounters.erase(object_id);
 
-    return removeDebugCounter(object_id);
+    return SAI_STATUS_SUCCESS;
 }
 
 void SwitchVpp::refreshDropReasonStats(

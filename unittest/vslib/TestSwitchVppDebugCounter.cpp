@@ -532,3 +532,34 @@ TEST_F(SwitchVppDebugCounterTest, removeForgetsTheCounterAndFreesItsIndex)
     EXPECT_EQ(index, counterIndex(second));
     EXPECT_EQ(1u, m_sw->m_debugCounters.size());
 }
+
+TEST_F(SwitchVppDebugCounterTest, failedCreateFreesItsIndex)
+{
+    auto first = createCounter(SAI_DEBUG_COUNTER_TYPE_PORT_IN_DROP_REASONS, { SAI_IN_DROP_REASON_DIP_LINK_LOCAL });
+
+    sai_attribute_t attr;
+
+    attr.id = SAI_DEBUG_COUNTER_ATTR_TYPE;
+    attr.value.s32 = SAI_DEBUG_COUNTER_TYPE_PORT_IN_DROP_REASONS;
+
+    // create_internal() refuses an object that already exists
+    EXPECT_NE(SAI_STATUS_SUCCESS,
+            m_sw->create(SAI_OBJECT_TYPE_DEBUG_COUNTER, sai_serialize_object_id(first), m_switchId, 1, &attr));
+
+    auto second = createCounter(SAI_DEBUG_COUNTER_TYPE_PORT_IN_DROP_REASONS, { SAI_IN_DROP_REASON_SIP_LINK_LOCAL });
+
+    EXPECT_EQ(counterIndex(first) + 1, counterIndex(second));
+    EXPECT_EQ(2u, m_sw->m_debugCounters.size());
+}
+
+TEST_F(SwitchVppDebugCounterTest, failedRemoveKeepsTheCounter)
+{
+    auto counter = createCounter(SAI_DEBUG_COUNTER_TYPE_PORT_IN_DROP_REASONS, { SAI_IN_DROP_REASON_DIP_LINK_LOCAL });
+    auto sid = sai_serialize_object_id(counter);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove_internal(SAI_OBJECT_TYPE_DEBUG_COUNTER, sid));
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_DEBUG_COUNTER, sid));
+
+    EXPECT_EQ(1u, m_sw->m_debugCounters.count(counter));
+}
