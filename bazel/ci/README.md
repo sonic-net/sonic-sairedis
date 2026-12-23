@@ -86,7 +86,7 @@ Use `set -o pipefail` when running that pipeline in an interactive shell so a
 Bazel failure is preserved. Add `--config=aarch64` to the Bazel command in a
 native Trixie ARM64 environment.
 
-The source manifest contains 365 distinct source paths and 373 reviewed
+The source manifest contains 375 distinct source paths and 383 reviewed
 target/source pairs. Each pair must occur once. This prevents a test compile
 from hiding a missing production compile of the same source. Generated
 metadata, SAI entry stubs, and the Python wrapper must come from their declared
@@ -115,6 +115,12 @@ and `vpp_route_stats_dump_all`. Subnet decap adds two more,
 `vpp_sonic_ext_subnet_decap_supported` and `vpp_sonic_ext_subnet_decap_add_del`.
 The Barefoot init path removal drops the unused `SONIC_ASIC_PLATFORM_BAREFOOT`
 conditional from `configure.ac`.
+
+The gearbox MDIO access change adds four non-VPP sources to the audited set:
+`syncd/GearboxMdioAccess.cpp` in `//syncd:libsyncd`,
+`unittest/syncd/TestGearboxMdioAccess.cpp` in `//unittest/syncd:tests_binary`,
+and the two stub libraries the test loads, `MdioTestLib.c` and
+`MdioTestLibMissingSymbols.c`, each in its own `linkshared` target.
 
 The manifest guards the exact tracked `Makefile.am` path set, `configure.ac`,
 and the `SAI` gitlink. It checks both Git index bytes and working-tree bytes.

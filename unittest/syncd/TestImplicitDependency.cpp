@@ -7,6 +7,7 @@
 #include "AsicView.h"
 #include "BreakConfig.h"
 #include "ComparisonLogic.h"
+#include "GearboxMdioAccess.h"
 #include "ImplicitDependency.h"
 #include "MockableSaiInterface.h"
 #include "MockableSaiSwitchInterface.h"
@@ -640,7 +641,7 @@ namespace
                 r2v[kv.second] = kv.first;
             }
 
-            sr = std::make_shared<SingleReiniter>(client, translator, sai, handler, v2r, r2v, keys);
+            sr = std::make_shared<SingleReiniter>(client, translator, sai, handler, std::make_shared<GearboxMdioAccess>(), v2r, r2v, keys);
         }
 
         ~Replay()
