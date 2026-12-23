@@ -1151,6 +1151,8 @@ namespace saivs
             std::shared_ptr<IpVrfInfo> vpp_get_ip_vrf(
                     _In_ sai_object_id_t objectId);
 
+            // attr_list describes the neighbor; a remove without it reads the
+            // stored neighbor
             sai_status_t addRemoveIpNbr(
                     _In_ const std::string &serializedObjectId,
                     _In_ uint32_t attr_count,
@@ -1158,6 +1160,15 @@ namespace saivs
                     _In_ bool is_add,
                     _In_ bool program_adjacency = true,
                     _In_ bool program_host_route = false);
+
+            // Records an undo that runs addRemoveIpNbr() with a copy of attrs
+            void recordIpNbrUndo(
+                    _In_ const std::string &desc,
+                    _In_ const std::string &serializedObjectId,
+                    _In_ const std::vector<sai_attribute_t> &attrs,
+                    _In_ bool is_add,
+                    _In_ bool program_adjacency,
+                    _In_ bool program_host_route);
 
             // hwif name -> number of subnet broadcast neighbors on it, refcounts the
             // per-interface ip4 directed-broadcast flag.
@@ -1478,6 +1489,23 @@ namespace saivs
             sai_status_t vpp_set_dhcp_trap_state(
                     _In_ bool active,
                     _In_ bool copy);
+
+        protected: // CoPP: SAI_HOSTIF_TRAP_TYPE_EAPOL packet action
+
+            // While an EAPOL trap asks for TRAP or COPY, 802.1X frames are
+            // punted to the host: on VLAN members by a classify session, on
+            // routed ports by linux-cp. Otherwise they take the default path.
+            bool m_eapol_trap_active = false;
+
+            // VPP cannot disable a linux-cp ethertype, so once enabled for
+            // EAPOL it stays enabled.
+            bool m_eapol_lcp_enabled = false;
+
+            // Re-derives the EAPOL state from m_trap_map and applies it.
+            sai_status_t vpp_update_eapol_trap_action();
+
+            sai_status_t vpp_set_eapol_trap_state(
+                    _In_ bool active);
 
         protected: // Control-plane policing: DHCPv6 packet action
 

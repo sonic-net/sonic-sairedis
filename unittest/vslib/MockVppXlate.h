@@ -125,6 +125,18 @@ struct VppAclListCall
 };
 
 /**
+ * @brief One vpp_acl_add_replace() call: the index of the ACL it replaced, or
+ * the index VPP gave a new one, and the rules, copied as the caller frees them.
+ */
+struct VppAclCall
+{
+    bool is_replace;
+    uint32_t index;
+    std::string name;
+    std::vector<vpp_acl_rule_t> rules;
+};
+
+/**
  * @brief One vpp_classify_session_add() call: the node a frame the session
  * matches goes to, and its match, which tells what it is for.
  */
@@ -295,6 +307,7 @@ struct VppMock
     std::vector<VppSrSteerCall> srSteerCalls;
     std::vector<vpp_ip_addr_t> srEncapSources;
     int srEncapSourceResult = 0;
+    int srSteerResult = 0;
 
     // sonic-ext features reported as enabled. "iface-loopback" keeps its own
     // flag because the loopback tests predate this set.
@@ -308,7 +321,18 @@ struct VppMock
     std::vector<VppClassifySession> classifySessions;
     std::vector<VppL2ClassifyBinding> l2ClassifyBindings;
     std::vector<VppIpv4NeighborCall> ipv4NeighborCalls;
+    // Results returned by ip4_nbr_add_del(), consumed in call order.
+    std::vector<int> ip4NbrResults;
     std::vector<VppVxlanTunnelCall> vxlanCalls;
+
+    // The ethertype values vpp_lcp_ethertype_enable() was asked to enable, in call
+    // order, and its result.
+    std::vector<uint16_t> lcpEthertypes;
+    int lcpEthertypeResult = 0;
+
+    // The ethertype values vpp_sonic_ext_copp_ifout_bind() bound (true) or
+    // unbound (false) a policer for, in call order.
+    std::vector<std::pair<uint16_t, bool>> coppIfoutBindCalls;
 
     // Semantic trap rows supplied by sonic_ext_copp.api.
     int coppNeighborMissBindResult = 0;
@@ -332,6 +356,27 @@ struct VppMock
     std::vector<uint32_t> pbhTableDels;
     std::vector<VppPbhAttachCall> pbhAttachCalls;
     std::vector<VppRuleStatsCall> ruleStatsCalls;
+    // Counters vpp_rule_stats_query() returns by (table index, rule index), and
+    // the rules it fails for; any other rule gets pbhStats
+    std::map<std::pair<uint32_t, uint32_t>, vpp_ace_stats_t> ruleStats;
+    std::set<std::pair<uint32_t, uint32_t>> ruleStatsFailures;
+    // ACL plugin ACLs: the results of vpp_acl_add_replace(), consumed in call
+    // order before aclAddReplaceResult applies, and of vpp_acl_del(); the index
+    // the next new ACL gets; the calls made; and the rules of each ACL VPP holds.
+    std::vector<int> aclAddReplaceResults;
+    int aclAddReplaceResult = 0;
+    int aclDelResult = 0;
+    uint32_t nextAclIndex = 1000;
+    std::vector<VppAclCall> aclCalls;
+    std::vector<uint32_t> aclDels;
+    std::map<uint32_t, std::vector<vpp_acl_rule_t>> acls;
+    // sonic_ext ip2me: the interfaces it is enabled on, and the (interface,
+    // enable) calls that fail
+    std::set<std::string> ip2meEnabled;
+    std::set<std::pair<std::string, bool>> ip2meFailures;
+    // sonic_ext egress mirror: whether it is enabled, and the toggle's result
+    bool egressMirrorEnabled = false;
+    int egressMirrorResult = 0;
     int aclListResult = 0;
     int aclListReadResult = 0;
     std::vector<VppAclListResult> aclListResults;

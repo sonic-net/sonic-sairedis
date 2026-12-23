@@ -222,6 +222,7 @@ http
 https
 hset
 hw
+hwif
 hwinfo
 idx
 ifdef

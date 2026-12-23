@@ -316,7 +316,8 @@ sai_status_t SwitchVpp::bfd_session_del(
 {
     SWSS_LOG_ENTER();
 
-    vpp_bfd_session_del(serializedObjectId);
+    // No undo: remove_internal, the only step after the delete, can't fail
+    CHECK_STATUS(vpp_bfd_session_del(serializedObjectId));
     CHECK_STATUS(remove_internal(SAI_OBJECT_TYPE_BFD_SESSION, serializedObjectId));
 
     return SAI_STATUS_SUCCESS;

@@ -9,6 +9,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <string>
+#include <vector>
 
 using namespace saivs_test;
 
@@ -67,17 +69,50 @@ protected:
     {
         SWSS_LOG_ENTER();
 
-        sai_ip6_t segments[2] = {};
+        oid = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_SRV6_SIDLIST, m_switchId);
+        return createSidlist(sai_serialize_object_id(oid), type);
+    }
+
+    // The first two segments are FirstSegment and SecondSegment, the others ::
+    sai_status_t createSidlist(const std::string& key, sai_srv6_sidlist_type_t type, uint32_t segmentCount = 2)
+    {
+        SWSS_LOG_ENTER();
+
+        std::vector<sai_ip6_t> segments(segmentCount);
+        std::memset(segments.data(), 0, segments.size() * sizeof(sai_ip6_t));
         sai_deserialize_ipv6(FirstSegment, segments[0]);
         sai_deserialize_ipv6(SecondSegment, segments[1]);
 
-        sai_attribute_t mode = {};
-        mode.id = SAI_SRV6_SIDLIST_ATTR_TYPE;
-        mode.value.s32 = type;
-        sai_attribute_t list = {};
-        list.id = SAI_SRV6_SIDLIST_ATTR_SEGMENT_LIST;
-        list.value.segmentlist = {2, segments};
-        return createObject(SAI_OBJECT_TYPE_SRV6_SIDLIST, oid, {mode, list});
+        sai_attribute_t attrs[2] = {};
+        attrs[0].id = SAI_SRV6_SIDLIST_ATTR_TYPE;
+        attrs[0].value.s32 = type;
+        attrs[1].id = SAI_SRV6_SIDLIST_ATTR_SEGMENT_LIST;
+        attrs[1].value.segmentlist = {segmentCount, segments.data()};
+        return m_sw->create(SAI_OBJECT_TYPE_SRV6_SIDLIST, key, m_switchId, 2, attrs);
+    }
+
+    std::string mySidKey() const
+    {
+        SWSS_LOG_ENTER();
+
+        sai_my_sid_entry_t entry = {};
+        entry.switch_id = m_switchId;
+        entry.vr_id = m_defaultVr;
+        entry.locator_block_len = 32;
+        entry.locator_node_len = 16;
+        entry.function_len = 16;
+        sai_deserialize_ipv6(LocalSid, entry.sid);
+        return sai_serialize_my_sid_entry(entry);
+    }
+
+    sai_status_t createMySid(const std::string& key)
+    {
+        SWSS_LOG_ENTER();
+
+        sai_attribute_t attr = {};
+        attr.id = SAI_MY_SID_ENTRY_ATTR_ENDPOINT_BEHAVIOR;
+        attr.value.s32 = SAI_MY_SID_ENTRY_ENDPOINT_BEHAVIOR_DT6;
+        return m_sw->create(SAI_OBJECT_TYPE_MY_SID_ENTRY, key, m_switchId, 1, &attr);
     }
 
     void createSteeringNextHop(sai_object_id_t sidlist, const char* source, sai_object_id_t& nextHop)
@@ -404,6 +439,71 @@ TEST_F(SwitchVppSrv6Test, EncapSourceFailurePreventsSteering)
     ASSERT_EQ(1u, mock.srEncapSources.size());
     expectAddress(mock.srEncapSources.front(), EncapSource);
     EXPECT_TRUE(mock.srSteerCalls.empty());
+    EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_ROUTE_ENTRY, key));
+}
+
+TEST_F(SwitchVppSrv6Test, LocalSidIsRemovedFromVppWhenItsSaiObjectCannotBeCreated)
+{
+    const auto key = mySidKey();
+    const auto& calls = vppMock().mySidCalls;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createMySid(key));
+
+    // the same object again: VPP adds the entry, the SAI object is not created
+    EXPECT_NE(SAI_STATUS_SUCCESS, createMySid(key));
+
+    ASSERT_EQ(3u, calls.size());
+    EXPECT_FALSE(calls[1].isDelete);
+    EXPECT_TRUE(calls[2].isDelete);
+    expectAddress(calls[2].entry.localsid, LocalSid);
+    EXPECT_EQ(static_cast<uint32_t>(SAI_MY_SID_ENTRY_ENDPOINT_BEHAVIOR_DT6), calls[2].entry.behavior);
+}
+
+TEST_F(SwitchVppSrv6Test, SidlistWithTooManySegmentsIsNotAdded)
+{
+    const auto sidlist = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_SRV6_SIDLIST, m_switchId);
+    const auto key = sai_serialize_object_id(sidlist);
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, createSidlist(key, SAI_SRV6_SIDLIST_TYPE_ENCAPS, 17));
+
+    EXPECT_TRUE(vppMock().sidlistAdds.empty());
+    EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_SRV6_SIDLIST, key));
+}
+
+TEST_F(SwitchVppSrv6Test, SidlistIsRemovedFromVppWhenItsSaiObjectCannotBeCreated)
+{
+    const auto sidlist = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_SRV6_SIDLIST, m_switchId);
+    const auto key = sai_serialize_object_id(sidlist);
+    const auto& mock = vppMock();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSidlist(key, SAI_SRV6_SIDLIST_TYPE_ENCAPS));
+
+    // the same object again: VPP adds the SID list, the SAI object is not created
+    EXPECT_NE(SAI_STATUS_SUCCESS, createSidlist(key, SAI_SRV6_SIDLIST_TYPE_ENCAPS));
+
+    EXPECT_EQ(2u, mock.sidlistAdds.size());
+    ASSERT_EQ(1u, mock.sidlistDeletes.size());
+    expectBindingSid(mock.sidlistDeletes.front(), sidlist);
+}
+
+TEST_F(SwitchVppSrv6Test, SteeringVppFailsToRemoveKeepsTheRoute)
+{
+    sai_object_id_t sidlist = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSidlist(sidlist, SAI_SRV6_SIDLIST_TYPE_ENCAPS));
+    sai_object_id_t nextHop = SAI_NULL_OBJECT_ID;
+    ASSERT_NO_FATAL_FAILURE(createSteeringNextHop(sidlist, nullptr, nextHop));
+    const auto key = routeKey(m_defaultVr, "198.51.100.0/24");
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createRoute(key, nextHop));
+
+    auto& mock = vppMock();
+    mock.srSteerResult = -1;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, key));
+    EXPECT_NE(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_ROUTE_ENTRY, key));
+
+    mock.srSteerResult = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, key));
     EXPECT_EQ(nullptr, m_sw->get_sai_object(SAI_OBJECT_TYPE_ROUTE_ENTRY, key));
 }
 }

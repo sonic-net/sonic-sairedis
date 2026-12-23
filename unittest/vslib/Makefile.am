@@ -67,6 +67,7 @@ tests_SOURCES += TestSwitchVpp.cpp TestSwitchVppRif.cpp TestVppInterfaceRegistry
 				TestSwitchVppMpls.cpp \
 				MockVppXlate.cpp MockVppXlate.h \
 				TestSwitchVppAclRules.cpp TestVppAclInheritance.cpp \
+				SwitchVppAclTest.h TestSwitchVppAcl.cpp TestSwitchVppAclFeatures.cpp \
 				SwitchVppTestHarness.cpp SwitchVppTestHarness.h TestSwitchVppNat.cpp \
 				TestSwitchVppNbr.cpp TestSwitchVppDebugCounter.cpp TestSwitchVppMirror.cpp \
 				TestSwitchVppBfd.cpp
@@ -96,7 +97,9 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				sw_interface_set_ip_directed_broadcast ip4_nbr_add_del \
 				sw_interface_ip6_enable_disable sw_interface_set_mac \
 				bridge_domain_get_member_count vpp_bridge_domain_add_del vpp_bridge_domain_set_mac_age \
-				vpp_get_swif_idx_by_name vpp_add_node_next vpp_classify_set_interface_l2_tables \
+				vpp_get_swif_idx_by_name vpp_add_node_next vpp_lcp_ethertype_enable \
+				vpp_sonic_ext_copp_ifout_bind \
+				vpp_classify_set_interface_l2_tables \
 				vpp_classify_set_interface_l2_tables_by_index \
 				vpp_classify_table_create vpp_classify_table_delete \
 				vpp_classify_session_add vpp_classify_session_del \
@@ -108,6 +111,8 @@ VPP_TEST_WRAPS = vpp_sonic_ext_feature_get vpp_sonic_ext_copp_neighbor_miss_bind
 				vpp_pbh_profile_add_del vpp_pbh_table_add_replace vpp_pbh_table_del \
 				vpp_pbh_interface_attach_detach vpp_rule_stats_query \
 				vpp_acl_interface_set_acl_list vpp_acl_interface_get_acl_list \
+				vpp_acl_add_replace vpp_acl_del \
+				vpp_sonic_ext_ip2me_enable_disable vpp_sonic_ext_egress_mirror_enable_disable \
 				vpp_nat44_ed_supported vpp_nat44_ed_enable_disable \
 				vpp_nat44_forwarding_enable_disable vpp_nat44_ed_output_interface_add_del \
 				vpp_nat44_static_mapping_add_del vpp_nat44_user_sessions_dump \
