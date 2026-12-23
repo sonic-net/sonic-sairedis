@@ -152,6 +152,16 @@ bool Workaround::isSetAttributeWorkaroundDuringApplyView(
                     sai_serialize_status(status).c_str());
             return true;
         }
+
+        if (attrId == SAI_TUNNEL_ATTR_DECAP_TTL_MODE)
+        {
+            // Tunnels created before the decap TTL mode was set explicitly
+            // keep the mode they were created with until the next cold boot.
+            SWSS_LOG_WARN("setting %s failed: %s, not all platforms support changing this attribute on an existing tunnel, keeping the current mode until cold boot",
+                    sai_metadata_get_attr_metadata(objectType, attrId)->attridname,
+                    sai_serialize_status(status).c_str());
+            return true;
+        }
     }
 
     return false;
