@@ -1639,6 +1639,17 @@ sai_status_t SwitchVpp::create_dispatch(
 {
     SWSS_LOG_ENTER();
 
+    std::vector<sai_attribute_t> bridgePortAttrs;
+
+    if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        CHECK_STATUS(validateBridgePortProtection(attr_count, attr_list));
+
+        bridgePortAttrs = withEquivalentProtectionControl(attr_count, attr_list);
+        attr_count = static_cast<uint32_t>(bridgePortAttrs.size());
+        attr_list = bridgePortAttrs.data();
+    }
+
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
     {
         sai_object_id_t object_id;
@@ -3020,6 +3031,13 @@ sai_status_t SwitchVpp::set_dispatch(
         return sflowDropMonitorChainSet(objectType, attr->id);
     }
 
+    if (objectType == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        sai_object_id_t objectId;
+        sai_deserialize_object_id(serializedObjectId, objectId);
+        return setBridgePort(objectId, attr);
+    }
+
     return set_internal(objectType, serializedObjectId, attr);
 }
 
@@ -3338,6 +3356,11 @@ sai_status_t SwitchVpp::get(
                     id == SAI_ROUTER_INTERFACE_ATTR_MTU)
             {
                 attr_list[idx].value.u32 = meta->defaultvalue->u32;
+                continue;
+            }
+
+            if (getBridgePortProtectionDefault(objectType, attrHash, attr_list[idx]))
+            {
                 continue;
             }
 
