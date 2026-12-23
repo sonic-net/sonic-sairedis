@@ -74,6 +74,10 @@ namespace saivs
             const sai_attribute_value_t *value,
             vpp_acl_rule_t *rule);
 
+    sai_status_t acl_rule_set_dscp(
+            const sai_attribute_value_t *value,
+            vpp_acl_rule_t *rule);
+
     sai_status_t getAclRuleIpFamily(
             const acl_tbl_entries_t &ace,
             int &family);

@@ -3137,7 +3137,7 @@ static void get_base_msg_id()
     msg_base_lookup_name = format (0, "sonic_ext_acl_%08x%c", sonic_ext_acl_api_version, 0);
     sonic_ext_acl_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     if (sonic_ext_acl_msg_id_base == (u16) ~0) {
-        SAIVPP_WARN("VPP has no sonic_ext_acl API: ACL in-port, outer-VLAN and mirror are not supported");
+        SAIVPP_WARN("VPP has no sonic_ext_acl API: ACL in-port, outer-VLAN, DSCP and mirror are not supported");
     }
 }
 
@@ -4458,7 +4458,7 @@ static void vpp_acl_prefix_encode (const vpp_ip_addr_t *addr, const vpp_ip_addr_
 static bool vpp_acl_rule_has_ext (const vpp_acl_rule_t *in_rule)
 {
     return in_rule->in_hwif_name[0] != '\0' || in_rule->outer_vlan_id_mask != 0 ||
-           in_rule->mirror;
+           in_rule->dscp_mask != 0 || in_rule->mirror;
 }
 
 /*
@@ -4522,6 +4522,13 @@ static int vpp_acl_rule_encode (vat_main_t *vam, uint32_t idx, const vpp_acl_rul
             vpp_ext->outer_vlan_id_mask = htons(in_rule->outer_vlan_id_mask);
         }
 
+        /* A zero mask matches any DSCP. */
+        if (in_rule->dscp_mask) {
+            ext_flags |= SONIC_ACL_EXT_DSCP;
+            vpp_ext->dscp = in_rule->dscp;
+            vpp_ext->dscp_mask = in_rule->dscp_mask;
+        }
+
         if (in_rule->mirror) {
             ext_flags |= SONIC_ACL_EXT_MIRROR;
             vpp_ext->mirror_sw_if_index = htonl(in_rule->mirror_sw_if_index);
@@ -4551,7 +4558,7 @@ static int vpp_acl_rule_encode (vat_main_t *vam, uint32_t idx, const vpp_acl_rul
  * acl_index is set with the index returned by the VPP API reply.
  *
  * Rules go through the sonic_ext sonic_acl_add_replace message: the upstream
- * ACL rule plus a SONiC extension for the ingress-port and outer-VLAN
+ * ACL rule plus a SONiC extension for the ingress-port, outer-VLAN and DSCP
  * qualifiers and the mirror action. Binding, deletion and the ACL index
  * space stay with the ACL plugin. Without the sonic_ext ACL API, an ACL
  * whose rules need no extension goes through upstream acl_add_replace, and

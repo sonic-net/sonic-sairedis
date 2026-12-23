@@ -107,6 +107,9 @@ typedef struct vpp_ip_addr_ {
         /* Masked VLAN membership match; a zero mask matches any VLAN. */
         uint16_t outer_vlan_id;
         uint16_t outer_vlan_id_mask;
+        /* Masked 6-bit IPv4 TOS / IPv6 Traffic Class match; mask 0 matches any DSCP. */
+        uint8_t dscp;
+        uint8_t dscp_mask;
         /* Clone matching packets to mirror_sw_if_index; action is PERMIT. */
         bool mirror;
         uint32_t mirror_sw_if_index;
