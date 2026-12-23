@@ -1095,6 +1095,92 @@ TEST(FlexCounter, noSupportedCounters)
     EXPECT_EQ(fc.isEmpty(), true);
 }
 
+void testTunnelsWithDifferentSupportedCounters(bool fullSupportFirst, bool bulkAdd)
+{
+    SWSS_LOG_ENTER();
+
+    auto previousGetStats = sai->mock_getStats;
+    auto previousBulkGetStats = sai->mock_bulkGetStats;
+
+    auto tunnels = generateOids(2, SAI_OBJECT_TYPE_TUNNEL);
+    sai_object_id_t inOnlyTunnel = fullSupportFirst ? tunnels[1] : tunnels[0];
+
+    sai->mock_getStats = [inOnlyTunnel](sai_object_type_t, sai_object_id_t rid, uint32_t number_of_counters, const sai_stat_id_t *counter_ids, uint64_t *counters) {
+        for (uint32_t i = 0; i < number_of_counters; i++)
+        {
+            if (rid == inOnlyTunnel &&
+                (counter_ids[i] == SAI_TUNNEL_STAT_OUT_OCTETS || counter_ids[i] == SAI_TUNNEL_STAT_OUT_PACKETS))
+            {
+                return SAI_STATUS_NOT_SUPPORTED;
+            }
+            counters[i] = 100;
+        }
+        return SAI_STATUS_SUCCESS;
+    };
+    sai->mock_bulkGetStats = [](sai_object_id_t, sai_object_type_t, uint32_t, const sai_object_key_t *, uint32_t, const sai_stat_id_t *, sai_stats_mode_t, sai_status_t *, uint64_t *) {
+        return SAI_STATUS_NOT_SUPPORTED;
+    };
+
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_TUNNEL);
+
+    FlexCounter fc("test", sai, "COUNTERS_DB");
+    std::vector<swss::FieldValueTuple> values;
+    values.emplace_back(POLL_INTERVAL_FIELD, "1000");
+    values.emplace_back(FLEX_COUNTER_STATUS_FIELD, "enable");
+    fc.addCounterPlugin(values);
+
+    values.clear();
+    values.emplace_back(TUNNEL_COUNTER_ID_LIST,
+                        "SAI_TUNNEL_STAT_IN_OCTETS,SAI_TUNNEL_STAT_IN_PACKETS,SAI_TUNNEL_STAT_OUT_OCTETS,SAI_TUNNEL_STAT_OUT_PACKETS");
+    if (bulkAdd)
+    {
+        fc.bulkAddCounter(SAI_OBJECT_TYPE_TUNNEL, tunnels, tunnels, values);
+    }
+    else
+    {
+        for (auto tunnel : tunnels)
+        {
+            fc.addCounter(tunnel, tunnel, values);
+        }
+    }
+
+    swss::DBConnector db("COUNTERS_DB", 0);
+    swss::RedisPipeline pipeline(&db);
+    swss::Table countersTable(&pipeline, COUNTERS_TABLE, false);
+
+    waitForCounterKeys(countersTable, 2);
+
+    for (auto tunnel : tunnels)
+    {
+        waitForCounterValues(countersTable, toOid(tunnel),
+                             {"SAI_TUNNEL_STAT_IN_OCTETS", "SAI_TUNNEL_STAT_IN_PACKETS"}, {"100", "100"});
+
+        std::string value;
+        bool hasOut = countersTable.hget(toOid(tunnel), "SAI_TUNNEL_STAT_OUT_OCTETS", value);
+        EXPECT_EQ(hasOut, tunnel != inOnlyTunnel) << toOid(tunnel);
+    }
+
+    for (auto tunnel : tunnels)
+    {
+        fc.removeCounter(tunnel);
+        countersTable.del(toOid(tunnel));
+    }
+    EXPECT_EQ(fc.isEmpty(), true);
+
+    sai->mock_getStats = previousGetStats;
+    sai->mock_bulkGetStats = previousBulkGetStats;
+}
+
+TEST(FlexCounter, tunnelsWithDifferentSupportedCountersPerObjectDiscovery)
+{
+    // Each tunnel keeps the counters it supports, whichever tunnel is added first.
+    ScopedPerPortCounterDiscovery discovery(true);
+    testTunnelsWithDifferentSupportedCounters(true, false);
+    testTunnelsWithDifferentSupportedCounters(false, false);
+    testTunnelsWithDifferentSupportedCounters(true, true);
+    testTunnelsWithDifferentSupportedCounters(false, true);
+}
+
 void testAddRemovePlugin(const std::string& pluginFieldName)
 {
     SWSS_LOG_ENTER();
