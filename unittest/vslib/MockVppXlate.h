@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 struct VppCall
@@ -134,6 +135,19 @@ struct VppAclCall
     uint32_t index;
     std::string name;
     std::vector<vpp_acl_rule_t> rules;
+};
+
+/**
+ * @brief One vpp_tunterm_acl_add_replace() call: the index of the tunnel
+ * termination ACL it replaced, or the index VPP gave a new one, and the rules,
+ * copied as the caller frees them.
+ */
+struct VppTuntermAclCall
+{
+    bool is_replace;
+    uint32_t index;
+    std::string name;
+    std::vector<vpp_tunterm_acl_rule_t> rules;
 };
 
 /**
@@ -370,6 +384,18 @@ struct VppMock
     std::vector<VppAclCall> aclCalls;
     std::vector<uint32_t> aclDels;
     std::map<uint32_t, std::vector<vpp_acl_rule_t>> acls;
+    // Tunnel termination ACLs: the results of vpp_tunterm_acl_add_replace() and
+    // vpp_tunterm_acl_del(); the index the next new one gets; the calls made; the
+    // rules of each one VPP holds; the interfaces each is bound to; and the
+    // (index, interface, bind) calls of vpp_tunterm_acl_interface_add_del() that fail.
+    int tuntermAddReplaceResult = 0;
+    int tuntermDelResult = 0;
+    uint32_t nextTuntermIndex = 3000;
+    std::vector<VppTuntermAclCall> tuntermCalls;
+    std::vector<uint32_t> tuntermDels;
+    std::map<uint32_t, std::vector<vpp_tunterm_acl_rule_t>> tuntermAcls;
+    std::map<uint32_t, std::set<std::string>> tuntermBinds;
+    std::set<std::tuple<uint32_t, std::string, bool>> tuntermBindFailures;
     // sonic_ext ip2me: the interfaces it is enabled on, and the (interface,
     // enable) calls that fail
     std::set<std::string> ip2meEnabled;
