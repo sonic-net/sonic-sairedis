@@ -210,28 +210,12 @@ bool SwitchStateBase::isEsLagBridgePort(
         return false;
     }
 
-    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    // PRIMARY only with a protection group and while the ES is not switched
+    // over: then the ES's entries forward to the lag, not to its peers
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
 
-    if (get(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePortId, 1, &attr) != SAI_STATUS_SUCCESS ||
-            attr.value.oid == SAI_NULL_OBJECT_ID)
-    {
-        return false;
-    }
-
-    // switched over, the ES's entries forward to its peers, not to the lag
-    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
-
-    if (get(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePortId, 1, &attr) == SAI_STATUS_SUCCESS &&
-            attr.value.s32 == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION)
-    {
-        return false;
-    }
-
-    // deprecated form of ADMIN_MODE_PROTECTION
-    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
-
-    return get(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePortId, 1, &attr) != SAI_STATUS_SUCCESS ||
-        !attr.value.booldata;
+    return get(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePortId, 1, &attr) == SAI_STATUS_SUCCESS &&
+        attr.value.s32 == SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY;
 }
 
 void SwitchStateBase::reportEsPeerFdbEntryHit(

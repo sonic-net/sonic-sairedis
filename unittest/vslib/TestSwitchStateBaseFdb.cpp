@@ -409,6 +409,22 @@ class SwitchStateBaseFdbTest : public ::testing::Test
             return bp;
         }
 
+        // the path a bridge port reports as committed, PRIMARY or PROTECTION
+        int32_t protectionState(
+                _In_ sai_object_id_t bridgePort)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
+            attr.value.s32 = -1;
+
+            EXPECT_EQ(m_sw->get(SAI_OBJECT_TYPE_BRIDGE_PORT, bridgePort, 1, &attr), SAI_STATUS_SUCCESS);
+
+            return attr.value.s32;
+        }
+
         // the entry an ES peer's MAC gets on the local ES: static, allowing MAC move
         void createStaticEntry(
                 _In_ const sai_fdb_entry_t& fe,
@@ -920,9 +936,21 @@ TEST_F(SwitchStateBaseFdbTest, esPeerEntryIsNotReportedWhileTheEsIsSwitchedOver)
 
     EXPECT_TRUE(fdbEvents().empty());
 
+    // false is ADMIN_MODE_AUTO, which keeps the protection path
     attr.value.booldata = false;
 
     ASSERT_EQ(m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, esBridgePort, &attr), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(protectionState(esBridgePort), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    sendFrame(port, mac);
+
+    EXPECT_TRUE(fdbEvents().empty());
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    attr.value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
+
+    ASSERT_EQ(m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, esBridgePort, &attr), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(protectionState(esBridgePort), SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
 
     sendFrame(port, mac);
 
@@ -952,7 +980,17 @@ TEST_F(SwitchStateBaseFdbTest, esPeerEntryIsNotReportedWhileTheEsIsInProtectionA
 
     EXPECT_TRUE(fdbEvents().empty());
 
-    // PRIMARY holds the bridge port, so the ES is not switched over
+    // AUTO keeps the protection path
+    attr.value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
+
+    ASSERT_EQ(m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, esBridgePort, &attr), SAI_STATUS_SUCCESS);
+    EXPECT_EQ(protectionState(esBridgePort), SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+
+    sendFrame(port, mac);
+
+    EXPECT_TRUE(fdbEvents().empty());
+
+    // PRIMARY moves back to the bridge port, so the ES is not switched over
     attr.value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
 
     ASSERT_EQ(m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, esBridgePort, &attr), SAI_STATUS_SUCCESS);
