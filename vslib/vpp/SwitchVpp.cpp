@@ -578,14 +578,11 @@ sai_status_t SwitchVpp::refresh_bridge_port_list(
 {
     SWSS_LOG_ENTER();
 
-    // XXX possible issues with vxlan and lag.
-
     auto &all_bridge_ports = m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT);
 
     sai_attribute_t attr;
 
     auto me_port_list = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE, SAI_BRIDGE_ATTR_PORT_LIST);
-    auto m_port_id = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE_PORT, SAI_BRIDGE_PORT_ATTR_PORT_ID);
     auto m_bridge_id = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE_PORT, SAI_BRIDGE_PORT_ATTR_BRIDGE_ID);
     auto m_type = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE_PORT, SAI_BRIDGE_PORT_ATTR_TYPE);
 
@@ -666,32 +663,7 @@ sai_status_t SwitchVpp::refresh_bridge_port_list(
      * Now sort those bridge port id's by port id to be consistent.
      */
 
-    std::vector<sai_object_id_t> bridge_port_list;
-
-    for (const auto &p: m_port_list)
-    {
-        for (const auto &bp: bridge_port_list_on_bridge_id)
-        {
-            auto it = bp.second.find(m_port_id->attridname);
-
-            if (it == bp.second.end())
-            {
-                SWSS_LOG_THROW("bridge port is missing %s, not supported yet, FIXME", m_port_id->attridname);
-            }
-
-            if (p == it->second->getAttr()->value.oid)
-            {
-                bridge_port_list.push_back(bp.first);
-            }
-        }
-    }
-
-    if (bridge_port_list_on_bridge_id.size() != bridge_port_list.size())
-    {
-        SWSS_LOG_THROW("filter by port id failed size on lists is different: %zu vs %zu",
-                bridge_port_list_on_bridge_id.size(),
-                bridge_port_list.size());
-    }
+    std::vector<sai_object_id_t> bridge_port_list = sort_bridge_port_list(bridge_port_list_on_bridge_id);
 
     uint32_t bridge_port_list_count = (uint32_t)bridge_port_list.size();
 
@@ -1638,6 +1610,17 @@ sai_status_t SwitchVpp::create_dispatch(
         _In_ const sai_attribute_t *attr_list)
 {
     SWSS_LOG_ENTER();
+
+    std::vector<sai_attribute_t> bridgePortAttrs;
+
+    if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        CHECK_STATUS(validateBridgePortProtection(attr_count, attr_list));
+
+        bridgePortAttrs = withEquivalentProtectionControl(attr_count, attr_list);
+        attr_count = static_cast<uint32_t>(bridgePortAttrs.size());
+        attr_list = bridgePortAttrs.data();
+    }
 
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
     {
@@ -3020,6 +3003,13 @@ sai_status_t SwitchVpp::set_dispatch(
         return sflowDropMonitorChainSet(objectType, attr->id);
     }
 
+    if (objectType == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        sai_object_id_t objectId;
+        sai_deserialize_object_id(serializedObjectId, objectId);
+        return setBridgePort(objectId, attr);
+    }
+
     return set_internal(objectType, serializedObjectId, attr);
 }
 
@@ -3338,6 +3328,11 @@ sai_status_t SwitchVpp::get(
                     id == SAI_ROUTER_INTERFACE_ATTR_MTU)
             {
                 attr_list[idx].value.u32 = meta->defaultvalue->u32;
+                continue;
+            }
+
+            if (getBridgePortProtectionDefault(objectType, attrHash, attr_list[idx]))
+            {
                 continue;
             }
 

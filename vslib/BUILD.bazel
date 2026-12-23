@@ -147,6 +147,7 @@ cc_library(
         "SwitchStateBaseFdb.cpp",
         "SwitchStateBaseHostif.cpp",
         "SwitchStateBaseMACsec.cpp",
+        "SwitchStateBaseTunnel.cpp",
         "TrafficFilterPipes.cpp",
         "TrafficForwarder.cpp",
         "VirtualSwitchSaiInterface.cpp",
