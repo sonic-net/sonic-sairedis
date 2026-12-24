@@ -13,6 +13,7 @@ tests_SOURCES = \
 				TestContext.cpp \
 				TestContextConfig.cpp \
 				TestContextConfigContainer.cpp \
+				TestJsonQuote.cpp \
 				TestUtils.cpp \
 				TestVirtualObjectIdManager.cpp \
 				TestZeroMQChannel.cpp \

@@ -13,6 +13,73 @@ TEST(OidRefCounter, objectReferenceIncrement)
     EXPECT_THROW(c.objectReferenceIncrement(1), std::runtime_error);
 }
 
+TEST(OidRefCounter, bulkIncrementsAreIndependentPerCounter)
+{
+    OidRefCounter first;
+    OidRefCounter second;
+    first.objectReferenceInsert(1);
+    second.objectReferenceInsert(1);
+
+    first.startBulkReferenceIncrements();
+    first.objectReferenceIncrement(1);
+    second.flushBulkReferenceIncrements();
+    EXPECT_EQ(first.getObjectReferenceCount(1), 0);
+
+    second.startBulkReferenceIncrements();
+    second.objectReferenceIncrement(1);
+    first.objectReferenceIncrement(1);
+    first.flushBulkReferenceIncrements();
+    EXPECT_EQ(first.getObjectReferenceCount(1), 2);
+    EXPECT_EQ(second.getObjectReferenceCount(1), 0);
+
+    second.flushBulkReferenceIncrements();
+    EXPECT_EQ(second.getObjectReferenceCount(1), 1);
+}
+
+TEST(OidRefCounter, bulkIncrementsBeyondBatchCapacity)
+{
+    OidRefCounter counter;
+    counter.startBulkReferenceIncrements();
+    for (sai_object_id_t oid = 1; oid <= 9; ++oid)
+    {
+        counter.objectReferenceInsert(oid);
+        counter.objectReferenceIncrement(oid);
+        counter.objectReferenceIncrement(oid);
+    }
+
+    EXPECT_EQ(counter.getObjectReferenceCount(1), 0);
+    EXPECT_EQ(counter.getObjectReferenceCount(9), 2);
+    EXPECT_THROW(counter.objectReferenceIncrement(10), std::runtime_error);
+    counter.flushBulkReferenceIncrements();
+
+    for (sai_object_id_t oid = 1; oid <= 9; ++oid)
+    {
+        EXPECT_EQ(counter.getObjectReferenceCount(oid), 2);
+    }
+}
+
+TEST(OidRefCounter, bulkIncrementsRespectRemovalAndClear)
+{
+    OidRefCounter counter;
+    counter.objectReferenceInsert(1);
+    counter.startBulkReferenceIncrements();
+    counter.objectReferenceIncrement(1);
+    EXPECT_THROW(counter.objectReferenceRemove(1), std::runtime_error);
+
+    counter.startBulkReferenceIncrements();
+    counter.objectReferenceIncrement(1);
+    counter.objectReferenceDecrement(1);
+    counter.flushBulkReferenceIncrements();
+    EXPECT_EQ(counter.getObjectReferenceCount(1), 1);
+
+    counter.startBulkReferenceIncrements();
+    counter.objectReferenceIncrement(1);
+    counter.clear();
+    counter.objectReferenceInsert(1);
+    counter.flushBulkReferenceIncrements();
+    EXPECT_EQ(counter.getObjectReferenceCount(1), 0);
+}
+
 TEST(OidRefCounter, objectReferenceDecrement)
 {
     OidRefCounter c;
