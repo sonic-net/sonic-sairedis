@@ -15,10 +15,12 @@ exports_files([
 cc_library(
     name = "vpp_sdk_analysis_stub",
     tags = ["manual"],
+    visibility = ["//:__pkg__"],
 )
 
 runtime_packages_group(
     name = "vpp_runtime_metadata_analysis_stub",
     packages = [],
     tags = ["manual"],
+    visibility = ["//:__pkg__"],
 )

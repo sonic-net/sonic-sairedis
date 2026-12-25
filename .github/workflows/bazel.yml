@@ -171,35 +171,11 @@ jobs:
             --//:vpp_sdk=//bazel:vpp_sdk_analysis_stub \
             --//:vpp_runtime_metadata=//bazel:vpp_runtime_metadata_analysis_stub \
             --output=jsonproto --noinclude_artifacts --include_commandline \
-            'mnemonic("CppCompile", set(//vslib:saivs.a //vslib:vpp_c //vslib:libsaivs_pkg //syncd:syncd_pkg //:runtime_packages.json))' \
+            'mnemonic("CppCompile", deps(set(//:runtime_packages.json //syncd:syncd_pkg.debug_symbols)))' \
             > "$RUNNER_TEMP/sairedis-vpp-actions.json"
-          python3 - "$RUNNER_TEMP/sairedis-vpp-actions.json" <<'PYTHON'
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          am = Path("vslib/Makefile.am").read_text()
-          match = re.search(r"if USE_VPP\nlibSaiVS_a_SOURCES \+=\\(.*?)\nendif", am, re.S)
-          assert match, "USE_VPP block missing in vslib/Makefile.am"
-          expected_vpp = sorted("vslib/" + src for src in re.findall(r"vpp/\S+\.(?:cpp|c)", match.group(1)))
-
-          graph = json.loads(Path(sys.argv[1]).read_text())
-          compiled_vpp = set()
-          for action in graph.get("actions", []):
-              args = action.get("arguments", [])
-              for idx, arg in enumerate(args):
-                  if arg == "-c" and idx + 1 < len(args):
-                      src = args[idx + 1]
-                      if src.startswith("vslib/vpp/"):
-                          compiled_vpp.add(src)
-                          if src.endswith(".cpp"):
-                              assert "-DUSE_VPP" in args, f"Missing -DUSE_VPP for {src}"
-          missing = sorted(set(expected_vpp) - compiled_vpp)
-          extra = sorted(compiled_vpp - set(expected_vpp))
-          assert not missing and not extra, f"VPP source mismatch: missing={missing}, extra={extra}"
-          print(f"Verified all {len(compiled_vpp)} VPP sources in configured Bazel graph.")
-          PYTHON
+          python3 bazel/ci/check_vpp_analysis.py \
+            --actions "$RUNNER_TEMP/sairedis-vpp-actions.json" \
+            --makefile vslib/Makefile.am
 
       - name: Build required package artifacts
         run: >-

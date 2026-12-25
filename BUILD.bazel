@@ -105,6 +105,14 @@ config_setting(
     },
 )
 
+config_setting(
+    name = "vpp_vs_enabled",
+    flag_values = {
+        ":enable_vpp": "true",
+        ":sai_backend": "vs",
+    },
+)
+
 unavailable_cc_dependency(
     name = "invalid_debug_coverage",
     message = "--//:enable_debug and --//:enable_coverage conflict, as in configure.ac (DEBUG versus NDEBUG)",
@@ -398,7 +406,7 @@ runtime_packages(
         "//:dashsai_vs_enabled": [":dash_runtime_metadata"],
         "//conditions:default": [],
     }) + select({
-        "//:vpp_enabled": [":vpp_runtime_metadata"],
+        "//:vpp_vs_enabled": [":vpp_runtime_metadata"],
         "//conditions:default": [],
     }),
     packages = {
