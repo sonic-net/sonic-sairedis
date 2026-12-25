@@ -337,7 +337,6 @@ config_setting(
     name = "runtime_package_vs",
     flag_values = {
         "//:sai_backend": "vs",
-        "//:enable_vpp": "false",
         "//:enable_rpcserver": "false",
     },
 )

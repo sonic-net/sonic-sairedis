@@ -163,6 +163,20 @@ jobs:
                 --manifest bazel/ci/expected_no_vpp_sources.json \
                 --output artifacts/validation/source-reachability.json
 
+      - name: Verify VPP Bazel analysis and source selection
+        run: |
+          bazel aquery ${{ matrix.bazel_args }} \
+            --jobs=4 --lockfile_mode=update \
+            --//:enable_vpp=true \
+            --//:vpp_sdk=//bazel:vpp_sdk_analysis_stub \
+            --//:vpp_runtime_metadata=//bazel:vpp_runtime_metadata_analysis_stub \
+            --output=jsonproto --noinclude_artifacts --include_commandline \
+            'mnemonic("CppCompile", deps(set(//:runtime_packages.json //syncd:syncd_pkg.debug_symbols)))' \
+            > "$RUNNER_TEMP/sairedis-vpp-actions.json"
+          python3 bazel/ci/check_vpp_analysis.py \
+            --actions "$RUNNER_TEMP/sairedis-vpp-actions.json" \
+            --makefile vslib/Makefile.am
+
       - name: Build required package artifacts
         run: >-
           bazel build ${{ matrix.bazel_args }}

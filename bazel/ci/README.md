@@ -129,6 +129,38 @@ There is no automatic refresh mode. When Make source inputs change:
 A new Bazel query supplies observed results; it does not supply the expected
 source contract by itself.
 
+## VPP analysis-only contract
+
+The separate VPP CI check uses empty SDK and runtime-metadata providers only
+for configured analysis. Its compile-action query is rooted at the packaged
+outputs, including Syncd debug symbols, rather than standalone archives:
+
+```sh
+bazel aquery --jobs=4 --lockfile_mode=update \
+  --//:enable_vpp=true \
+  --//:vpp_sdk=//bazel:vpp_sdk_analysis_stub \
+  --//:vpp_runtime_metadata=//bazel:vpp_runtime_metadata_analysis_stub \
+  --output=jsonproto --noinclude_artifacts --include_commandline \
+  'mnemonic("CppCompile", deps(set(//:runtime_packages.json //syncd:syncd_pkg.debug_symbols)))' \
+  > /tmp/sairedis-vpp-actions.json
+python3 bazel/ci/check_vpp_analysis.py \
+  --actions /tmp/sairedis-vpp-actions.json --makefile vslib/Makefile.am
+```
+
+Run the verifier only if the query succeeds. It requires the exact VPP source
+set in Make's `USE_VPP` block, allowing assignment whitespace changes, and
+`-DUSE_VPP` on every VPP C++ compile and both non-VPP-directory dispatch sources.
+The C translation units retain Make's distinct macro policy. The CI-only stubs
+are visible to the root package, where the provider-forwarding label flags live.
+VPP runtime metadata is selected only for the VS backend, like DASH metadata.
+
+The offline `test_check_vpp_analysis.py` controls cover whitespace, missing or
+extra reachable sources, missing dispatch actions/macros, duplicate bad compile
+actions and the package-rooted workflow query. They do not execute Bazel.
+Neither these fixtures nor successful stub analysis establish real SDK
+compilation, linking, package payload correctness, debug-symbol pairing or VPP
+runtime behavior. Those remain separate real-SDK validation gates.
+
 ## Package and debug verification
 
 `verify_packages.py` consumes already built package outputs. It resolves one

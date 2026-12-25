@@ -105,6 +105,14 @@ config_setting(
     },
 )
 
+config_setting(
+    name = "vpp_vs_enabled",
+    flag_values = {
+        ":enable_vpp": "true",
+        ":sai_backend": "vs",
+    },
+)
+
 unavailable_cc_dependency(
     name = "invalid_debug_coverage",
     message = "--//:enable_debug and --//:enable_coverage conflict, as in configure.ac (DEBUG versus NDEBUG)",
@@ -340,7 +348,7 @@ filegroup(
     ],
 )
 
-# Match the optional DASH SDK input with its source-owned package metadata.
+# Match the optional DASH/VPP SDK inputs with their source-owned package metadata.
 label_flag(
     name = "dash_runtime_metadata",
     build_setting_default = ":missing_dash_runtime_metadata",
@@ -348,6 +356,16 @@ label_flag(
 
 filegroup(
     name = "missing_dash_runtime_metadata",
+    srcs = [],
+)
+
+label_flag(
+    name = "vpp_runtime_metadata",
+    build_setting_default = ":missing_vpp_runtime_metadata",
+)
+
+filegroup(
+    name = "missing_vpp_runtime_metadata",
     srcs = [],
 )
 
@@ -386,6 +404,9 @@ runtime_packages(
     debian_files = {"compat": "debian/compat"},
     dependencies = [":library_runtime_packages.json"] + select({
         "//:dashsai_vs_enabled": [":dash_runtime_metadata"],
+        "//conditions:default": [],
+    }) + select({
+        "//:vpp_vs_enabled": [":vpp_runtime_metadata"],
         "//conditions:default": [],
     }),
     packages = {
