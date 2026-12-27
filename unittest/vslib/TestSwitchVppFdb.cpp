@@ -1449,3 +1449,250 @@ TEST_F(SwitchVppFdbAgingCreatedEntry, ResyncIgnoresTheRowOfAPortThatLeftTheBridg
     EXPECT_EQ(m_bridgePort, entryBridgePort());
     EXPECT_TRUE(m_sw->m_vpp_fdb_entries.empty());
 }
+
+/*
+ * Flushes of the MAC addresses VPP learned. Ethernet4 is a tagged member of
+ * VLAN 100, and Ethernet40 a tagged member of VLANs 100 and 300.
+ */
+class SwitchVppFdbFlush : public SwitchVppFdbAging
+{
+    protected:
+
+        void SetUp() override
+        {
+            SwitchVppFdbAging::SetUp();
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_SWITCH_ATTR_FDB_EVENT_NOTIFY;
+            attr.value.ptr = reinterpret_cast<void *>(0x1);
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->set_internal(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &attr));
+
+            vppMock().swIfIndexByName[MEMBER_HWIF] = MEMBER_SW_IF_INDEX;
+            vppMock().swIfIndexByName["bobm10.100"] = OTHER_MEMBER_SW_IF_INDEX;
+            vppMock().swIfIndexByName["bobm10.300"] = OTHER_VLAN_MEMBER_SW_IF_INDEX;
+
+            m_member = addTaggedMember(m_bridgePort);
+            addTaggedMember(m_otherBridgePort);
+            m_otherVlan = addVlan(OTHER_VLAN_ID);
+            addTaggedMember(m_otherBridgePort, m_otherVlan);
+        }
+
+        // VPP learns the MAC on sw_if_index: the FDB notification saivpp sends, if any
+        std::string learn(
+                uint32_t sw_if_index,
+                const uint8_t *mac)
+        {
+            SWSS_LOG_ENTER();
+
+            SwitchVpp::VppMacEvent ev = {};
+
+            memcpy(ev.mac, mac, sizeof(ev.mac));
+            ev.sw_if_index = sw_if_index;
+            ev.action = VPP_MAC_ACTION_ADD;
+
+            m_sw->m_mac_event_queue.push(ev);
+            m_sw->processFdbEntriesForAging();
+
+            auto queue = m_sw->m_switchConfig->m_eventQueue;
+
+            if (queue->size() == 0)
+            {
+                return "";
+            }
+
+            auto payload = std::dynamic_pointer_cast<EventPayloadNotification>(queue->dequeue()->getPayload());
+
+            return payload->getNotification()->getSerializedNotification();
+        }
+
+        // what VirtualSwitchSaiInterface::flushFdbEntries() does before calling in
+        void dropEntry(
+                sai_object_id_t vlan,
+                const uint8_t *mac)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_fdb_entry_t fdb_entry = {};
+
+            fdb_entry.switch_id = m_switchId;
+            fdb_entry.bv_id = vlan;
+            memcpy(fdb_entry.mac_address, mac, sizeof(sai_mac_t));
+
+            auto sid = sai_serialize_fdb_entry(fdb_entry);
+
+            ASSERT_EQ(1u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_FDB_ENTRY).erase(sid));
+
+            for (auto it = m_sw->m_fdb_info_set.begin(); it != m_sw->m_fdb_info_set.end(); )
+            {
+                if (sai_serialize_fdb_entry(it->getFdbEntry()) == sid)
+                {
+                    it = m_sw->m_fdb_info_set.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+
+        // orchagent flushes the dynamic entries of the bridge port, if any, in the VLAN
+        sai_status_t flush(
+                sai_object_id_t bridgePort,
+                sai_object_id_t vlan)
+        {
+            SWSS_LOG_ENTER();
+
+            std::vector<sai_attribute_t> attrs;
+            sai_attribute_t attr;
+
+            if (bridgePort != SAI_NULL_OBJECT_ID)
+            {
+                attr.id = SAI_FDB_FLUSH_ATTR_BRIDGE_PORT_ID;
+                attr.value.oid = bridgePort;
+                attrs.push_back(attr);
+            }
+
+            attr.id = SAI_FDB_FLUSH_ATTR_BV_ID;
+            attr.value.oid = vlan;
+            attrs.push_back(attr);
+
+            attr.id = SAI_FDB_FLUSH_ATTR_ENTRY_TYPE;
+            attr.value.s32 = SAI_FDB_FLUSH_ENTRY_TYPE_DYNAMIC;
+            attrs.push_back(attr);
+
+            vppMock().calls.clear();
+
+            return m_sw->vpp_fdbentry_flush(m_switchId, static_cast<uint32_t>(attrs.size()), attrs.data());
+        }
+
+        bool tracked(
+                uint32_t bd_id,
+                const uint8_t *mac)
+        {
+            SWSS_LOG_ENTER();
+
+            SwitchVpp::VppFdbKey key;
+
+            memcpy(key.mac, mac, sizeof(key.mac));
+            key.bd_id = bd_id;
+
+            return m_sw->m_vpp_fdb_entries.count(key) != 0;
+        }
+
+        static constexpr uint8_t MAC[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x66};
+        static constexpr const char *MAC_STR = "02:11:22:33:44:66";
+        static constexpr uint8_t OTHER_MAC[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x77};
+        static constexpr uint8_t OTHER_VLAN_MAC[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x88};
+        static constexpr uint32_t MEMBER_SW_IF_INDEX = 7;
+        static constexpr uint32_t OTHER_MEMBER_SW_IF_INDEX = 8;
+        static constexpr uint32_t OTHER_VLAN_MEMBER_SW_IF_INDEX = 9;
+
+        sai_object_id_t m_member = SAI_NULL_OBJECT_ID;
+        sai_object_id_t m_otherVlan = SAI_NULL_OBJECT_ID;
+};
+
+constexpr uint8_t SwitchVppFdbFlush::MAC[6];
+constexpr const char *SwitchVppFdbFlush::MAC_STR;
+constexpr uint8_t SwitchVppFdbFlush::OTHER_MAC[6];
+constexpr uint8_t SwitchVppFdbFlush::OTHER_VLAN_MAC[6];
+constexpr uint32_t SwitchVppFdbFlush::MEMBER_SW_IF_INDEX;
+constexpr uint32_t SwitchVppFdbFlush::OTHER_MEMBER_SW_IF_INDEX;
+constexpr uint32_t SwitchVppFdbFlush::OTHER_VLAN_MEMBER_SW_IF_INDEX;
+
+/*
+ * A flush of a port in a VLAN (fdbclear -p -v) deletes the port's MAC
+ * addresses in that VLAN from VPP, and no others.
+ */
+TEST_F(SwitchVppFdbFlush, FlushOfAPortInAVlanDeletesOnlyItsMacs)
+{
+    ASSERT_NE(std::string::npos, learn(MEMBER_SW_IF_INDEX, MAC).find("SAI_FDB_EVENT_LEARNED"));
+    ASSERT_NE(std::string::npos, learn(OTHER_MEMBER_SW_IF_INDEX, OTHER_MAC).find("SAI_FDB_EVENT_LEARNED"));
+    ASSERT_NE(std::string::npos, learn(OTHER_VLAN_MEMBER_SW_IF_INDEX, OTHER_VLAN_MAC).find("SAI_FDB_EVENT_LEARNED"));
+
+    dropEntry(m_vlan, MAC);
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, flush(m_bridgePort, m_vlan));
+
+    EXPECT_TRUE(vppMock().callsTo("l2fib_flush_all", "").empty());
+
+    auto dels = vppMock().callsTo("l2fib_add_del_by_index", std::to_string(MEMBER_SW_IF_INDEX) + " " + MAC_STR);
+
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(VLAN_ID, dels[0].id);
+    EXPECT_FALSE(dels[0].flag);
+
+    // and no other MAC address is deleted from VPP
+    size_t l2fibCalls = 0;
+
+    for (auto& call: vppMock().calls)
+    {
+        if (call.api == "l2fib_add_del_by_index")
+        {
+            l2fibCalls++;
+        }
+    }
+
+    EXPECT_EQ(1u, l2fibCalls);
+
+    EXPECT_FALSE(tracked(VLAN_ID, MAC));
+    EXPECT_TRUE(tracked(VLAN_ID, OTHER_MAC));
+    EXPECT_TRUE(tracked(OTHER_VLAN_ID, OTHER_VLAN_MAC));
+}
+
+/*
+ * A flush of a VLAN (fdbclear -v) flushes the VLAN's bridge domain, the VLAN
+ * ID of its object, and saivpp forgets the MAC addresses learned in it.
+ */
+TEST_F(SwitchVppFdbFlush, FlushOfAVlanFlushesItsBridgeDomain)
+{
+    ASSERT_NE(std::string::npos, learn(MEMBER_SW_IF_INDEX, MAC).find("SAI_FDB_EVENT_LEARNED"));
+    ASSERT_NE(std::string::npos, learn(OTHER_VLAN_MEMBER_SW_IF_INDEX, OTHER_VLAN_MAC).find("SAI_FDB_EVENT_LEARNED"));
+
+    dropEntry(m_vlan, MAC);
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, flush(SAI_NULL_OBJECT_ID, m_vlan));
+
+    auto flushes = vppMock().callsTo("l2fib_flush_bd", "");
+
+    ASSERT_EQ(1u, flushes.size());
+    EXPECT_EQ(VLAN_ID, flushes[0].id);
+
+    EXPECT_FALSE(tracked(VLAN_ID, MAC));
+    EXPECT_TRUE(tracked(OTHER_VLAN_ID, OTHER_VLAN_MAC));
+}
+
+/*
+ * orchagent removes a tagged member, and so its sub-interface, before it
+ * flushes the port in the VLAN: the flush still deletes the MAC addresses
+ * learned on it, and the host is learned again on another port.
+ */
+TEST_F(SwitchVppFdbFlush, MacOfARemovedTaggedMemberIsLearnedAgainAfterTheFlush)
+{
+    ASSERT_NE(std::string::npos, learn(MEMBER_SW_IF_INDEX, MAC).find("SAI_FDB_EVENT_LEARNED"));
+    ASSERT_NE(std::string::npos, learn(OTHER_VLAN_MEMBER_SW_IF_INDEX, OTHER_VLAN_MAC).find("SAI_FDB_EVENT_LEARNED"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->removeVlanMember(m_member));
+
+    dropEntry(m_vlan, MAC);
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, flush(m_bridgePort, m_vlan));
+
+    EXPECT_TRUE(vppMock().callsTo("l2fib_flush_all", "").empty());
+
+    auto dels = vppMock().callsTo("l2fib_add_del_by_index", std::to_string(MEMBER_SW_IF_INDEX) + " " + MAC_STR);
+
+    ASSERT_EQ(1u, dels.size());
+    EXPECT_EQ(VLAN_ID, dels[0].id);
+    EXPECT_FALSE(dels[0].flag);
+
+    EXPECT_TRUE(tracked(OTHER_VLAN_ID, OTHER_VLAN_MAC));
+
+    auto ntf = learn(OTHER_MEMBER_SW_IF_INDEX, MAC);
+
+    EXPECT_NE(std::string::npos, ntf.find("SAI_FDB_EVENT_LEARNED"));
+    EXPECT_NE(std::string::npos, ntf.find(MAC_STR));
+    EXPECT_TRUE(tracked(VLAN_ID, MAC));
+}

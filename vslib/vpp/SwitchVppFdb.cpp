@@ -4088,6 +4088,8 @@ sai_status_t SwitchVpp::vpp_fdbentry_flush(
     sai_attribute_t attribute;
     sai_object_id_t br_port_id = 0;
     sai_object_id_t port_id;
+    sai_object_id_t bv_id = SAI_NULL_OBJECT_ID;
+    uint16_t vlan_id;
     uint32_t bd_id = 0;
     uint8_t mode = 0;
     bool is_static_entry = false;
@@ -4134,7 +4136,18 @@ sai_status_t SwitchVpp::vpp_fdbentry_flush(
             case SAI_FDB_FLUSH_ATTR_BV_ID:
                 {
                     mode |= FLUSH_BY_BD_ID;
-                    bd_id = attribute.value.u16;
+                    bv_id = attribute.value.oid;
+
+                    // the bridge domain of a VLAN is its VLAN ID
+                    if (!vlan_id_of_bv(bv_id, vlan_id))
+                    {
+                        SWSS_LOG_ERROR("SAI_FDB_FLUSH_ATTR_BV_ID=%s is not a VLAN with a VLAN ID",
+                                sai_serialize_object_id(bv_id).c_str());
+
+                        return SAI_STATUS_FAILURE;
+                    }
+
+                    bd_id = vlan_id;
                 }
                 break;
 
@@ -4157,12 +4170,13 @@ sai_status_t SwitchVpp::vpp_fdbentry_flush(
         }
     }
     /*
-       Here three cases are handled, the FDB_ENTRY's are flushed based on the Attributes set,
+       Here four cases are handled, the FDB_ENTRY's are flushed based on the Attributes set,
        1. If Interface and Type(DYNAMIC is expected here), FLUSH by Interface.
        2. If Bridge_ID(VLAN_ID for .1q) and Type(DYNAMIC is expected here), FLUSH by Bridge ID.
-       3. If only Type (DYNAMIC) is set then SONiC FLUSH ALL the dynamic entries.
+       3. If Interface, Bridge_ID and Type(DYNAMIC is expected here), FLUSH the Interface in the Bridge ID.
+       4. If only Type (DYNAMIC) is set then SONiC FLUSH ALL the dynamic entries.
        */
-    SWSS_LOG_NOTICE("VPP_FDB_FLUSH mode is : %d [1,5: Interface, 2,6: Bridge, 3,4,7: Flush ALL, 0: INVALID]", mode);
+    SWSS_LOG_NOTICE("VPP_FDB_FLUSH mode is : %d [1,5: Interface, 2,6: Bridge, 3,7: Interface in Bridge, 4: Flush ALL, 0: INVALID]", mode);
     switch (mode)
     {
         case FLUSH_BY_INTERFACE:
@@ -4222,8 +4236,13 @@ sai_status_t SwitchVpp::vpp_fdbentry_flush(
             break;
 
         case FLUSH_BY_INTERFACE | FLUSH_BY_BD_ID:
-        case FLUSH_ALL:
-        case FLUSH_BY_INTERFACE| FLUSH_BY_BD_ID| FLUSH_ALL: /*flush all*/
+        case FLUSH_BY_INTERFACE | FLUSH_BY_BD_ID | FLUSH_ALL: /*flush by interface in bd_id/vlan id*/
+            {
+                vpp_fdb_entries_delete_flushed(bv_id, bd_id);
+            }
+            break;
+
+        case FLUSH_ALL: /*flush all*/
             {
                 auto ret = l2fib_flush_all();
                 SWSS_LOG_NOTICE(" Flush ALL fdb entry ret_val: %d", ret);
@@ -5003,6 +5022,47 @@ void SwitchVpp::vpp_fdb_entries_invalidate_by_port(sai_object_id_t port_id)
     SWSS_LOG_INFO("FDB: invalidated by port_id=%s, removed %zu entries, %zu remain",
                   sai_serialize_object_id(port_id).c_str(),
                   before - m_vpp_fdb_entries.size(), m_vpp_fdb_entries.size());
+}
+
+/*
+ * VPP has no flush by interface and bridge domain. orchagent removes a tagged
+ * VLAN member, and so its sub-interface, before it flushes the port in the
+ * VLAN, so the MAC addresses learned on it may no longer resolve to the port.
+ * The flush has already dropped the SAI entries it covers: delete the MAC
+ * addresses tracked in the VLAN whose entry is gone, by sw_if_index, and
+ * forget them, also if the delete fails, so that the next learn is reported.
+ */
+void SwitchVpp::vpp_fdb_entries_delete_flushed(sai_object_id_t bv_id, uint32_t bd_id)
+{
+    SWSS_LOG_ENTER();
+    auto &fdbs = m_objectHash.at(SAI_OBJECT_TYPE_FDB_ENTRY);
+    size_t before = m_vpp_fdb_entries.size();
+    for (auto it = m_vpp_fdb_entries.begin(); it != m_vpp_fdb_entries.end(); )
+    {
+        sai_fdb_entry_t fdb_entry = {};
+
+        fdb_entry.switch_id = m_switch_id;
+        fdb_entry.bv_id = bv_id;
+        memcpy(fdb_entry.mac_address, it->first.mac, sizeof(sai_mac_t));
+
+        if (it->first.bd_id != bd_id || fdbs.count(sai_serialize_fdb_entry(fdb_entry)) != 0)
+        {
+            ++it;
+            continue;
+        }
+
+        int ret = l2fib_add_del_by_index(it->second, it->first.mac, bd_id, false, false);
+
+        if (ret != 0)
+        {
+            SWSS_LOG_ERROR("FDB: failed to delete flushed MAC %s bd %u on sw_if_index %u: %d",
+                    sai_serialize_mac(it->first.mac).c_str(), bd_id, it->second, ret);
+        }
+
+        it = m_vpp_fdb_entries.erase(it);
+    }
+    SWSS_LOG_NOTICE("FDB: flushed in bd_id=%u, deleted %zu entries, %zu remain",
+                    bd_id, before - m_vpp_fdb_entries.size(), m_vpp_fdb_entries.size());
 }
 
 const sai_attribute_t* SwitchVpp::stored_attr(
