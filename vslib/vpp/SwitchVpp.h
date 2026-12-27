@@ -2281,6 +2281,10 @@ namespace saivs
             void vpp_fdb_entries_invalidate_by_bd(uint32_t bd_id);
             void vpp_fdb_entries_invalidate_by_port(sai_object_id_t port_id);
 
+            // The flush of a port in a VLAN: delete the MAC addresses tracked
+            // in bridge domain bd_id whose SAI entry in bv_id is gone.
+            void vpp_fdb_entries_delete_flushed(sai_object_id_t bv_id, uint32_t bd_id);
+
             // Track/untrack bd_id on the interface record when ports join/leave
             // bridge domains. Having a bd_id is the gate that admits an FDB
             // event: every interface has a record, so record existence alone
