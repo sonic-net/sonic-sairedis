@@ -117,6 +117,7 @@ VIDCOUNTER
 VIDTORID
 VIDs
 VLANS
+VLANs
 VOQ
 VRF
 VXLAN
@@ -201,6 +202,7 @@ extern
 fastfast
 fd
 fdb
+fdbclear
 fdbs
 filename
 genetlink
