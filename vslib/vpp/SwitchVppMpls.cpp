@@ -27,6 +27,42 @@ using namespace saivs;
 /* Reserved MPLS implicit-null label (RFC 3032): pop and forward on the payload. */
 #define MPLS_IMPLICIT_NULL_LABEL 3
 
+/*
+ * Adds or removes the {label, eos} entry of the MPLS FIB, out through hwif
+ * when it is not empty.
+ */
+static int mplsEntryAddDel(
+        _In_ uint32_t label,
+        _In_ uint8_t eos,
+        _In_ int eos_proto_af,
+        _In_ vpp_mpls_nexthop_t nexthop,
+        _In_ const std::string &hwif,
+        _In_ bool is_add)
+{
+    SWSS_LOG_ENTER();
+
+    vpp_mpls_route_t *route = (vpp_mpls_route_t *)
+        calloc(1, sizeof(vpp_mpls_route_t) + sizeof(vpp_mpls_nexthop_t));
+    if (!route) {
+        return -1;
+    }
+    route->table_id = MPLS_TABLE_ID;
+    route->label = label;
+    route->eos = eos;
+    route->eos_proto_af = eos_proto_af;
+    route->is_multipath = false;
+    route->nexthop_cnt = 1;
+
+    nexthop.hwif_name = hwif.empty() ? NULL : hwif.c_str();
+    route->nexthop[0] = nexthop;
+
+    int ret = mpls_route_add_del(route, is_add);
+
+    free(route);
+
+    return ret;
+}
+
 void SwitchVpp::getOutsegTtl(
         _In_ const SaiObject *nh_obj,
         _Out_ uint8_t *ttl,
@@ -198,21 +234,8 @@ sai_status_t SwitchVpp::mplsRouteAddRemove(
 
     CHECK_STATUS(ensureMplsTable());
 
-    vpp_mpls_route_t *route = (vpp_mpls_route_t *)
-        calloc(1, sizeof(vpp_mpls_route_t) + sizeof(vpp_mpls_nexthop_t));
-    if (!route) {
-        return SAI_STATUS_FAILURE;
-    }
-    route->table_id = MPLS_TABLE_ID;
-    route->label = inseg_entry.label;
-    route->is_multipath = false;
-    route->nexthop_cnt = 1;
-
-    sai_status_t status = fillMplsNexthop(nh_obj.get(), &route->nexthop[0]);
-    if (status != SAI_STATUS_SUCCESS) {
-        free(route);
-        return status;
-    }
+    vpp_mpls_nexthop_t nexthop;
+    CHECK_STATUS(fillMplsNexthop(nh_obj.get(), &nexthop));
 
     /*
      * Protocol of the payload exposed once the end-of-stack label is popped.
@@ -220,9 +243,9 @@ sai_status_t SwitchVpp::mplsRouteAddRemove(
      * next hop's address family. Must run after fillMplsNexthop() has populated
      * the address.
      */
-    route->eos_proto_af = route->nexthop[0].addr.sa_family;
+    int eos_proto_af = nexthop.addr.sa_family;
 
-    bool has_outlabels = (route->nexthop[0].n_labels > 0);
+    bool has_outlabels = (nexthop.n_labels > 0);
 
     /*
      * Resolve the next hop's router interface to its VPP egress hwif so the
@@ -245,9 +268,6 @@ sai_status_t SwitchVpp::mplsRouteAddRemove(
             port_attr.id = SAI_ROUTER_INTERFACE_ATTR_PORT_ID;
             if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_id, 1, &port_attr) == SAI_STATUS_SUCCESS) {
                 egress_hwif = m_ifaceRegistry.resolveHwIfName(port_attr.value.oid, 0);
-            }
-            if (!egress_hwif.empty()) {
-                route->nexthop[0].hwif_name = egress_hwif.c_str();
             }
         }
     }
@@ -273,11 +293,11 @@ sai_status_t SwitchVpp::mplsRouteAddRemove(
             pop_ttl_mode = ttl_attr.value.s32;
         }
 
-        route->nexthop[0].n_labels = 1;
-        route->nexthop[0].label_stack[0].label = MPLS_IMPLICIT_NULL_LABEL;
-        route->nexthop[0].label_stack[0].ttl = 0;
-        route->nexthop[0].label_stack[0].exp = 0;
-        route->nexthop[0].label_stack[0].is_uniform =
+        nexthop.n_labels = 1;
+        nexthop.label_stack[0].label = MPLS_IMPLICIT_NULL_LABEL;
+        nexthop.label_stack[0].ttl = 0;
+        nexthop.label_stack[0].exp = 0;
+        nexthop.label_stack[0].is_uniform =
             (pop_ttl_mode == SAI_INSEG_ENTRY_POP_TTL_MODE_PIPE) ? 0 : 1;
     }
 
@@ -295,39 +315,31 @@ sai_status_t SwitchVpp::mplsRouteAddRemove(
     }
     eos_list[n_eos++] = 1;
 
+    auto& txn = VppTransaction::current();
     int ret = 0;
-    int programmed = 0;
     for (int e = 0; e < n_eos; e++) {
-        route->eos = eos_list[e];
-        ret = mpls_route_add_del(route, is_add);
+        ret = txn.run("MPLS label " + std::to_string(inseg_entry.label) + " eos " + std::to_string(eos_list[e]),
+                [label = inseg_entry.label, eos = eos_list[e], eos_proto_af, nexthop, egress_hwif, is_add]()
+                {
+                    return mplsEntryAddDel(label, eos, eos_proto_af, nexthop, egress_hwif, is_add);
+                },
+                [label = inseg_entry.label, eos = eos_list[e], eos_proto_af, nexthop, egress_hwif, is_add]()
+                {
+                    return mplsEntryAddDel(label, eos, eos_proto_af, nexthop, egress_hwif, !is_add);
+                });
         if (ret != 0) {
             break;
         }
-        programmed++;
     }
 
     /*
-     * A multi-EOS add that fails part way through would leave an orphaned FIB
-     * entry behind that no SAI object refers to, because the caller aborts
-     * before recording the route. Undo the entries that did get programmed.
-     */
-    if (ret != 0 && is_add) {
-        for (int e = 0; e < programmed; e++) {
-            route->eos = eos_list[e];
-            mpls_route_add_del(route, false);
-        }
-    }
-
-    /*
-     * Report the SAI-visible out-label count, not route->nexthop[0].n_labels:
-     * the pop case injects an implicit-null label and sets n_labels to 1, which
-     * would otherwise log a pop as having one out-label.
+     * Report the SAI-visible out-label count, not nexthop.n_labels: the pop
+     * case injects an implicit-null label and sets n_labels to 1, which would
+     * otherwise log a pop as having one out-label.
      */
     SWSS_LOG_NOTICE("%s inseg label %u out_labels %u status %d",
                     (is_add ? "Add" : "Remove"), inseg_entry.label,
-                    (has_outlabels ? route->nexthop[0].n_labels : 0), ret);
-
-    free(route);
+                    (has_outlabels ? nexthop.n_labels : 0), ret);
 
     return (ret == 0) ? SAI_STATUS_SUCCESS : SAI_STATUS_FAILURE;
 }
@@ -342,25 +354,11 @@ sai_status_t SwitchVpp::addMplsRoute(
 
     SaiCachedObject inseg_obj(this, SAI_OBJECT_TYPE_INSEG_ENTRY, serializedObjectId, attr_count, attr_list);
 
-    bool route_programmed = false;
-
     if (is_ip_nbr_active() == true) {
         CHECK_STATUS(mplsRouteAddRemove(&inseg_obj, serializedObjectId, true));
-        route_programmed = true;
     }
 
-    sai_status_t status = create_internal(SAI_OBJECT_TYPE_INSEG_ENTRY, serializedObjectId, switch_id, attr_count, attr_list);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        // The entry was not committed, so undo the VPP programming to keep the
-        // MPLS FIB in sync with the SAI object database.
-        if (route_programmed) {
-            mplsRouteAddRemove(&inseg_obj, serializedObjectId, false);
-        }
-        return status;
-    }
-
-    return SAI_STATUS_SUCCESS;
+    return create_internal(SAI_OBJECT_TYPE_INSEG_ENTRY, serializedObjectId, switch_id, attr_count, attr_list);
 }
 
 sai_status_t SwitchVpp::removeMplsRoute(

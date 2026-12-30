@@ -71,6 +71,24 @@ namespace saivs
 
     bool sai_ip_address_equal(const sai_ip_address_t &a, const sai_ip_address_t &b);
 
+    /*
+     * The prefix of an address and its mask, of the same family, if the mask
+     * is contiguous.
+     */
+    bool sai_ip_prefix_from_mask(
+            _In_ const sai_ip_address_t &addr,
+            _In_ const sai_ip_address_t &mask,
+            _Out_ sai_ip_prefix_t &prefix);
+
+    uint8_t sai_ip_prefix_len(_In_ const sai_ip_prefix_t &prefix);
+
+    void sai_ip_prefix_to_vpp_ip_addr(_In_ const sai_ip_prefix_t &prefix, _Out_ vpp_ip_addr_t &addr);
+
+    bool vpp_ip_addr_in_prefix(
+            _In_ const vpp_ip_addr_t &addr,
+            _In_ const vpp_ip_addr_t &prefix,
+            _In_ uint8_t prefix_len);
+
     // Cache successful startup-state queries only; errors remain retryable.
     sai_status_t sonicExtFeatureEnabled(const char *feature, bool& enabled);
 

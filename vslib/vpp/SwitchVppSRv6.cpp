@@ -174,11 +174,19 @@ sai_status_t TunnelManagerSRv6::add_remove_my_sid_entry(
         return SAI_STATUS_FAILURE;
     }
 
-    status = vpp_my_sid_entry_add_del(&my_sid, is_del);
-    if(status != SAI_STATUS_SUCCESS) {
+    int ret = 0;
+    if(is_del) {
+        // No undo: remove_internal, the only step after the delete, can't fail
+        ret = vpp_my_sid_entry_add_del(&my_sid, true);
+    } else {
+        ret = VppTransaction::current().run("my_sid " + my_sid_obj->get_id(),
+                [my_sid]() mutable { return vpp_my_sid_entry_add_del(&my_sid, false); },
+                [my_sid]() mutable { return vpp_my_sid_entry_add_del(&my_sid, true); });
+    }
+    if(ret != 0) {
         SWSS_LOG_ERROR("Failed to add/remove my_sid entry %s, status %d",
-                        my_sid_obj->get_id().c_str(), status);
-        status = SAI_STATUS_FAILURE;
+                        my_sid_obj->get_id().c_str(), ret);
+        return SAI_STATUS_FAILURE;
     }
 
     return status;
@@ -324,14 +332,16 @@ sai_status_t TunnelManagerSRv6::create_sidlist_internal(
     if(status != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("Failed to fill fields for sidlist %s, status %d",
                         serializedObjectId.c_str(), status);
-        status = SAI_STATUS_FAILURE;
+        return SAI_STATUS_FAILURE;
     }
 
-    status = vpp_sidlist_add(&sidlist);
-    if(status != SAI_STATUS_SUCCESS) {
+    int ret = VppTransaction::current().run("sidlist " + serializedObjectId,
+            [sidlist]() mutable { return vpp_sidlist_add(&sidlist); },
+            [bsid = sidlist.bsid]() mutable { return vpp_sidlist_del(&bsid); });
+    if(ret != 0) {
         SWSS_LOG_ERROR("Failed to add sidlist %s, status %d",
-                        serializedObjectId.c_str(), status);
-        status = SAI_STATUS_FAILURE;
+                        serializedObjectId.c_str(), ret);
+        return SAI_STATUS_FAILURE;
     }
 
     return status;
@@ -368,6 +378,7 @@ sai_status_t TunnelManagerSRv6::remove_sidlist_internal(
 
     sai_deserialize_object_id(serializedObjectId, object_id);
 
+    // No undo: remove_internal, the only step after the delete, can't fail
     auto bsid = generate_bsid(object_id);
     status = vpp_sidlist_del(&bsid);
     if(status != SAI_STATUS_SUCCESS) {

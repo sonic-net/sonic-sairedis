@@ -226,6 +226,8 @@ namespace syncd
 
             virtual bool isSwitchStatsExtSupported() const override;
 
+            virtual bool isIcmpEchoStatsExtSupported() const override;
+
         private:
 
             bool m_apiInitialized;
@@ -241,5 +243,7 @@ namespace syncd
             std::map<sai_api_t, sai_log_level_t> m_logLevelMap;
 
             bool m_switchStatsExtSupported;
+
+            bool m_icmpEchoStatsExtSupported;
     };
 }

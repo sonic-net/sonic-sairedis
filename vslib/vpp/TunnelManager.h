@@ -1,9 +1,12 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <vector>
 #include <map>
+#include <set>
 #include <string>
+#include <tuple>
 #include "SwitchVpp.h"
 #include "vppxlate/SaiVppXlate.h"
 
@@ -35,6 +38,10 @@ namespace saivs
         vpp_ip_addr_t bvi_addr;
         bool owns_local_receive = false;
 
+        // Host tap of the linux-cp pair giving the decap BVI a path to the
+        // kernel; empty when the BVI has none.
+        std::string decap_host_if;
+
         // L2 VXLAN fields
         u_int32_t vni = 0;
         u_int16_t vlan_id = 0;
@@ -43,6 +50,7 @@ namespace saivs
         sai_object_id_t tunnel_term_oid = SAI_NULL_OBJECT_ID;
         sai_object_id_t tunnel_map_entry_oid = SAI_NULL_OBJECT_ID;
         uint32_t l2_output_drop_table_index = ~0u;
+        uint8_t l2_shg = 0;   // split horizon group in the VLAN's bridge domain
     };
 
     /**
@@ -63,6 +71,8 @@ namespace saivs
             SWSS_LOG_ENTER();
             memset(&src_ip, 0, sizeof(src_ip));
             memset(&dst_ip, 0, sizeof(dst_ip));
+            memset(&subnet_dst, 0, sizeof(subnet_dst));
+            memset(&subnet_src, 0, sizeof(subnet_src));
         }
 
         u_int32_t sw_if_index = 0;
@@ -72,6 +82,12 @@ namespace saivs
         u_int8_t flags = 0;                                 // tunnel_encap_decap_flags
         sai_object_id_t tunnel_oid = SAI_NULL_OBJECT_ID;    // referenced SAI tunnel object
         uint32_t vrf_id = 0;                                // vrf
+        // MP2MP term: a sonic_ext subnet decap entry, on the shared decap tunnel
+        bool is_subnet_decap = false;
+        vpp_ip_addr_t subnet_dst;                           // outer dst prefix
+        uint8_t subnet_dst_len = 0;
+        vpp_ip_addr_t subnet_src;                           // outer src prefix
+        uint8_t subnet_src_len = 0;
     };
 
     class TunnelManager {
@@ -163,6 +179,20 @@ namespace saivs
             _Out_ uint32_t& sw_if_index);
 
         /**
+         * @brief An L2 VXLAN tunnel: (local VTEP, remote VTEP, VNI), which is
+         *        also how VPP tells VXLAN tunnels apart.
+         */
+        struct L2TunnelKey {
+            std::string src;    // address family and address bytes
+            std::string dst;
+            uint32_t vni;
+
+            bool operator<(const L2TunnelKey& other) const {
+                return std::tie(vni, dst, src) < std::tie(other.vni, other.dst, other.src);
+            }
+        };
+
+        /**
          * @brief Create L2 VXLAN decap from a SAI tunnel termination entry.
          *
          * Static L2 tunnels without SAI_TUNNEL_ATTR_ENCAP_DST_IP derive their
@@ -170,20 +200,12 @@ namespace saivs
          * shapes remain stored in SAI but are not programmed by this path.
          * Existing ENCAP_DST_IP/EVPN tunnels remain object-owned.
          * Reads the pending term from the request, before SAI publication.
-         * Failure rolls back only VNIs created by this attempt. On success,
-         * created_vnis records those VNIs for rollback if publication fails.
+         * The tunnels it creates are undone if the request fails.
          */
         sai_status_t create_l2_vxlan_tunnel_term(
             _In_ const std::string& serializedObjectId,
             _In_ uint32_t attr_count,
-            _In_ const sai_attribute_t *attr_list,
-            _Out_ std::vector<uint32_t>& created_vnis);
-
-        /**
-         * @brief Roll back only the VNIs created by one programming attempt.
-         */
-        sai_status_t rollback_l2_vxlan_tunnels(
-            _In_ const std::vector<uint32_t>& created_vnis);
+            _In_ const sai_attribute_t *attr_list);
 
         /**
          * @brief Remove L2 VXLAN decap objects owned by a termination entry.
@@ -226,6 +248,34 @@ namespace saivs
             _In_ sai_object_id_t tunnel_oid);
 
         /**
+         * @brief Remove the L2 VXLAN tunnels a SAI P2P tunnel created.
+         *
+         * Called before a TUNNEL is removed from the SAI DB. A VPP tunnel
+         * that another SAI tunnel with the same source, destination and VNI
+         * still uses is kept.
+         *
+         * @param tunnel_oid The tunnel object ID about to be removed.
+         * @return SAI_STATUS_SUCCESS on success, error status on failure.
+         */
+        sai_status_t handle_l2_vxlan_tunnel_removal(
+            _In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Find the L2 VXLAN tunnel to a remote VTEP that carries a VLAN.
+         *
+         * @param src_ip Local VTEP IP.
+         * @param dst_ip Remote VTEP IP.
+         * @param vlan_id VLAN (bridge domain) the tunnel is a member of.
+         * @param sw_if_index Output VPP interface index of the tunnel.
+         * @return true if there is one.
+         */
+        bool find_l2_vxlan_tunnel(
+            _In_ const sai_ip_address_t& src_ip,
+            _In_ const sai_ip_address_t& dst_ip,
+            _In_ uint16_t vlan_id,
+            _Out_ uint32_t& sw_if_index) const;
+
+        /**
          * @brief Handle late tunnel map entry for L2 VXLAN.
          *
          * Called when a VNI-to-VLAN mapper entry is created after a P2P tunnel
@@ -246,8 +296,9 @@ namespace saivs
          * @brief Handle tunnel map entry removal for L2 VXLAN.
          *
          * Called before a VNI-to-VLAN mapper entry is removed from the SAI DB.
-         * Removes its VPP tunnel for that VNI, allowing individual map entries
-         * to be deleted without tearing down the entire tunnel.
+         * Removes the VPP tunnels of that VNI to every remote VTEP whose SAI
+         * tunnel uses the mapper, allowing individual map entries to be
+         * deleted without tearing down the SAI tunnels.
          *
          * @param serializedObjectId The serialized tunnel map entry object ID.
          * @return SAI_STATUS_SUCCESS on success or if not applicable.
@@ -255,20 +306,101 @@ namespace saivs
         sai_status_t handle_l2_vxlan_tunnel_map_entry_removal(
             _In_ const std::string& serializedObjectId);
 
+        /**
+         * @brief Install decap host paths for any decap BVIs in @p vr_oid that
+         * were created before the virtual router had an enslaved kernel netdev.
+         */
+        void install_pending_decap_host_paths(
+            _In_ sai_object_id_t vr_oid);
+
     private:
         SwitchVpp* m_switch_db;
         std::array<uint8_t, 6> m_router_mac;
         u_int16_t m_vxlan_port;
+
+        /**
+         * @brief Kernel-side hooks of the decap host path. The constructor
+         * points them at the sysfs lookup, IPv6 sysctl, and tc redirect; unit
+         * tests replace them.
+         */
+        std::function<std::string(const std::string&)> m_netdev_master;
+        std::function<sai_status_t(const std::string&)> m_disable_ipv6;
+        std::function<sai_status_t(const std::string&, const std::string&)> m_add_tc_redirect;
+        std::function<void(const std::string&)> m_del_tc_redirect;
+
+        static std::string read_netdev_master(
+            _In_ const std::string& netdev);
+
+        static sai_status_t disable_netdev_ipv6(
+            _In_ const std::string& netdev);
+
+        /**
+         * @brief Kernel VRF device of a virtual router, found through the
+         * kernel netdev of one of its VLAN, port, or sub-port router
+         * interfaces; empty if none.
+         */
+        std::string get_kernel_vrf(
+            _In_ sai_object_id_t vr_oid);
+
+        sai_status_t create_decap_host_path(
+            _Inout_ TunnelVPPData& tunnel_data,
+            _In_ const char* hw_bvi_ifname);
+
+        void remove_decap_host_path(
+            _Inout_ TunnelVPPData& tunnel_data,
+            _In_ const char* hw_bvi_ifname);
         struct VxlanEncapEntry {
             vpp_vxlan_tunnel_t req;
             TunnelVPPData tunnel_data;
             std::array<uint8_t, 6> dst_mac;
             bool has_decap = false;
+            // The next hop names its VNI, so a route in any VRF uses this
+            // tunnel; tunnel_data.ip_vrf only says where its decap BVI routes.
+            bool any_vrf = false;
         };
+        sai_status_t recreate_vpp_vxlan_encap_with_decap_any(
+            _Inout_ VxlanEncapEntry& entry,
+            _In_ bool decap_any);
+        // Moves every next hop entry on one VXLAN tunnel to another
+        void repoint_vxlan_encap_entries(
+            _In_ uint32_t from_sw_if_index,
+            _In_ uint32_t to_sw_if_index,
+            _In_ bool decap_any);
         // One next hop can select a different mapped VNI for each route VRF.
         std::unordered_map<sai_object_id_t, std::vector<VxlanEncapEntry>> m_tunnel_encap_nexthop_map;
-        // Map from VNI to VPP tunnel data (L2 VXLAN / EVPN)
-        std::unordered_map<uint32_t, TunnelVPPData> m_l2_tunnel_map;
+        /*
+         * L2 VXLAN tunnels, one per (local VTEP, remote VTEP, VNI). An EVPN
+         * one is a member of the VNI's VLAN bridge domain in split horizon
+         * group L2_TUNNEL_SHG, so BUM traffic from one remote VTEP is not
+         * flooded back out to the others: every VTEP replicates to all of its
+         * peers itself (head-end replication). A term-owned (static) one is
+         * decap-only and stays in group 0.
+         */
+        struct L2Tunnel {
+            TunnelVPPData data;
+            // SAI P2P tunnels that use this VPP tunnel (EVPN only; a
+            // term-owned tunnel is owned by data.tunnel_term_oid)
+            std::set<sai_object_id_t> owners;
+        };
+
+        static const uint8_t L2_TUNNEL_SHG = 1;
+
+        static L2TunnelKey l2_tunnel_key(
+            _In_ const sai_ip_address_t& src_ip,
+            _In_ const sai_ip_address_t& dst_ip,
+            _In_ uint32_t vni);
+
+        std::map<L2TunnelKey, L2Tunnel> m_l2_tunnel_map;
+
+        // Drop one SAI tunnel's use of an L2 tunnel, and remove the VPP
+        // tunnel once no SAI tunnel uses it.
+        sai_status_t release_l2_vxlan_tunnel(
+            _In_ std::map<L2TunnelKey, L2Tunnel>::iterator it,
+            _In_ sai_object_id_t tunnel_oid);
+
+        // Remove the VPP tunnel. On failure the tunnel is left in place.
+        sai_status_t remove_l2_vxlan_tunnel(
+            _In_ std::map<L2TunnelKey, L2Tunnel>::iterator it);
 
         // Map from an L3 VNET decap map-entry (VNI -> Virtual Router) OID to the
         // VPP decap objects installed for each VXLAN VTEP.
@@ -311,6 +443,19 @@ namespace saivs
                         _In_ const SaiObject* tunnel_nh_obj,
                         _In_ Action action,
                         _In_ sai_object_id_t vrf_oid = SAI_NULL_OBJECT_ID);
+
+        std::shared_ptr<IpVrfInfo> find_l3_vxlan_vrf_for_vni(
+                        _In_ const SaiObject* tunnel_obj,
+                        _In_ uint32_t vni,
+                        _In_ sai_object_id_t exclude_entry_oid = SAI_NULL_OBJECT_ID);
+
+        void install_nexthop_vxlan_decap_for_vni(
+                        _In_ sai_object_id_t tunnel_map_oid,
+                        _In_ uint32_t vni,
+                        _In_ sai_object_id_t vr_oid);
+
+        void remove_nexthop_vxlan_decap_for_map_entry(
+                        _In_ const std::string& serializedObjectId);
 
         sai_status_t remove_vxlan_encap_entries(
                         _Inout_ std::vector<VxlanEncapEntry>& entries);
@@ -360,21 +505,23 @@ namespace saivs
             _In_ sai_ip_address_t local_ip,
             _In_ sai_ip_address_t remote_ip,
             _In_ sai_object_id_t tunnel_term_oid,
-            _Out_ uint32_t& sw_if_index,
-            _Out_ std::vector<uint32_t>* new_vnis = nullptr);
-
-        /**
-         * @brief Remove one VPP L2 VXLAN tunnel identified by VNI.
-         */
-        sai_status_t remove_l2_vxlan_tunnel_for_vni(_In_ uint32_t vni);
+            _Out_ uint32_t& sw_if_index);
 
          /**
          * @brief Create a single VPP VXLAN tunnel for one VNI.
          *
          * Shared helper used by both create_l2_vxlan_tunnel (BGP IMET trigger)
-         * and handle_l2_vxlan_tunnel_map_entry (late mapper trigger). Reuses an
-         * existing VNI only when its endpoint match and ownership are compatible.
+         * and handle_l2_vxlan_tunnel_map_entry (late mapper trigger). If the
+         * (source, destination, VNI) tunnel exists already, it reuses it: an
+         * EVPN tunnel records tunnel_oid as one more user of it, and a
+         * term-owned one only when term and map entry are the same. Once an
+         * EVPN tunnel is created, the FDB entries already waiting for it are
+         * programmed on it.
          *
+         * Records its undo in the current transaction and leaves a failed
+         * attempt to it, so every caller must fail its request on failure.
+         *
+         * @param tunnel_oid The SAI P2P tunnel the VPP tunnel is created for.
          * @param src_ip Source VTEP IP.
          * @param dst_ip Destination VTEP IP.
          * @param vni VXLAN Network Identifier.
@@ -383,9 +530,10 @@ namespace saivs
          * @param tunnel_term_oid Owning SAI termination entry, or NULL for an
          *        object-owned EVPN tunnel.
          * @param tunnel_map_entry_oid Owning SAI decap map entry.
-         * @return SAI_STATUS_SUCCESS on success or for a compatible existing VNI.
+         * @return SAI_STATUS_SUCCESS on success or for a compatible existing tunnel.
          */
         sai_status_t create_l2_vxlan_tunnel_for_vni(
+            _In_ sai_object_id_t tunnel_oid,
             _In_ sai_ip_address_t src_ip,
             _In_ sai_ip_address_t dst_ip,
             _In_ uint32_t vni,
@@ -561,7 +709,9 @@ namespace saivs
          * @brief Create an IPIP decap tunnel triggered by a tunnel decap term entry.
          *
          * Reads DST_IP, SRC_IP, TYPE from the term entry and TTL/DSCP/ECN modes
-         * from the referenced tunnel object.
+         * from the referenced tunnel object. An MP2MP term, which also has
+         * DST_IP_MASK and SRC_IP_MASK, is a sonic_ext subnet decap entry (see
+         * create_ipip_subnet_decap_term()).
          *
          * @param serializedObjectId The serialized tunnel decap term entry ID.
          * @param switch_id The switch ID.
@@ -594,11 +744,190 @@ namespace saivs
          */
         void retry_pending_unnumbered(_In_ const vpp_ip_addr_t &rif_ip);
 
+        /**
+         * @brief Apply SAI_TUNNEL_ATTR_LOOPBACK_PACKET_ACTION, just set on a tunnel,
+         * to the VPP IPIP tunnels its encap nexthops use.
+         *
+         * @param tunnel_oid The SAI tunnel object ID.
+         * @return SAI_STATUS_SUCCESS, or the status of the first VPP tunnel the
+         *         action could not be applied to.
+         */
+        sai_status_t update_tunnel_loopback_action(_In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Apply the encap TTL of a tunnel, just set, to the VPP IPIP
+         * tunnels its encap nexthops use.
+         *
+         * @param tunnel_oid The SAI tunnel object ID.
+         * @return SAI_STATUS_SUCCESS, or the status of the first VPP tunnel the
+         *         TTL could not be applied to.
+         */
+        sai_status_t update_tunnel_encap_ttl(_In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Check that the encap nexthops of a tunnel can take a new
+         * SAI_TUNNEL_ATTR_ENCAP_TTL_VAL: not if a VPP IPIP tunnel they use
+         * carries an encap nexthop of another tunnel, with another encap TTL
+         * (see has_other_encap_ttl()).
+         *
+         * @param tunnel_oid The SAI tunnel object ID.
+         * @param ttl_val The new SAI_TUNNEL_ATTR_ENCAP_TTL_VAL.
+         * @return SAI_STATUS_SUCCESS, or SAI_STATUS_NOT_SUPPORTED.
+         */
+        sai_status_t validate_encap_ttl_val(
+            _In_ sai_object_id_t tunnel_oid,
+            _In_ uint8_t ttl_val);
+
     private:
         /**
          * @brief Map SAI tunnel TTL/DSCP/ECN modes to VPP tunnel_encap_decap_flags.
          */
         uint8_t map_sai_to_vpp_flags(const SaiObject *tunnel_obj);
+
+        /**
+         * @brief Program an MP2MP tunnel term: decapsulate the IP-in-IP
+         * packets whose outer destination and source fall in its prefixes.
+         *
+         * VPP's ipip decapsulates only packets to a local address, so the
+         * term is a sonic_ext subnet decap entry instead, which decapsulates
+         * on an ingress feature node. Its inner packet is received on a
+         * decap-only MP2P tunnel with no address, one per address family
+         * that all the MP2MP terms share; the entry carries the decap flags
+         * of the term's tunnel. The steps are undone if the request fails.
+         */
+        sai_status_t create_ipip_subnet_decap_term(
+            _In_ sai_object_id_t term_oid,
+            _In_ const std::string &serializedObjectId,
+            _In_ sai_object_id_t tunnel_oid,
+            _In_ const SaiObject *tunnel_obj,
+            _In_ sai_object_id_t vr_oid,
+            _In_ const sai_ip_prefix_t &dst,
+            _In_ const sai_ip_prefix_t &src);
+
+        /**
+         * @brief Remove the subnet decap entry of an MP2MP term, then release
+         * the shared decap tunnel.
+         */
+        sai_status_t remove_ipip_subnet_decap_term(
+            _In_ const std::string &serializedObjectId,
+            _In_ const IpIpTunnelVPPData &data);
+
+        /**
+         * @brief Let a P2P or P2MP term win over an MP2MP term whose prefixes
+         * it overlaps.
+         *
+         * The subnet decap node runs before the IP lookup that takes a
+         * packet to a P2P or P2MP term's tunnel, so the overlap is a subnet
+         * decap entry too: the term's own address, then its peer for P2P or
+         * the MP2MP term's source prefix for P2MP, on the term's tunnel. The
+         * node prefers it, of the longer destination prefix. Entries the same
+         * overlap of several MP2MP terms yields are shared. The steps are
+         * undone if the request fails.
+         */
+        sai_status_t add_subnet_decap_overlap(
+            _In_ sai_object_id_t exact_oid,
+            _In_ const IpIpTunnelVPPData &exact,
+            _In_ sai_object_id_t mp2mp_oid,
+            _In_ const IpIpTunnelVPPData &mp2mp);
+
+        /**
+         * @brief Remove the overlap entries of a P2P, P2MP or MP2MP term (see
+         * add_subnet_decap_overlap()).
+         */
+        sai_status_t remove_subnet_decap_overlaps(_In_ sai_object_id_t term_oid);
+
+        bool has_subnet_decap_terms() const
+        {
+            SWSS_LOG_ENTER();
+
+            for (const auto &term : m_ipip_term_map) {
+                if (term.second.is_subnet_decap) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * @brief The VPP IPIP tunnels the encap nexthops of a tunnel use.
+         */
+        std::set<uint32_t> get_encap_vpp_tunnels(_In_ sai_object_id_t tunnel_oid) const;
+
+        /**
+         * @brief The fixed outer TTL of a tunnel's encap: SAI_TUNNEL_ATTR_ENCAP_TTL_VAL,
+         * 255 by default, in the pipe model; 0, none, in the uniform model, the
+         * SAI default, which the VPP tunnel flags give.
+         */
+        uint8_t get_encap_ttl(_In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Whether a VPP IPIP tunnel carries an encap nexthop of a tunnel
+         * other than tunnel_oid, with an encap TTL other than ttl.
+         *
+         * The encap nexthops with the same endpoints share a VPP tunnel, and
+         * the sonic_ext plugin gives the whole VPP tunnel the encap TTL, so
+         * they must agree on it: a nexthop or a SET of
+         * SAI_TUNNEL_ATTR_ENCAP_TTL_VAL that would make them differ, as a pipe
+         * nexthop with a uniform one, is not supported. A uniform nexthop also
+         * needs the VPP tunnel to copy the inner TTL (get_vpp_tunnel_flags()).
+         */
+        bool has_other_encap_ttl(
+            _In_ uint32_t sw_if_index,
+            _In_ sai_object_id_t tunnel_oid,
+            _In_ uint8_t ttl);
+
+        /**
+         * @brief The tunnel_encap_decap_flags a VPP IPIP tunnel was created
+         * with, 0 for a tunnel this does not track. They come from the SAI
+         * object that created it, a decap term or an encap nexthop, as VPP
+         * takes them only then: the uniform TTL model's copy of the inner TTL
+         * (TUNNEL_API_ENCAP_DECAP_FLAG_ENCAP_COPY_HOP_LIMIT) among them.
+         */
+        uint8_t get_vpp_tunnel_flags(_In_ uint32_t sw_if_index) const;
+
+        /**
+         * @brief Apply the encap TTL to a VPP IPIP tunnel.
+         *
+         * VPP builds the outer header of an IPIP tunnel with TTL 64, and the
+         * underlay decrements an IPv4 one, so without the copy flag of the
+         * uniform model the outer TTL is 63: the pipe model needs the
+         * sonic_ext plugin, which sets the TTL on the tunnel's output arcs and
+         * keeps the underlay from decrementing it. The TTL is the one the
+         * tunnels of the encap nexthops on the VPP tunnel agree on (see
+         * has_other_encap_ttl()): none in the uniform model, or with no encap
+         * nexthop.
+         *
+         * @param sw_if_index VPP sw_if_index of the tunnel.
+         * @return SAI_STATUS_SUCCESS if the TTL is in place.
+         */
+        sai_status_t sync_encap_ttl(_In_ uint32_t sw_if_index);
+
+        /**
+         * @brief SAI_TUNNEL_ATTR_LOOPBACK_PACKET_ACTION of a tunnel: FORWARD, the
+         * SAI default, if it is not set.
+         */
+        int32_t get_loopback_action(_In_ sai_object_id_t tunnel_oid);
+
+        /**
+         * @brief Apply the loopback packet action to a VPP IPIP tunnel.
+         *
+         * The action is for a packet that came in from the tunnel's remote
+         * endpoint and is routed back to it, whichever SAI tunnel decapsulates
+         * it: on a dual ToR, orchagent sets it on the tunnel of the encap
+         * nexthop to the peer, which has no decap term, while the P2MP terms
+         * of the decap tunnels take in the peer's packets. VPP decapsulates a
+         * peer's packets on the P2P tunnel to that peer, though, when there is
+         * one (an exact match comes before an MP2P one), and that is the
+         * tunnel the encap nexthops to the peer use. So a packet from the peer
+         * routed back to it has the VPP tunnel as both its ingress and egress
+         * interface, which the sonic_ext plugin drops on the tunnel's output
+         * arcs. The action is DROP if the tunnel of any encap nexthop on the
+         * VPP tunnel has DROP, else FORWARD.
+         *
+         * @param sw_if_index VPP sw_if_index of the tunnel.
+         * @return SAI_STATUS_SUCCESS if the action is in place.
+         */
+        sai_status_t sync_loopback_action(_In_ uint32_t sw_if_index);
 
         /**
          * @brief Resolve a VR OID to a VPP VRF table ID.
@@ -622,12 +951,15 @@ namespace saivs
          *            req.src_address is also used for the unnumbered IP search.
          * @param vrf_id VRF to assign the tunnel interface to and scope the unnumbered IP search.
          * @param sw_if_index Output: VPP sw_if_index of the created tunnel.
+         * @param unnumbered Whether to borrow the IP of the interface owning
+         *            req.src_address; a tunnel with no source has none.
          * @return SAI_STATUS_SUCCESS on success, error on failure (tunnel cleaned up).
          */
         sai_status_t create_ipip_vpp_tunnel(
             _Inout_ vpp_ipip_tunnel_t &req,
             _In_ uint32_t vrf_id,
-            _Out_ uint32_t &sw_if_index);
+            _Out_ uint32_t &sw_if_index,
+            _In_ bool unnumbered = true);
 
         /**
          * @brief Tear down and delete a VPP IPIP tunnel.
@@ -674,6 +1006,11 @@ namespace saivs
         struct IpIpTunnelRef {
             uint32_t sw_if_index;
             uint32_t refcount;
+            // tunnel_encap_decap_flags VPP created the tunnel with, which it
+            // keeps for the tunnel's lifetime, whoever uses it
+            uint8_t flags;
+            // VRF of the tunnel interface
+            uint32_t vrf_id;
         };
 
 
@@ -689,5 +1026,29 @@ namespace saivs
 
         // IPIP tunnel ref count map
         std::unordered_map<IpIpTunnelKey, IpIpTunnelRef, IpIpTunnelKeyHash> m_ipip_tunnel_refcount;
+
+        // Subnet decap entry of a P2P or P2MP term overlapping MP2MP terms
+        struct SubnetDecapOverlap {
+            uint32_t vrf_id;
+            vpp_ip_addr_t dst;
+            uint8_t dst_len;
+            vpp_ip_addr_t src;
+            uint8_t src_len;
+            uint32_t sw_if_index;
+            uint8_t flags;
+            uint32_t refcount;
+        };
+        // "vrf dst/len src/len" -> entry
+        std::map<std::string, SubnetDecapOverlap> m_subnet_decap_overlaps;
+        // (P2P or P2MP term, MP2MP term) -> the key of their entry
+        std::map<std::pair<sai_object_id_t, sai_object_id_t>, std::string> m_subnet_decap_overlap_owners;
+
+        // VPP IPIP tunnels with loopback packet action DROP. VPP resets the
+        // action of a tunnel it deletes.
+        std::set<uint32_t> m_ipip_loopback_drop;
+
+        // Encap TTL of the VPP IPIP tunnels that have one. VPP resets the TTL
+        // of a tunnel it deletes.
+        std::map<uint32_t, uint8_t> m_ipip_encap_ttl;
     };
 }

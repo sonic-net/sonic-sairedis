@@ -23,6 +23,7 @@ VendorSai::VendorSai()
 
     m_apiInitialized = false;
     m_switchStatsExtSupported = true;
+    m_icmpEchoStatsExtSupported = true;
 
     memset(&m_apis, 0, sizeof(m_apis));
 
@@ -180,6 +181,21 @@ sai_status_t VendorSai::apiInitialize(
             SWSS_LOG_NOTICE("SAI_STATS_EXT_SWITCH_SUPPORTED=0 in sai.profile,"
                             " disabling sai_get_stats_ext for switch object type");
             m_switchStatsExtSupported = false;
+        }
+    }
+
+    // Allow platforms whose SAI does not implement sai_get_stats_ext for ICMP echo
+    // session objects to disable it via sai.profile key SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0,
+    // falling back to sai_get_stats/sai_clear_stats.
+    if (m_service_method_table.profile_get_value != nullptr)
+    {
+        const char *icmpExtVal = m_service_method_table.profile_get_value(0, "SAI_STATS_EXT_ICMP_ECHO_SUPPORTED");
+
+        if (icmpExtVal != nullptr && std::string(icmpExtVal) == "0")
+        {
+            SWSS_LOG_NOTICE("SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0 in sai.profile,"
+                            " disabling sai_get_stats_ext for ICMP echo session object type");
+            m_icmpEchoStatsExtSupported = false;
         }
     }
 
@@ -2315,5 +2331,11 @@ bool VendorSai::isSwitchStatsExtSupported() const
 {
     SWSS_LOG_ENTER();
     return m_switchStatsExtSupported;
+}
+
+bool VendorSai::isIcmpEchoStatsExtSupported() const
+{
+    SWSS_LOG_ENTER();
+    return m_icmpEchoStatsExtSupported;
 }
 

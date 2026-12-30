@@ -254,9 +254,9 @@ sai_status_t transfer_attribute(
             transfer_primitive(src_attr.value.u64, dst_attr.value.u64);
             break;
 
-//        case SAI_ATTR_VALUE_TYPE_INT64:
-//            transfer_primitive(src_attr.value.s64, dst_attr.value.s64);
-//            break;
+        case SAI_ATTR_VALUE_TYPE_INT64:
+            transfer_primitive(src_attr.value.s64, dst_attr.value.s64);
+            break;
 
         case SAI_ATTR_VALUE_TYPE_MAC:
             transfer_primitive(src_attr.value.mac, dst_attr.value.mac);
@@ -1292,6 +1292,14 @@ std::string sai_serialize_tunnel_stat(
     SWSS_LOG_ENTER();
 
     return sai_serialize_enum(counter, &sai_metadata_enum_sai_tunnel_stat_t);
+}
+
+std::string sai_serialize_icmp_echo_session_stat(
+        _In_ const sai_icmp_echo_session_stat_t counter)
+{
+    SWSS_LOG_ENTER();
+
+    return sai_serialize_enum(counter, &sai_metadata_enum_sai_icmp_echo_session_stat_t);
 }
 
 std::string sai_serialize_counter_stat(
@@ -2454,8 +2462,8 @@ std::string sai_serialize_attr_value(
         case SAI_ATTR_VALUE_TYPE_UINT64:
             return sai_serialize_number(attr.value.u64);
 
-//        case SAI_ATTR_VALUE_TYPE_INT64:
-//            return sai_serialize_number(attr.value.s64);
+        case SAI_ATTR_VALUE_TYPE_INT64:
+            return sai_serialize_number(attr.value.s64);
 
         case SAI_ATTR_VALUE_TYPE_MAC:
             return sai_serialize_mac(attr.value.mac);
@@ -3474,7 +3482,13 @@ json sai_serialize_stat_capability(
 
     json j;
 
-    j["stat_enum"] = sai_serialize_enum(stat_capability.stat_enum, meta);
+    // IDs inside a stat range (drop reasons, custom) have no enum name, and a
+    // SAI can return thousands of them; write those as numbers without the
+    // per-value warning from sai_serialize_enum.
+
+    const char* name = sai_metadata_get_enum_value_name(meta, stat_capability.stat_enum);
+
+    j["stat_enum"] = name ? std::string(name) : sai_serialize_number(stat_capability.stat_enum);
 
     json arr = json::array();
 
@@ -5194,8 +5208,8 @@ void sai_deserialize_attr_value(
         case SAI_ATTR_VALUE_TYPE_UINT64:
             return sai_deserialize_number(s, attr.value.u64);
 
-//        case SAI_ATTR_VALUE_TYPE_INT64:
-//            return sai_deserialize_number(s, attr.value.s64);
+        case SAI_ATTR_VALUE_TYPE_INT64:
+            return sai_deserialize_number(s, attr.value.s64);
 
         case SAI_ATTR_VALUE_TYPE_MAC:
             return sai_deserialize_mac(s, attr.value.mac);

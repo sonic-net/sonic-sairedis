@@ -298,6 +298,61 @@ function merge_config_yml_files()
     echo "Merged $from_file to $to_file"
 }
 
+# Generic, vendor-agnostic helper: append the SAI_PROFILE CONFIG_DB table
+# (see sonic-buildimage's src/sonic-yang-models/yang-models/sonic-sai-profile.yang)
+# to the given sai.profile-style file, one KEY=VALUE line per entry, using the
+# shared "sai_profile_dynamic.j2" template installed by sonic-config-engine
+# under $TEMPLATES_DIR. This is a no-op (appends nothing) when the SAI_PROFILE
+# table is absent/empty or the shared template isn't installed, so it is
+# always safe for any config_syncd_* function to call unconditionally.
+#
+# Since Syncd::loadProfileMap() (syncd/Syncd.cpp) parses the final profile
+# file into a std::map keyed by name, later lines always win over earlier
+# ones regardless of any vendor-specific de-duplication done in this script.
+# Calling this function as the very last step before a vendor's profile file
+# is handed to syncd (via "-p <file>") therefore guarantees SAI_PROFILE
+# CONFIG_DB entries take precedence over that vendor's static defaults.
+apply_sai_profile_configdb()
+{
+    local profile_file="$1"
+    local runtime_file="${2:-}"
+    local dynamic_template="$TEMPLATES_DIR/sai_profile_dynamic.j2"
+    local rendered
+
+    if [[ -f "$dynamic_template" ]]; then
+        rendered="$(sonic-cfggen -d -t "$dynamic_template")" || return 1
+        if [[ -n "$rendered" ]]; then
+            # Only create a separate runtime profile when overrides are present.
+            if [[ -n "$runtime_file" ]]; then
+                mkdir -p "$(dirname "$runtime_file")" || return 1
+                if [[ -f "$profile_file" ]]; then
+                    cp -f "$profile_file" "$runtime_file" || return 1
+                else
+                    : > "$runtime_file" || return 1
+                fi
+                profile_file="$runtime_file"
+            fi
+            # ">>" creates profile_file if it does not already exist, so
+            # SAI_PROFILE CONFIG_DB entries are still applied even when a
+            # vendor has no pre-existing static sai.profile at all.
+            if [[ -s "$profile_file" && -n "$(tail -c 1 "$profile_file")" ]]; then
+                printf '\n' >> "$profile_file" || return 1
+            fi
+            printf '%s\n' "$rendered" >> "$profile_file" || return 1
+            # Surface exactly which CONFIG_DB-sourced key/value pairs were
+            # applied (and to which file) in syslog, since these override
+            # any static default with the same key and are otherwise not
+            # visible without enabling syncd's own debug-level logging.
+            logger -t syncd_init_common "SAI_PROFILE CONFIG_DB entries applied to $profile_file: $(echo "$rendered" | tr '\n' ' ' | sed 's/ *$//')"
+        fi
+    fi
+
+    # With a runtime destination, return the selected profile to the caller.
+    if [[ -n "$runtime_file" ]]; then
+        printf '%s\n' "$profile_file"
+    fi
+}
+
 config_syncd_bcm()
 {
     PLATFORM_COMMON_DIR=/usr/share/sonic/device/x86_64-broadcom_common
@@ -365,13 +420,22 @@ config_syncd_bcm()
        cp -f /tmp/*.yml /var/run/sswsyncd/
     fi
 
+    local BCM_SAI_PROFILE_FILE
     if [ -f "/tmp/sai.profile" ]; then
-        CMD_ARGS+=" -p /tmp/sai.profile"
-	elif [ -f "/etc/sai.d/sai.profile" ]; then
-        CMD_ARGS+=" -p /etc/sai.d/sai.profile"
+        BCM_SAI_PROFILE_FILE="/tmp/sai.profile"
+    elif [ -f "/etc/sai.d/sai.profile" ]; then
+        BCM_SAI_PROFILE_FILE="/etc/sai.d/sai.profile"
     else
-        CMD_ARGS+=" -p $HWSKU_DIR/sai.profile"
+        BCM_SAI_PROFILE_FILE="$HWSKU_DIR/sai.profile"
     fi
+
+    # Apply the generic SAI_PROFILE CONFIG_DB table last, so a hwsku's
+    # sai.profile[.j2] does not need its own
+    # '{% include "sai_profile_dynamic.j2" %}' to pick up CONFIG_DB-driven
+    # overrides - this alone is enough to support SAI_PROFILE on Broadcom.
+    BCM_SAI_PROFILE_FILE="$(apply_sai_profile_configdb "$BCM_SAI_PROFILE_FILE" "$SAI_PROFILE_DIR/sai-runtime.profile")" || exit 1
+
+    CMD_ARGS+=" -p $BCM_SAI_PROFILE_FILE"
 
     if [ "$SONIC_ASIC_SUBTYPE" = "broadcom" ]; then
         CMD_ARGS+=" -l"
@@ -393,7 +457,10 @@ config_syncd_bcm()
 
 config_syncd_mlnx()
 {
-    CMD_ARGS+=" -l -p /tmp/sai.profile"
+    local SAI_PROFILE_PATH=/run/nv-syncd-shared/sai.profile
+    local SAI_EXTRA_PROFILE_PATH=/run/nv-syncd-shared/sai_extra.profile
+
+    CMD_ARGS+=" -l -p $SAI_PROFILE_PATH"
 
     [ -e /dev/sxdevs/sxcdev ] || ( mkdir -p /dev/sxdevs && mknod /dev/sxdevs/sxcdev c 231 193 )
 
@@ -432,16 +499,16 @@ config_syncd_mlnx()
     fi
 
     # keep only the first occurence of each prefix with '=' sign, and remove the others.
-    awk -F= '!seen[$1]++' /tmp/sai-temp.profile > /tmp/sai.profile
+    awk -F= '!seen[$1]++' /tmp/sai-temp.profile > "$SAI_PROFILE_PATH"
     rm -f /tmp/sai-temp.profile
 
     # Update sai.profile with MAC_ADDRESS settings
-    echo "DEVICE_MAC_ADDRESS=$MAC_ADDRESS" >> /tmp/sai.profile
+    echo "DEVICE_MAC_ADDRESS=$MAC_ADDRESS" >> "$SAI_PROFILE_PATH"
 
     # Derive warm-boot paths from SAI XML <issu-enabled> (0/1/2)
     # NVIDIA warmboot (2): isolate under /var/warmboot/sai_warmboot_nvda/
     # NVIDIA fastfast (1) / disabled (0) / unset: keep legacy /var/warmboot/
-    SAI_INIT_CONFIG_FILE=$(awk -F= '/^SAI_INIT_CONFIG_FILE=/{print $2; exit}' /tmp/sai.profile)
+    SAI_INIT_CONFIG_FILE=$(awk -F= '/^SAI_INIT_CONFIG_FILE=/{print $2; exit}' "$SAI_PROFILE_PATH")
     ISSU_ENABLED=""
     if [[ -f "${SAI_INIT_CONFIG_FILE}" ]]; then
         ISSU_ENABLED=$(
@@ -453,37 +520,47 @@ config_syncd_mlnx()
     # Update sai.profile with WARM_BOOT settings
     if [[ "${ISSU_ENABLED}" == "2" ]]; then
         WARM_BOOT_FILE="/var/warmboot/sai_warmboot_nvda/"
-        echo "SAI_WARM_BOOT_WRITE_FILE=${WARM_BOOT_FILE}" >> /tmp/sai.profile
-        echo "SAI_WARM_BOOT_READ_FILE=${WARM_BOOT_FILE}" >> /tmp/sai.profile
+        echo "SAI_WARM_BOOT_WRITE_FILE=${WARM_BOOT_FILE}" >> "$SAI_PROFILE_PATH"
+        echo "SAI_WARM_BOOT_READ_FILE=${WARM_BOOT_FILE}" >> "$SAI_PROFILE_PATH"
     else
-        echo "SAI_WARM_BOOT_WRITE_FILE=/var/warmboot/" >> /tmp/sai.profile
+        echo "SAI_WARM_BOOT_WRITE_FILE=/var/warmboot/" >> "$SAI_PROFILE_PATH"
     fi
 
     if [[ "$DUAL_TOR" == "enable" ]] && [[ "$DSCP_REMAPPING" == "enable" ]]; then
-       echo "SAI_DSCP_REMAPPING_ENABLED=1" >> /tmp/sai.profile
+       echo "SAI_DSCP_REMAPPING_ENABLED=1" >> "$SAI_PROFILE_PATH"
     fi
 
     if [[ "$DUAL_TOR" == "enable" ]]; then
-       echo "SAI_ADDITIONAL_MAC_ENABLED=1" >> /tmp/sai.profile
-       echo "SAI_ACL_MULTI_BINDING_ENABLED=1" >> /tmp/sai.profile
+       echo "SAI_ADDITIONAL_MAC_ENABLED=1" >> "$SAI_PROFILE_PATH"
+       echo "SAI_ACL_MULTI_BINDING_ENABLED=1" >> "$SAI_PROFILE_PATH"
     fi
 
     if [[ $DEV != "" ]]; then
-        echo "SAI_KEY_MULTI_ASIC_DEVICE_ID=$DEV" >> /tmp/sai.profile
-    fi
-
-    SDK_DUMP_PATH=`cat /tmp/sai.profile|grep "SAI_DUMP_STORE_PATH"|cut -d = -f2`
-    if [ ! -d "$SDK_DUMP_PATH" ]; then
-        mkdir -p "$SDK_DUMP_PATH"
+        echo "SAI_KEY_MULTI_ASIC_DEVICE_ID=$DEV" >> "$SAI_PROFILE_PATH"
     fi
 
     # Pick extra SAI profile parameters generated by other applications
-    if [[ -f /tmp/sai_extra.profile ]]; then
-        cat /tmp/sai_extra.profile >> /tmp/sai.profile
+    # NOTE: Producers must use this sai_extra.profile path; only Adaptive Routing still needs updating.
+    if [[ -f $SAI_EXTRA_PROFILE_PATH ]]; then
+        cat "$SAI_EXTRA_PROFILE_PATH" >> "$SAI_PROFILE_PATH"
     fi
 
+    # Apply the generic SAI_PROFILE CONFIG_DB table last, so its entries
+    # take precedence over all of the static/derived settings above.
+    apply_sai_profile_configdb "$SAI_PROFILE_PATH" || exit 1
+
+    # Other profile consumers also need one value per key, with the last winning.
+    printf '\n' >> "$SAI_PROFILE_PATH" || exit 1
+    tac "$SAI_PROFILE_PATH" | awk -F= '!seen[$1]++' | tac > /tmp/sai-temp.profile
+    mv /tmp/sai-temp.profile "$SAI_PROFILE_PATH"
+
     # Ensure no redundant newlines
-    sed -i '/^$/d' /tmp/sai.profile
+    sed -i '/^$/d' "$SAI_PROFILE_PATH"
+
+    SDK_DUMP_PATH=$(sed -n 's/^SAI_DUMP_STORE_PATH=//p' "$SAI_PROFILE_PATH" | tail -n 1)
+    if [ -n "$SDK_DUMP_PATH" ] && [ ! -d "$SDK_DUMP_PATH" ]; then
+        mkdir -p "$SDK_DUMP_PATH"
+    fi
 
     # As long as sonic does not support PTP which can be enabled/disabled, Nvidia platforms enables
     # phcsync for all systems. If HW does not support it, it will do nothing.
@@ -521,43 +598,6 @@ config_syncd_marvell_prestera()
     export MRVL_PSAI_SONIC=1
 
     [ -e /dev/net/tun ] || ( mkdir -p /dev/net && mknod /dev/net/tun c 10 200 )
-}
-
-config_syncd_barefoot()
-{
-    PROFILE_FILE="$HWSKU_DIR/sai.profile"
-    if [ ! -f $PROFILE_FILE ]; then
-        # default profile file
-        PROFILE_FILE="/tmp/sai.profile"
-        echo "SAI_KEY_WARM_BOOT_WRITE_FILE=/var/warmboot/sai-warmboot.bin" > $PROFILE_FILE
-        echo "SAI_KEY_WARM_BOOT_READ_FILE=/var/warmboot/sai-warmboot.bin" >> $PROFILE_FILE
-    fi
-    CMD_ARGS+=" -l -p $PROFILE_FILE"
-    # Check if SDE profile is configured
-    P4_PROFILE=$(sonic-cfggen -d -v 'DEVICE_METADATA["localhost"]["p4_profile"]')
-    if [[ -n "$P4_PROFILE" ]]; then
-        if [[ ( -d /opt/bfn/install_${P4_PROFILE} ) && ( -L /opt/bfn/install || ! -e /opt/bfn/install ) ]]; then
-            ln -srfn /opt/bfn/install_${P4_PROFILE} /opt/bfn/install
-        fi
-    else
-        CHIP_FAMILY_INFO="$(cat $HWSKU_DIR/switch-tna-sai.conf | grep chip_family | awk -F : '{print $2}' | cut -d '"'  -f 2)"
-        CHIP_FAMILY=${CHIP_FAMILY_INFO,,}
-        [[ "$CHIP_FAMILY" == "tofino" ]] && P4_PTYPE="x" || P4_PTYPE="y"
-        # Check if the current profile fits the ASIC family
-        PROFILE_DEFAULT=$(readlink /opt/bfn/install)
-        if [[ "$PROFILE_DEFAULT" != "install_$P4_PTYPE"*"_profile" && "$PROFILE_DEFAULT" != *"_$CHIP_FAMILY"  ]]; then
-            # Find suitable profile
-            PROFILE=$(ls -d /opt/bfn/install_$P4_PTYPE*_profile -d  /opt/bfn/install_*_$CHIP_FAMILY 2> /dev/null | head -1)
-            if [[ ! -z $PROFILE  ]]; then
-                ln -srfn $PROFILE /opt/bfn/install
-            fi
-        fi
-    fi
-    export PYTHONHOME=/opt/bfn/install/
-    export PYTHONPATH=/opt/bfn/install/
-    export ONIE_PLATFORM=`grep onie_platform /etc/machine.conf | awk 'BEGIN { FS = "=" } ; { print $2 }'`
-    export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/opt/bfn/install/lib/platform/$ONIE_PLATFORM:/opt/bfn/install/lib:/opt/bfn/install/lib/tofinopd/switch
-    ./opt/bfn/install/bin/dma_setup.sh
 }
 
 config_syncd_vs()
@@ -740,13 +780,18 @@ config_syncd_clounix()
     CMD_ARGS+=" -p $HWSKU_DIR/sai.profile"
 }
 
+config_syncd_grandtrans()
+{
+    CMD_ARGS+=" -p $HWSKU_DIR/sai.profile"
+}
+
 config_syncd()
 {
     check_warm_boot
 
     cleanup_stale_flow_dump_files
 
-    if [ "$SONIC_ASIC_TYPE" == "cisco-8000" ]; then
+    if [ "$SONIC_ASIC_TYPE" == "cisco-8000" ] || [ "$SONIC_ASIC_TYPE" == "cisco" ]; then
         config_syncd_cisco_8000
     elif [ "$SONIC_ASIC_TYPE" == "broadcom" ]; then
         config_syncd_bcm
@@ -758,8 +803,6 @@ config_syncd()
         config_syncd_centec
     elif [ "$SONIC_ASIC_TYPE" == "marvell-prestera" ]; then
         config_syncd_marvell_prestera
-     elif [ "$SONIC_ASIC_TYPE" == "barefoot" ]; then
-         config_syncd_barefoot
     elif [ "$SONIC_ASIC_TYPE" == "vs" ]; then
         config_syncd_vs
     elif [ "$SONIC_ASIC_TYPE" == "nokia-vs" ]; then
@@ -784,6 +827,8 @@ config_syncd()
         config_syncd_clounix
     elif [ "$SONIC_ASIC_TYPE" == "otn-kvm" ]; then
         config_syncd_vs
+    elif [ "$SONIC_ASIC_TYPE" == "grandtrans" ]; then
+        config_syncd_grandtrans
     else
         echo "Unknown ASIC type $SONIC_ASIC_TYPE"
         exit 1
@@ -793,7 +838,32 @@ config_syncd()
     set_start_type
 
     if [ ${ENABLE_SAITHRIFT} == 1 ]; then
-        CMD_ARGS+=" -r -m $HWSKU_DIR/port_config.ini"
+        local port_config="$HWSKU_DIR/port_config.ini"
+        if [ ! -e "$port_config" ]; then
+            if ! mkdir -p -m 0755 /var/run/syncd; then
+                echo "Failed to create SAI Thrift port map directory /var/run/syncd" >&2
+                exit 1
+            fi
+            port_config=/var/run/syncd/port_config.ini
+            if ! (
+                set -o pipefail
+                sonic-db-cli CONFIG_DB EVAL '
+                    local rows = {}
+                    for _, key in ipairs(redis.call("KEYS", "PORT|*")) do
+                        local name = key:sub(6)
+                        local values = redis.call("HMGET", key, "lanes", "alias")
+                        local row = {name, values[1], values[2] or name}
+                        table.insert(rows, table.concat(row, "\t"))
+                    end
+                    return rows
+                ' 0 | sort -k1,1V > "$port_config"
+            ) || ! grep -q '[^[:space:]]' "$port_config"; then
+                rm -f "$port_config"
+                echo "Failed to generate SAI Thrift port map from CONFIG_DB" >&2
+                exit 1
+            fi
+        fi
+        CMD_ARGS+=" -r -m $port_config"
     fi
 
     [ -r $PLATFORM_DIR/syncd.conf ] && . $PLATFORM_DIR/syncd.conf

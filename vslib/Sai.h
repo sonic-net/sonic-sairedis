@@ -261,6 +261,9 @@ namespace saivs
             void syncProcessEventNetLinkMsg(
                     _In_ std::shared_ptr<EventPayloadNetLinkMsg> payload);
 
+            void syncProcessEventPlatformEvent(
+                    _In_ std::shared_ptr<EventPayloadPlatformEvent> payload);
+
             void asyncProcessEventNotification(
                     _In_ std::shared_ptr<EventPayloadNotification> payload);
 
@@ -302,6 +305,9 @@ namespace saivs
 
             std::shared_ptr<Context> getContext(
                     _In_ uint32_t globalContext) const;
+
+            void flushLearnedOnBridgePort(
+                    _In_ sai_object_id_t bridgePortId);
 
         private:
 

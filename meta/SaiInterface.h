@@ -359,6 +359,11 @@ namespace sairedis
             // SAI_STATS_EXT_SWITCH_SUPPORTED=0 in sai.profile to disable it.
             virtual bool isSwitchStatsExtSupported() const { return true; }
 
+            // Platforms whose SAI does not implement sai_get_stats_ext for ICMP echo
+            // session objects can set SAI_STATS_EXT_ICMP_ECHO_SUPPORTED=0 in sai.profile
+            // to fall back to sai_get_stats/sai_clear_stats.
+            virtual bool isIcmpEchoStatsExtSupported() const { return true; }
+
         public: // non SAI API - options helper
 
             std::shared_ptr<SaiOptions> getOptions(

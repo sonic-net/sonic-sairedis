@@ -59,6 +59,7 @@ static bool split_subif_suffix(
  *   PortChannel<N> -> BondEthernet<N>   vpp_create_lag(); find_new_bond_id()
  *                                       takes the bond id straight from the
  *                                       PortChannel kernel netdev name
+ *   Po<N>.<vlan>  -> BondEthernet<N>.<vlan> (SONiC LAG sub-interface)
  *   Vlan<N>        -> bvi<N>            vpp_create_bvi_interface()
  *
  * Only SONiC-side names are accepted. The bond's linux-cp tap name be<N> is
@@ -75,6 +76,7 @@ static bool split_subif_suffix(
  */
 static bool derive_logical_hwif(
         _In_ const std::string& base,
+        _In_ bool subInterface,
         _Out_ std::string& hwif)
 {
     SWSS_LOG_ENTER();
@@ -87,6 +89,11 @@ static bool derive_logical_hwif(
     if (base.compare(0, 11, "PortChannel") == 0)
     {
         prefix = "PortChannel";
+        hwif_prefix = "BondEthernet";
+    }
+    else if (subInterface && base.compare(0, 2, "Po") == 0)
+    {
+        prefix = "Po";
         hwif_prefix = "BondEthernet";
     }
     else if (base.compare(0, 4, "Vlan") == 0)
@@ -201,7 +208,8 @@ std::shared_ptr<VppBondInterface> VppInterfaceRegistry::addLag(
 std::shared_ptr<VppSubInterface> VppInterfaceRegistry::addSubInterface(
         _In_ const std::shared_ptr<VppInterface>& parent,
         _In_ uint32_t subId,
-        _In_ uint16_t vlanId)
+        _In_ uint16_t vlanId,
+        _In_ const std::string& osIf)
 {
     SWSS_LOG_ENTER();
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -242,7 +250,7 @@ std::shared_ptr<VppSubInterface> VppInterfaceRegistry::addSubInterface(
         return sub;
     }
 
-    auto rec = std::make_shared<VppSubInterface>(parent, subId, vlanId);
+    auto rec = std::make_shared<VppSubInterface>(parent, subId, vlanId, osIf);
 
     indexRecord(rec);
 
@@ -828,6 +836,17 @@ std::string VppInterfaceRegistry::resolveHwIfByRifOid(
     return it == m_byRifOid.end() ? std::string() : it->second->getHwifName();
 }
 
+std::vector<std::string> VppInterfaceRegistry::getChildren(
+        _In_ sai_object_id_t oid,
+        _In_ const std::function<bool(const VppInterface&)>& filter) const
+{
+    SWSS_LOG_ENTER();
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+
+    auto parent = findByOid(oid);
+    return parent ? collectChildren(parent, filter) : std::vector<std::string>{};
+}
+
 /*
  * sonic_vpp_ifmap.ini maps the host OS interface name ("osif") to the VPP
  * hardware interface name, e.g. "Ethernet0" -> "TenGigabitEthernet0/0/0". The
@@ -892,7 +911,7 @@ std::string VppInterfaceRegistry::resolveHwIfByOsIf(
         /*
          * A sub-interface carries the ".<vlan>" suffix over unchanged, so
          * "Ethernet0.100" -> "TenGigabitEthernet0/0/0.100" and
-         * "PortChannel1.100" -> "BondEthernet1.100".
+         * "Po1.100" -> "BondEthernet1.100".
          */
         auto baseIt = m_osIfToHwIf.find(base);
 
@@ -903,7 +922,7 @@ std::string VppInterfaceRegistry::resolveHwIfByOsIf(
 
         std::string derived;
 
-        if (derive_logical_hwif(base, derived))
+        if (derive_logical_hwif(base, !suffix.empty(), derived))
         {
             return derived + suffix;
         }
@@ -965,6 +984,24 @@ std::unordered_set<uint32_t> VppInterfaceRegistry::collectBondIds() const
         if (bond)
         {
             ids.insert(bond->getBondId());
+        }
+    }
+
+    return ids;
+}
+
+std::set<uint32_t> VppInterfaceRegistry::collectMemberBdIds() const
+{
+    SWSS_LOG_ENTER();
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+
+    std::set<uint32_t> ids;
+
+    for (const auto& kvp: m_byHwif)
+    {
+        if (kvp.second->hasBdId() && !kvp.second->asVlan())
+        {
+            ids.insert(kvp.second->getBdId());
         }
     }
 
@@ -1053,7 +1090,8 @@ void VppInterfaceRegistry::unindexRecord(
 }
 
 std::vector<std::string> VppInterfaceRegistry::collectChildren(
-        _In_ const std::shared_ptr<VppInterface>& parent) const
+        _In_ const std::shared_ptr<VppInterface>& parent,
+        _In_ const std::function<bool(const VppInterface&)>& filter) const
 {
     SWSS_LOG_ENTER();
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -1069,7 +1107,7 @@ std::vector<std::string> VppInterfaceRegistry::collectChildren(
     {
         auto sub = kv.second->asSubIf();
 
-        if (sub && sub->getParent() == parent)
+        if (sub && sub->getParent() == parent && (!filter || filter(*sub)))
         {
             children.push_back(kv.first);
         }

@@ -50,6 +50,9 @@ For your convenience, you can install prepared packages on Debian Jessie:
 
 #### Install from Source
 
+For the native Trixie VS Bazel build and validation commands, see
+[Building sonic-sairedis with Bazel](docs/bazel.md).
+
 Checkout the source: `git clone https://github.com/sonic-net/sonic-sairedis.git` and install it yourself.
 
 You will also need SAI submodule: `git submodule update --init --recursive`
@@ -132,3 +135,40 @@ For example:
 * Push your changes to your private fork and do "pull-request" to this repository
 * Use a pull request to do code review
 * Use issues to keep track of what is going on
+
+## Merge queue CI
+
+`.github/workflows/merge-queue.yml` reuses `bazel.yml`
+on `merge_group` events for `master`. The stable `Bazel merge queue`
+check passes immediately on PRs, so the existing PR Bazel checks remain
+optional. On queue commits it requires every reused Bazel workflow to succeed;
+failure, cancellation, skipped jobs or missing results do not pass.
+The existing Bazel targets, architecture coverage and artifacts are retained.
+
+After merging this change, a repository administrator must:
+
+1. Keep **all existing required PR checks and their app bindings**. Add
+   `Bazel merge queue` with GitHub Actions as its source; do not require the
+   individual optional PR Bazel jobs instead.
+2. Enable **Require merge queue** for `master` in the same branch protection
+   or ruleset. Choose a status-check timeout of **180 minutes**, allowing
+   time for Bazel execution and runner startup.
+3. Ensure Azure uses the YAML CI trigger for
+   `gh-readonly-queue/master/*`. On those refs Azure acknowledges the queue
+   without running the legacy builds/tests. Ordinary PR and branch validation
+   is unchanged.
+
+Required individual Azure job display names are preserved by agentless queue
+acknowledgements, rather than skipping their entire required stages/jobs.
+
+The required Semgrep job reports skipped on merge groups; its ordinary PR
+and branch scans are unchanged.
+
+Approve EasyCLA's merge-queue read permission if the installed GitHub App has
+a pending permission request. See the
+[EasyCLA merge queue guide](https://docs.linuxfoundation.org/lfx/easycla/v2-current/configuring-merge-queue-on-github-for-branch-protection).
+
+Before broad rollout, enqueue a small PR and confirm Bazel validates the combined
+merge-group SHA, the existing required acknowledgements report non-failing
+results, and legacy test/scan jobs do not execute on the queue ref. This PR
+does not change repository settings or deploy/update any external app.

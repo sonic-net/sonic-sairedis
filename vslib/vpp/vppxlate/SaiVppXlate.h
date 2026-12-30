@@ -83,29 +83,13 @@ typedef struct vpp_ip_addr_ {
         VPP_ACL_ACTION_API_DENY = 0,
         VPP_ACL_ACTION_API_PERMIT = 1,
         VPP_ACL_ACTION_API_PERMIT_STFULL = 2,
-        VPP_ACL_ACTION_PERMIT_MIRROR = 3,
     } vpp_acl_action_e;
 
 /*
- * Packed mirror action carried on a PERMIT_MIRROR rule: destination
- * sw_if_index in bits 27:0, action flags in bits 31:28.
+ * vpp_acl_rule_t.mirror_flags, the sonic_ext_acl.api sonic_acl_mirror_flags:
+ * take the clone on interface-output (post-rewrite form). Ingress only.
  */
-#define VPP_ACL_MIRROR_SW_IF_INDEX_MASK 0x0fffffffU
-#define VPP_ACL_MIRROR_FLAGS_SHIFT 28
 #define VPP_ACL_MIRROR_F_DEFERRED (1U << 0)
-#define VPP_ACL_MIRROR_FLAGS_MASK 0xfU
-
-#ifdef __cplusplus
-static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
-               (VPP_ACL_MIRROR_FLAGS_MASK << VPP_ACL_MIRROR_FLAGS_SHIFT)) ==
-                  UINT32_MAX,
-              "packed ACL mirror action must cover exactly 32 bits");
-#else
-_Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
-                (VPP_ACL_MIRROR_FLAGS_MASK << VPP_ACL_MIRROR_FLAGS_SHIFT)) ==
-                   UINT32_MAX,
-               "packed ACL mirror action must cover exactly 32 bits");
-#endif
 
     typedef struct  _vpp_acl_rule {
         vpp_acl_action_e action;
@@ -120,7 +104,13 @@ _Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
         uint16_t dstport_or_icmpcode_last;
         uint8_t tcp_flags_mask;
         uint8_t tcp_flags_value;
-        uint32_t mirror_action;
+        /* Masked VLAN membership match; a zero mask matches any VLAN. */
+        uint16_t outer_vlan_id;
+        uint16_t outer_vlan_id_mask;
+        /* Clone matching packets to mirror_sw_if_index; action is PERMIT. */
+        bool mirror;
+        uint32_t mirror_sw_if_index;
+        uint32_t mirror_flags;
         /*
          * Match only packets received on this interface. Empty for any, which
          * is what a rule with no SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS gets. The
@@ -287,6 +277,17 @@ _Static_assert((VPP_ACL_MIRROR_SW_IF_INDEX_MASK |
     typedef enum {
 	VPP_INTF_LINK_STATUS = 1,
         VPP_BFD_STATE_CHANGE,
+        /*
+         * No data. Link events VPP sent while the event connection was down
+         * are lost: the consumer re-reads the link state of every interface.
+         * Queued behind the events read before the connection failed.
+         */
+        VPP_INTF_LINK_RESYNC,
+        /*
+         * No data. Like VPP_INTF_LINK_RESYNC, for BFD events: the consumer
+         * re-reads the state of every BFD session (vpp_bfd_session_dump()).
+         */
+        VPP_BFD_RESYNC,
     } vpp_event_type_e;
 
     typedef union vpp_event_data_ {
@@ -493,6 +494,7 @@ typedef enum {
     extern int delete_loopback(const char *hwif_name, uint32_t instance);
     extern int get_sw_if_idx(const char *ifname);
     extern int create_sub_interface(const char *hwif_name, uint32_t sub_id, uint16_t vlan_id);
+    extern int create_vlan_sub_interface(const char *hwif_name, uint32_t sub_id, uint16_t vlan_id);
     extern int delete_sub_interface(const char *hwif_name, uint32_t sub_id);
     extern int set_interface_vrf(const char *hwif_name, uint32_t sub_id, uint32_t vrf_id, bool is_ipv6);
     extern int get_interface_vrf(const char *hwif_name, bool is_ipv6, uint32_t *vrf_id);
@@ -508,6 +510,7 @@ typedef enum {
     extern int get_interface_mpls_enabled(const char *hwif_name, bool *enabled);
     extern int interface_set_state_by_index (uint32_t sw_if_index, bool is_up);
     extern int interface_set_promiscuous (const char *hwif_name, bool enable);
+    extern int sw_interface_set_ip_directed_broadcast (const char *hwif_name, bool enable);
     extern int hw_interface_set_mtu(const char *hwif_name, uint32_t mtu);
     extern int sw_interface_set_mtu(const char *hwif_name, uint32_t mtu);
     extern int sw_interface_set_mtu_all(const char *hwif_name, const uint32_t mtu[4]);
@@ -515,6 +518,10 @@ typedef enum {
     extern int sw_interface_set_mac(const char *hwif_name, uint8_t *mac_address);
     extern int sw_interface_set_mac_by_index(uint32_t sw_if_index, uint8_t *mac_address);
     extern int sw_interface_ip6_enable_disable(const char *hwif_name, bool enable);
+    extern int sw_interface_feature_enable_disable(const char *hwif_name, const char *arc_name,
+                                                   const char *feature_name, bool enable);
+    extern int ip6_mroute_local_add_del(uint32_t table_id, const uint8_t grp[16], uint8_t grp_len,
+                                        const char *accept_hwif, bool with_local_path, bool is_add);
     extern int ip_vrf_add(uint32_t vrf_id, const char *vrf_name, bool is_ipv6);
     extern int ip_vrf_del(uint32_t vrf_id, const char *vrf_name, bool is_ipv6);
 
@@ -532,6 +539,16 @@ typedef enum {
     extern int vpp_sonic_ext_egress_mirror_enable_disable(bool enable);
     extern int vpp_sonic_ext_mirror_encap_fixup_enable_disable(uint32_t sw_if_index,
 				      uint16_t gre_protocol, uint8_t ttl, bool enable);
+    /* Fixed outer TTL / hop limit of a tunnel's encap (SAI pipe TTL model), 0 = none */
+    extern int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl);
+    /* Subnet decap (SAI MP2MP tunnel termination): IP-in-IP packets in vrf_id
+     * whose outer dst/src fall in the given prefixes are decapsulated on the
+     * decap-only tunnel sw_if_index with its VPP tunnel decap flags. */
+    extern bool vpp_sonic_ext_subnet_decap_supported(void);
+    extern int vpp_sonic_ext_subnet_decap_add_del(bool is_add, uint32_t vrf_id,
+                                                  vpp_ip_addr_t *dst, uint8_t dst_len,
+                                                  vpp_ip_addr_t *src, uint8_t src_len,
+                                                  uint32_t sw_if_index, uint8_t flags);
 
     /* CoPP policer: create/replace, delete, and read counters for a VPP
      * native policer backing a SAI_OBJECT_TYPE_POLICER. */
@@ -542,6 +559,10 @@ typedef enum {
     /* interface-output-arc ethertype -> policer binding */
     extern int vpp_sonic_ext_copp_ifout_bind(uint16_t ethertype,
             const char *policer_name, bool is_bind, bool match_ip4_ttl_expiring);
+    extern int vpp_sonic_ext_copp_neighbor_miss_bind(
+            const char *policer_name, bool is_bind);
+    extern int vpp_sonic_ext_copp_dhcp_bind(
+            const char *policer_name, bool is_ipv6, bool is_bind);
     extern int vpp_sonic_ext_copp_ip2me_addr_add_del(uint32_t addr, bool is_add);
     extern int vpp_sonic_ext_copp_ip2me_bind(const char *policer_name, bool is_bind);
     extern int vpp_sonic_ext_copp_ip2me_bind_condition(const char *policer_name, uint16_t tcp_port, bool is_bind);
@@ -550,6 +571,15 @@ typedef enum {
 				      bool is_input);
     extern int vpp_acl_interface_unbind(const char *hwif_name, uint32_t acl_index,
 					bool is_input);
+    /* Complete ordered lists, with ingress entries followed by egress entries.
+     * The VPP wire format permits at most 255 indices in total. */
+    extern int vpp_acl_interface_set_acl_list(const char *hwif_name,
+            const uint32_t *ingress_acls, uint32_t ingress_count,
+            const uint32_t *egress_acls, uint32_t egress_count);
+    /* Each output array must hold 255 indices; counts are output-only. */
+    extern int vpp_acl_interface_get_acl_list(const char *hwif_name,
+            uint32_t *ingress_acls, uint32_t *ingress_count,
+            uint32_t *egress_acls, uint32_t *egress_count);
     /*
      * PBH.  profile_index and table_index are allocated by VPP and returned;
      * pass ~0 in *table_index to create a table rather than replace one.
@@ -573,10 +603,14 @@ typedef enum {
     extern int interface_get_state(const char *hwif_name, bool *link_is_up);
     extern int vpp_refresh_interface_speed(const char *hwif_name);
     extern int vpp_get_interface_speed(const char *hwif_name, uint32_t *speed);
+    extern int vpp_wait_for_events(int timeout_ms);
+    extern int vpp_drain_events();
     extern int vpp_sync_for_events();
     extern int vpp_bridge_domain_add_del(uint32_t bridge_id, bool is_add);
     extern int set_sw_interface_l2_bridge(const char *hwif_name, uint32_t bridge_id, bool l2_enable, uint32_t port_type);
     extern int set_sw_interface_l2_bridge_by_index(uint32_t sw_if_index, uint32_t bridge_id, bool l2_enable, uint32_t port_type);
+    /* shg: split horizon group; a frame is not flooded to members of the group it came from */
+    extern int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridge_id, bool l2_enable, uint32_t port_type, uint8_t shg);
     /* Per-interface ingress feature overrides. Uses the VPP_BD_FLAG_* bit
      * values; ARP_UFWD is not supported by the VPP l2_flags API. */
     extern int set_l2_interface_flags_by_index(uint32_t sw_if_index, vpp_bd_flags_t flags, bool enable);
@@ -585,12 +619,16 @@ typedef enum {
     extern int create_bvi_interface(uint8_t *mac_address, uint32_t instance);
     extern int delete_bvi_interface(const char *hwif_name);
     extern int set_bridge_domain_flags(uint32_t bd_id, vpp_bd_flags_t flag, bool enable);
+    /* Age out the learned MACs of bridge domain bd_id that send nothing for
+     * mac_age minutes (0: never). VPP reports each one as a DELETE MAC event. */
+    extern int vpp_bridge_domain_set_mac_age(uint32_t bd_id, uint8_t mac_age);
     extern int create_bond_interface(uint32_t bond_id, uint32_t mode, uint32_t lb, uint32_t *swif_idx);
     extern int delete_bond_interface(const char *hwif_name);
     extern int create_bond_member(uint32_t bond_sw_if_index, const char *hwif_name, bool is_passive, bool is_long_timeout);
     extern int delete_bond_member(const char * hwif_name);
     extern const char * vpp_get_swif_name(const uint32_t swif_idx);
     extern int l2fib_add_del(const char *hwif_name, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
+    extern int l2fib_add_del_by_index(uint32_t sw_if_index, const uint8_t *mac, uint32_t bd_id, bool is_add, bool is_static_mac);
     extern int l2fib_flush_all();
     extern int l2fib_flush_int(const char *hwif_name);
     extern int l2fib_flush_bd(uint32_t bd_id);
@@ -600,6 +638,10 @@ typedef enum {
         VPP_MAC_ACTION_ADD    = 0,  /* newly learned */
         VPP_MAC_ACTION_DELETE = 1,  /* aged out */
         VPP_MAC_ACTION_MOVE   = 2,  /* moved to a different port */
+        /* Not from VPP: the event connection was re-established and MAC events
+         * may have been lost. mac/sw_if_index are unused; the consumer should
+         * reconcile its FDB with vpp_l2fib_dump(). */
+        VPP_MAC_ACTION_RESYNC = 3,
     } vpp_mac_action_t;
 
     /* MAC event callback types for push-based FDB notification via WANT_L2_MACS_EVENTS2 */
@@ -609,19 +651,39 @@ typedef enum {
         uint8_t  action; /* vpp_mac_action_t */
     } vpp_mac_event_t;
 
-    /* Batch callback: invoked once per l2_macs_event message with all entries.
-     * Called on the VPP API receive thread — must NOT acquire m_apimutex. */
+    /* Batch callback: invoked once per l2_macs_event message with all entries,
+     * and with a single VPP_MAC_ACTION_RESYNC entry after the event connection
+     * is re-established.
+     * Called on the thread reading the VPP event socket (the vpp event thread),
+     * under EVENT_LOCK — must NOT acquire m_apimutex. */
     typedef void (*vpp_mac_event_cb_fn)(const vpp_mac_event_t *evs, uint32_t n, void *ctx);
 
-    /* Register/deregister for push-based MAC learn/age/move events from VPP.
-     * cb is invoked on the VPP API receive thread — implementations MUST NOT
-     * acquire the saivpp main mutex (m_apimutex) directly; enqueue the event
-     * and process it from a thread that safely holds the mutex. */
-    extern int vpp_want_l2_macs_events2(bool enable, vpp_mac_event_cb_fn cb, void *ctx);
+    /* Set (cb != NULL) or clear (cb == NULL) the receiver of push-based MAC
+     * learn/age/move events. The VPP subscription itself is made by
+     * init_vpp_client() along with interface and BFD events; events arriving
+     * while no callback is set are dropped. Implementations MUST NOT acquire
+     * the saivpp main mutex (m_apimutex) directly; enqueue the event and
+     * process it from a thread that safely holds the mutex. */
+    extern void vpp_set_mac_event_cb(vpp_mac_event_cb_fn cb, void *ctx);
 
     /* Set the L2 FIB scan delay (in units of 10ms, default=10 → 100ms).
      * Reduces the interval between VPP scanning for aged/moved MACs. */
     extern int vpp_l2fib_set_scan_delay(uint16_t delay_10ms);
+
+    /* One VPP L2FIB entry, as reported by vpp_l2fib_dump() */
+    typedef struct {
+        uint8_t  mac[6];
+        uint32_t bd_id;
+        uint32_t sw_if_index;
+        bool     is_static; /* static, BVI or filter entry */
+    } vpp_l2fib_entry_t;
+
+    typedef void (*vpp_l2fib_entry_cb_fn)(const vpp_l2fib_entry_t *entry, void *ctx);
+
+    /* Dump VPP's L2FIB (bd_id ~0u: all bridge domains) on the command
+     * connection; cb is called for each entry once the dump has completed,
+     * outside the VPP API lock. Returns 0 on success. */
+    extern int vpp_l2fib_dump(uint32_t bd_id, vpp_l2fib_entry_cb_fn cb, void *ctx);
 
     /* Reverse-lookup: return the VPP sw_if_index for a given hw interface name,
      * or ~0u if not found. */
@@ -633,6 +695,13 @@ typedef enum {
     extern int bfd_udp_del(bool multihop, const char *hwif_name, vpp_ip_addr_t *local_addr,
                            vpp_ip_addr_t *peer_addr);
     extern int bfd_udp_set_tos(uint8_t tos);
+
+    typedef void (*vpp_bfd_session_cb_fn)(const vpp_bfd_state_notif_t *session, void *ctx);
+
+    /* Dump VPP's BFD UDP sessions, with their state, on the command
+     * connection; cb is called for each session once the dump has completed,
+     * outside the VPP API lock. Returns 0 on success. */
+    extern int vpp_bfd_session_dump(vpp_bfd_session_cb_fn cb, void *ctx);
 
     extern int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add,  uint32_t *sw_if_index);
     extern int vpp_ip_addr_t_to_string(vpp_ip_addr_t *ip_addr, char *buffer, size_t maxlen);
@@ -650,6 +719,8 @@ typedef enum {
 
     extern int vpp_sflow_enable_disable(const char *hwif_name, bool enable);
     extern int vpp_sflow_sampling_rate_set(uint32_t sampling_n);
+    extern int vpp_sflow_drop_monitoring_set(bool enable);
+    extern int vpp_sflow_drop_policer_set(const char *policer_name);
 
     extern int vpp_sonic_ext_ip2me_enable_disable(const char *hwif_name, bool enable);
     extern int vpp_iface_loopback_set_action(const char *hwif_name, int action);
@@ -689,6 +760,9 @@ typedef enum {
                                                              bool is_input);
     extern int vpp_add_node_next(const char *node_name, const char *next_name,
                                        uint32_t *next_index);
+    /* Has linux-cp pass frames of this ethertype received on an L3
+     * interface to its host tap.  VPP has no call to disable it again. */
+    extern int vpp_lcp_ethertype_enable(uint16_t ethertype);
     extern int sw_interface_set_mpls_enable(const char *hwif_name, bool enable);
     extern int mpls_table_add_del(uint32_t table_id, bool is_add);
     extern int mpls_route_add_del(vpp_mpls_route_t *route, bool is_add);
@@ -705,6 +779,66 @@ typedef enum {
     } vpp_gre_tunnel_t;
 
     extern int vpp_gre_tunnel_add_del(vpp_gre_tunnel_t *tunnel, bool is_add, uint32_t *sw_if_index);
+    /*
+     * SONiC-VPP packet-trimming (SAI DROP_AND_TRIM) control API.
+     * SAI-VPP programs the global trim policy, the composed DSCP->queue
+     * table, and the per-(port,queue) software admission parameters, and
+     * reads back the trim counters for SAI switch/port/queue statistics.
+     */
+    typedef struct vpp_sonic_ext_trim_counters_ {
+        uint64_t trim_sent;
+        uint64_t trim_drop;
+        uint64_t trim_admit_fail;
+    } vpp_sonic_ext_trim_counters_t;
+
+    extern int vpp_sonic_ext_trim_global_set(bool is_enable, uint16_t trim_size,
+                                             uint8_t dscp_mode, uint8_t dscp_value,
+                                             uint8_t tc_value, uint8_t trim_queue);
+    extern int vpp_sonic_ext_trim_dscp_map_set(const uint8_t dscp_to_queue[64]);
+    extern int vpp_sonic_ext_trim_queue_set(const char *hwif_name, uint8_t queue,
+                                            bool eligible, uint64_t rate_bytes_per_sec,
+                                            uint64_t capacity_bytes);
+    extern int vpp_sonic_ext_trim_counters_get(vpp_sonic_ext_trim_counters_t *out);
+
+    /*
+     * NAT44 endpoint-dependent (nat_plugin.so). Addresses are in network
+     * order, ports in host order. A mapping with addr_only set translates the
+     * address for every protocol and port.
+     */
+    typedef struct vpp_nat44_static_mapping_ {
+        struct in_addr local;
+        struct in_addr external;
+        uint8_t protocol;
+        uint16_t local_port;
+        uint16_t external_port;
+        uint32_t vrf_id;
+        bool addr_only;
+    } vpp_nat44_static_mapping_t;
+
+    typedef struct vpp_nat44_session_ {
+        struct in_addr inside_addr;
+        uint16_t inside_port;
+        struct in_addr outside_addr;
+        uint16_t outside_port;
+        struct in_addr ext_host_addr;
+        uint16_t ext_host_port;
+        uint16_t protocol;
+        bool is_static;
+        uint64_t total_bytes;
+        uint32_t total_pkts;
+    } vpp_nat44_session_t;
+
+    typedef void (*vpp_nat44_session_cb_fn)(const vpp_nat44_session_t *session, void *ctx);
+
+    /* true when VPP runs the nat44-ed plugin, i.e. its API was found at connect */
+    extern bool vpp_nat44_ed_supported(void);
+    extern int vpp_nat44_ed_enable_disable(bool enable, uint32_t sessions);
+    extern int vpp_nat44_forwarding_enable_disable(bool enable);
+    extern int vpp_nat44_ed_output_interface_add_del(const char *hwif_name, bool is_add);
+    extern int vpp_nat44_static_mapping_add_del(const vpp_nat44_static_mapping_t *mapping, bool is_add);
+    /* calls cb for every session whose inside address is inside_addr */
+    extern int vpp_nat44_user_sessions_dump(struct in_addr inside_addr, uint32_t vrf_id,
+                                            vpp_nat44_session_cb_fn cb, void *ctx);
 #ifdef __cplusplus
 }
 #endif
