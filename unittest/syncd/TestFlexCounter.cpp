@@ -1095,6 +1095,79 @@ TEST(FlexCounter, noSupportedCounters)
     EXPECT_EQ(fc.isEmpty(), true);
 }
 
+TEST(FlexCounter, bulkAddPortLackingOneCounterOfItsBatch)
+{
+    // No stats capability query and no bulk stats, as on a Broadcom
+    // Tomahawk-1 SAI: the batch's counters are probed on its first port.
+    // The second port (a breakout lane) cannot read one of them.
+    sai_object_id_t wholePort{0x1000000000000};
+    sai_object_id_t lanePort{0x1000000000001};
+
+    // other tests count on the mocks left by the tests before them
+    auto previousQueryStatsCapability = sai->mock_queryStatsCapability;
+    auto previousGetStats = sai->mock_getStats;
+    auto previousBulkGetStats = sai->mock_bulkGetStats;
+
+    sai->mock_queryStatsCapability = [](sai_object_id_t, sai_object_type_t, sai_stat_capability_list_t *) {
+        return SAI_STATUS_NOT_SUPPORTED;
+    };
+    sai->mock_bulkGetStats = [](sai_object_id_t, sai_object_type_t, uint32_t, const sai_object_key_t *, uint32_t,
+                                const sai_stat_id_t *, sai_stats_mode_t, sai_status_t *, uint64_t *) {
+        return SAI_STATUS_NOT_SUPPORTED;
+    };
+    sai->mock_getStats = [lanePort](sai_object_type_t, sai_object_id_t rid, uint32_t number_of_counters, const sai_stat_id_t *ids, uint64_t *counters) {
+        for (uint32_t i = 0; i < number_of_counters; i++)
+        {
+            if (rid == lanePort && ids[i] == SAI_PORT_STAT_IF_IN_FEC_SYMBOL_ERRORS)
+            {
+                return SAI_STATUS_FAILURE;
+            }
+            counters[i] = (ids[i] == SAI_PORT_STAT_IF_IN_OCTETS) ? 100 : 7;
+        }
+        return SAI_STATUS_SUCCESS;
+    };
+
+    FlexCounter fc("test", sai, "COUNTERS_DB");
+    std::vector<swss::FieldValueTuple> values;
+    values.emplace_back(PORT_COUNTER_ID_LIST, "SAI_PORT_STAT_IF_IN_OCTETS,SAI_PORT_STAT_IF_IN_FEC_SYMBOL_ERRORS");
+
+    test_syncd::mockVidManagerObjectTypeQuery(SAI_OBJECT_TYPE_PORT);
+
+    std::vector<sai_object_id_t> oids = {wholePort, lanePort};
+    fc.bulkAddCounter(SAI_OBJECT_TYPE_PORT, oids, oids, values);
+    EXPECT_EQ(fc.isEmpty(), false);
+
+    values.clear();
+    values.emplace_back(POLL_INTERVAL_FIELD, "1000");
+    values.emplace_back(FLEX_COUNTER_STATUS_FIELD, "enable");
+    values.emplace_back(STATS_MODE_FIELD, STATS_MODE_READ);
+    fc.addCounterPlugin(values);
+
+    swss::DBConnector db("COUNTERS_DB", 0);
+    swss::RedisPipeline pipeline(&db);
+    swss::Table countersTable(&pipeline, COUNTERS_TABLE, false);
+
+    waitForCounterKeys(countersTable, 2);
+
+    std::string value;
+    EXPECT_TRUE(countersTable.hget(toOid(wholePort), "SAI_PORT_STAT_IF_IN_FEC_SYMBOL_ERRORS", value));
+    EXPECT_EQ(value, "7");
+    EXPECT_TRUE(countersTable.hget(toOid(lanePort), "SAI_PORT_STAT_IF_IN_OCTETS", value));
+    EXPECT_EQ(value, "100");
+    EXPECT_FALSE(countersTable.hget(toOid(lanePort), "SAI_PORT_STAT_IF_IN_FEC_SYMBOL_ERRORS", value));
+
+    fc.removeCounter(wholePort);
+    fc.removeCounter(lanePort);
+    EXPECT_EQ(fc.isEmpty(), true);
+    countersTable.del(toOid(wholePort));
+    countersTable.del(toOid(lanePort));
+    countersTable.del("TIME_STAMP");
+
+    sai->mock_queryStatsCapability = previousQueryStatsCapability;
+    sai->mock_getStats = previousGetStats;
+    sai->mock_bulkGetStats = previousBulkGetStats;
+}
+
 void testAddRemovePlugin(const std::string& pluginFieldName)
 {
     SWSS_LOG_ENTER();

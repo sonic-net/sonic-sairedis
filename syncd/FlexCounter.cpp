@@ -1376,7 +1376,7 @@ public:
                     if (collectData(rid, counter_ids, effective_stats_mode, false, stats)) {
                         m_objectIdsMap[vid] = std::make_shared<CounterIds<StatType>>(rid, counter_ids);
                         SWSS_LOG_INFO("Fallback to single call for object 0x%" PRIx64, vid);
-                    } else {
+                    } else if (!addObjectWithOwnCounters(vid, rid, counter_ids, effective_stats_mode)) {
                         SWSS_LOG_WARN("%s RID %s can't provide the statistic",  m_name.c_str(), sai_serialize_object_id(rid).c_str());
                     }
                 }
@@ -2042,6 +2042,55 @@ private:
         }
 
         return found;
+    }
+
+    /*
+     * bulkAddObject takes the supported counters from the first object of
+     * its batch (updateSupportedCounters on rids[0]: with no stats
+     * capability query, that is a probe of that one object). An object of
+     * the batch that lacks one of them fails the read of the whole set.
+     * Probe that object's counters one by one and poll it with the ones it
+     * can read, as addObject would for the object alone, rather than leave
+     * it unpolled.
+     */
+    bool addObjectWithOwnCounters(
+            _In_ sai_object_id_t vid,
+            _In_ sai_object_id_t rid,
+            _In_ const std::vector<StatType>& counter_ids,
+            _In_ sai_stats_mode_t stats_mode)
+    {
+        SWSS_LOG_ENTER();
+
+        std::vector<StatType> ownIds;
+        std::vector<uint64_t> value(1);
+
+        for (const auto &counter : counter_ids)
+        {
+            std::vector<StatType> one {counter};
+
+            if (collectData(rid, one, stats_mode, false, value))
+            {
+                ownIds.push_back(counter);
+            }
+        }
+
+        if (ownIds.empty())
+        {
+            return false;
+        }
+
+        auto it_vid = m_objectIdsMap.find(vid);
+        if (it_vid != m_objectIdsMap.end())
+        {
+            m_objectIdsMap.erase(it_vid);
+        }
+
+        m_objectIdsMap.emplace(vid, std::make_shared<CounterIds<StatType>>(rid, ownIds));
+
+        SWSS_LOG_NOTICE("%s RID %s provides %zu of the %zu counters of its batch, polling it with those",
+                m_name.c_str(), sai_serialize_object_id(rid).c_str(), ownIds.size(), counter_ids.size());
+
+        return true;
     }
 
     bool checkBulkCapability(
