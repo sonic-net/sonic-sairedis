@@ -5922,7 +5922,8 @@ void Meta::meta_generic_validation_post_create(
     }
     else if (connectToSwitch)
     {
-        // connecting to existing switch: the object exists only when its metadata is already populated
+        // connecting to existing switch: the object exists only when this process created
+        // the switch or already populated its metadata
 
         if (!m_saiObjectCollection.objectExists(meta_key))
         {
@@ -6017,7 +6018,8 @@ void Meta::meta_generic_validation_post_create(
             }
             else if (connectToSwitch)
             {
-                // connecting to existing switch: the reference exists only when its metadata is already populated
+                // connecting to existing switch: the reference exists only when this process created
+                // the switch or already populated its metadata
 
                 if (!m_oids.objectReferenceExists(oid))
                 {

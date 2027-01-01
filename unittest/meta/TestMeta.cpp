@@ -1869,6 +1869,13 @@ TEST(Meta, connect_to_existing_switch)
 
     EXPECT_NE(SAI_NULL_OBJECT_ID, switchId);
 
+    // the switch is usable before populate, which would also insert its reference
+
+    attr.id = SAI_SWITCH_ATTR_SWITCHING_MODE;
+    attr.value.s32 = SAI_SWITCH_SWITCHING_MODE_CUT_THROUGH;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m.set(SAI_OBJECT_TYPE_SWITCH, switchId, &attr));
+
     auto strSwitchId = sai_serialize_object_id(switchId);
 
     // a port of that switch: same switch index and context, object type port
@@ -1885,17 +1892,41 @@ TEST(Meta, connect_to_existing_switch)
 
     m.populate(dump);
 
-    // the switch and the populated port are usable
-
-    attr.id = SAI_SWITCH_ATTR_SWITCHING_MODE;
-    attr.value.s32 = SAI_SWITCH_SWITCHING_MODE_CUT_THROUGH;
-
-    EXPECT_EQ(SAI_STATUS_SUCCESS, m.set(SAI_OBJECT_TYPE_SWITCH, switchId, &attr));
+    // the populated port is usable
 
     attr.id = SAI_PORT_ATTR_ADMIN_STATE;
     attr.value.booldata = true;
 
     EXPECT_EQ(SAI_STATUS_SUCCESS, m.set(SAI_OBJECT_TYPE_PORT, portId, &attr));
+}
+
+TEST(Meta, connect_to_switch_created_by_this_process)
+{
+    Meta m(std::make_shared<MetaTestSaiInterface>());
+
+    sai_object_id_t switchId = 0;
+
+    sai_attribute_t attr;
+
+    attr.id = SAI_SWITCH_ATTR_INIT_SWITCH;
+    attr.value.booldata = true;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m.create(SAI_OBJECT_TYPE_SWITCH, &switchId, SAI_NULL_OBJECT_ID, 1, &attr));
+
+    // the metadata already holds the switch, as when a ClientSai connects through ServerSai
+
+    sai_object_id_t connectedId = 0;
+
+    attr.value.booldata = false;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m.create(SAI_OBJECT_TYPE_SWITCH, &connectedId, SAI_NULL_OBJECT_ID, 1, &attr));
+
+    EXPECT_EQ(switchId, connectedId);
+
+    attr.id = SAI_SWITCH_ATTR_SWITCHING_MODE;
+    attr.value.s32 = SAI_SWITCH_SWITCHING_MODE_CUT_THROUGH;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m.set(SAI_OBJECT_TYPE_SWITCH, switchId, &attr));
 }
 
 TEST(Meta, bulkGetClearStats)
